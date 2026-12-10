@@ -28,8 +28,9 @@
 //! Enabled by default; set `LARP_RESIDENCY_PRIORITY=0` (or `off`/`false`/`no`)
 //! to disable for A/B testing.
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL};
 use windows::Win32::Graphics::Direct3D12::{
@@ -79,8 +80,18 @@ impl Priority {
 /// Applied residency priority calls by tier (`[Critical, Elevated, Low]`) plus failures.
 static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Successful auto-repromotion batches (`#4684`).
+static REPROMOTED: AtomicU64 = AtomicU64::new(0);
+
 /// Cleared once if the runtime reports `ID3D12Device1` / `SetResidencyPriority` unsupported.
 static SUPPORTED: AtomicBool = AtomicBool::new(true);
+
+/// Headroom below the WDDM local-VRAM budget that must be free before
+/// auto-repromoting heaps back into local VRAM (`#4684`).
+const REPROMOTE_HEADROOM: u64 = 128 << 20;
+
+/// Minimum interval between auto-repromotion passes (`#4684`).
+const REPROMOTE_COOLDOWN: Duration = Duration::from_secs(10);
 
 fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
     value
@@ -103,6 +114,32 @@ pub(crate) fn enabled() -> bool {
         tracing::info!(on, "residency: WDDM tiered residency priorities (LARP_RESIDENCY_PRIORITY)");
         on
     })
+}
+
+/// Whether alias-pool heaps receive elevated/critical WDDM residency priority
+/// (`LARP_RESIDENCY_ALIAS_POOL`, default on when `LARP_RESIDENCY_PRIORITY` is on; `#4650`).
+#[inline]
+pub(crate) fn alias_pool_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    enabled()
+        && *ON.get_or_init(|| {
+            let on = flag_on(std::env::var_os("LARP_RESIDENCY_ALIAS_POOL").as_deref());
+            tracing::info!(on, "residency: alias-pool heap residency priority (LARP_RESIDENCY_ALIAS_POOL)");
+            on
+        })
+}
+
+/// Whether post-pressure auto-repromotion of demoted GPU heaps is active
+/// (`LARP_RESIDENCY_REPROMOTE`, default on when `LARP_RESIDENCY_PRIORITY` is on; `#4684`).
+#[inline]
+pub(crate) fn repromote_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    enabled()
+        && *ON.get_or_init(|| {
+            let on = flag_on(std::env::var_os("LARP_RESIDENCY_REPROMOTE").as_deref());
+            tracing::info!(on, "residency: WDDM heap auto-repromotion after pressure (LARP_RESIDENCY_REPROMOTE)");
+            on
+        })
 }
 
 /// Classifies a committed texture's `D3D12_RESOURCE_FLAGS` bitmask into a
@@ -150,6 +187,149 @@ pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Prior
     }
 }
 
+/// Sets the WDDM residency priority of a batch of `ID3D12Heap`s in a single
+/// `SetResidencyPriority` call.
+pub(crate) fn set_heaps(device: &ID3D12Device, heaps: &[ID3D12Heap], priority: Priority) {
+    if heaps.is_empty() || !enabled() || !SUPPORTED.load(Ordering::Relaxed) {
+        return;
+    }
+    let Ok(device1) = device.cast::<ID3D12Device1>() else {
+        if SUPPORTED.swap(false, Ordering::Relaxed) {
+            tracing::info!("residency: ID3D12Device1 unavailable; leaving default residency priorities");
+        }
+        return;
+    };
+    let objects: Vec<Option<ID3D12Pageable>> =
+        heaps.iter().filter_map(|h| h.cast::<ID3D12Pageable>().ok().map(Some)).collect();
+    if objects.is_empty() {
+        return;
+    }
+    let priorities = vec![priority.raw(); objects.len()];
+    // SAFETY: `objects` and `priorities` are equal-length live slices backed by live heaps.
+    let result = unsafe {
+        device1.SetResidencyPriority(objects.len() as u32, objects.as_ptr(), priorities.as_ptr())
+    };
+    match result {
+        Ok(()) => {
+            COUNTS[priority.bucket()].fetch_add(objects.len() as u64, Ordering::Relaxed);
+        }
+        Err(e) if e.code() == E_NOTIMPL || e.code() == E_NOINTERFACE => {
+            if SUPPORTED.swap(false, Ordering::Relaxed) {
+                tracing::info!(error = %e, "residency: SetResidencyPriority unsupported; leaving default priorities");
+            }
+        }
+        Err(e) => {
+            COUNTS[3].fetch_add(1, Ordering::Relaxed);
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::debug!(error = %e, ?priority, count = objects.len(), "residency: batch SetResidencyPriority failed (said once)");
+            }
+        }
+    }
+}
+
+/// Synchronously promotes `heaps` back into local VRAM after a transient WDDM
+/// demotion (`#4684`).
+///
+/// Every `ID3D12Heap` starts with residency refcount `1` on creation. Calling
+/// `MakeResident` increments refcount `1 -> 2` (forcing VidMm to page any
+/// demoted heap back to local VRAM), and immediately calling `Evict` on
+/// success restores refcount `2 -> 1` so there is zero refcount leak and the
+/// heaps remain resident.
+pub(crate) fn make_resident(device: &ID3D12Device, heaps: &[ID3D12Heap]) -> bool {
+    if heaps.is_empty() || !repromote_enabled() {
+        return false;
+    }
+    let objects: Vec<Option<ID3D12Pageable>> =
+        heaps.iter().filter_map(|h| h.cast::<ID3D12Pageable>().ok().map(Some)).collect();
+    if objects.is_empty() {
+        return false;
+    }
+    // SAFETY: `objects` holds live `ID3D12Pageable` references for the duration of both calls.
+    match unsafe { device.MakeResident(&objects) } {
+        Ok(()) => {
+            // Balance the residency refcount (`2 -> 1`); the heap stays resident at refcount 1.
+            // SAFETY: every object in `objects` just succeeded `MakeResident`.
+            let _ = unsafe { device.Evict(&objects) };
+            REPROMOTED.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        Err(e) => {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::debug!(error = %e, count = objects.len(), "residency: MakeResident repromotion failed (said once)");
+            }
+            false
+        }
+    }
+}
+
+/// Refreshes WDDM residency priority and synchronously repromotes `heaps` back
+/// into local VRAM (`#4684`).
+pub(crate) fn repromote_heaps(device: &ID3D12Device, heaps: &[ID3D12Heap], priority: Priority) -> bool {
+    if heaps.is_empty() || !repromote_enabled() {
+        return false;
+    }
+    set_heaps(device, heaps, priority);
+    make_resident(device, heaps)
+}
+
+/// Hysteresis gate for post-pressure WDDM auto-repromotion (`#4684`).
+///
+/// Arms when VRAM usage enters the pressure zone (`used >= budget - headroom`)
+/// and fires once after usage drops back below `budget - headroom` and the
+/// cooldown has elapsed, preventing repromotion loops while VRAM is still full.
+#[derive(Default)]
+struct RepromoteGate {
+    pressured: bool,
+    last: Option<Instant>,
+}
+
+impl RepromoteGate {
+    fn check(&mut self, used: u64, budget: u64, now: Instant) -> bool {
+        if budget == 0 {
+            return false;
+        }
+        let threshold = budget.saturating_sub(REPROMOTE_HEADROOM);
+        if used >= threshold {
+            self.pressured = true;
+            return false;
+        }
+        if !self.pressured {
+            return false;
+        }
+        if self.last.is_some_and(|t| now.saturating_duration_since(t) < REPROMOTE_COOLDOWN) {
+            return false;
+        }
+        self.pressured = false;
+        self.last = Some(now);
+        true
+    }
+}
+
+static REPROMOTE_GATE: Mutex<RepromoteGate> = Mutex::new(RepromoteGate { pressured: false, last: None });
+
+/// Returns `true` when VRAM usage has recovered with at least
+/// [`REPROMOTE_HEADROOM`] below `budget` after a prior pressure event and the
+/// cooldown has elapsed (`#4684`). Also triggers D3D12MA RT/DS heap
+/// repromotion when the host device and texture heap allocator are active.
+pub(crate) fn repromote_due(used: u64, budget: u64) -> bool {
+    if !repromote_enabled() {
+        return false;
+    }
+    let due = REPROMOTE_GATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .check(used, budget, Instant::now());
+    if due
+        && let Some(host) = crate::host::host()
+        && crate::texheap::repromote_rt_heaps(&host.device) > 0
+    {
+        REPROMOTED.fetch_add(1, Ordering::Relaxed);
+    }
+    due
+}
+
 fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority) {
     let Ok(device1) = device.cast::<ID3D12Device1>() else {
         if SUPPORTED.swap(false, Ordering::Relaxed) {
@@ -193,6 +373,7 @@ pub(crate) fn counts() -> [u64; 4] {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
+    use std::time::{Duration, Instant};
 
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Direct3D12::{
@@ -206,7 +387,10 @@ mod tests {
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-    use super::{Priority, counts, flag_on, for_texture_flags, set_heap, set_resource};
+    use super::{
+        Priority, REPROMOTE_COOLDOWN, REPROMOTE_HEADROOM, RepromoteGate, counts, flag_on, for_texture_flags,
+        set_heap, set_resource,
+    };
 
     #[test]
     fn env_flag_defaults_on_and_respects_disable_values() {
@@ -251,6 +435,41 @@ mod tests {
         assert_eq!(for_texture_flags(0x2 | 0x4), Some(Priority::Critical));
         // Compute UAV-only texture -> Elevated.
         assert_eq!(for_texture_flags(0x4), Some(Priority::Elevated));
+    }
+
+    #[test]
+    fn repromote_gate_arms_under_pressure_fires_after_recovery_and_respects_cooldown() {
+        let mut gate = RepromoteGate::default();
+        let budget = 10u64 << 30;
+        let t0 = Instant::now();
+
+        // No pressure seen yet -> never fires.
+        assert!(!gate.check(budget - 2 * REPROMOTE_HEADROOM, budget, t0));
+        // Zero budget -> never fires.
+        assert!(!gate.check(0, 0, t0));
+
+        // Enter pressure zone (`used >= budget - headroom`): arms, does not fire while pressured.
+        assert!(!gate.check(budget - REPROMOTE_HEADROOM, budget, t0 + Duration::from_secs(1)));
+        assert!(!gate.check(budget + (64 << 20), budget, t0 + Duration::from_secs(2)));
+
+        // Drops below `budget - headroom` -> fires once and disarms.
+        let t_fire = t0 + Duration::from_secs(3);
+        assert!(gate.check(budget - REPROMOTE_HEADROOM - 1, budget, t_fire));
+        assert!(!gate.check(budget - 2 * REPROMOTE_HEADROOM, budget, t_fire + Duration::from_secs(1)));
+
+        // Re-arms on next pressure spike, but respects cooldown.
+        assert!(!gate.check(budget, budget, t_fire + Duration::from_secs(2)));
+        assert!(!gate.check(
+            budget - 2 * REPROMOTE_HEADROOM,
+            budget,
+            t_fire + REPROMOTE_COOLDOWN - Duration::from_secs(1)
+        ));
+        // Once cooldown elapses, fires again.
+        assert!(gate.check(
+            budget - 2 * REPROMOTE_HEADROOM,
+            budget,
+            t_fire + REPROMOTE_COOLDOWN
+        ));
     }
 
     #[test]

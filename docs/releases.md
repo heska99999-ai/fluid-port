@@ -1,6 +1,9 @@
 # Releases — which one do I download?
 
-Releases are on [GitHub](https://github.com/gamingwithhomie/larp/releases) and mirrored (same files) on [Codeberg](https://codeberg.org/gamingwithhomie/larp/releases).
+> [!NOTE]
+> **Fluid Port:** for Fluid Port builds, follow the main [README.md](../README.md) and use [Fluid Port Launcher](../tools/fluid-launcher/README.md) alongside the compiled `larp.exe` and `shader-replace\` pack. The channel matrix below documents upstream [`larpcity/larp`](https://github.com/larpcity/larp/releases) release conventions and cache labels (`NONE` / `PARTIAL` / `FULL`).
+
+Upstream releases are on [GitHub (`larpcity/larp`)](https://github.com/larpcity/larp/releases).
 
 ## Channels
 

@@ -172,10 +172,34 @@ impl Marks {
     }
 }
 
+/// Whether `LARP_WRITEBACK_SKIP` skips calling the console `xmem_cache_writeback_range`
+/// cache-line writeback loop after announcing fed-heap ranges (LarpCeption `c884a22`).
+/// Default ON on cache-coherent x86-64; `0`, `off`, `false`, or `no` disables it.
+fn parse_writeback_skip(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+fn writeback_skip() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_writeback_skip(std::env::var("LARP_WRITEBACK_SKIP").ok().as_deref());
+        tracing::info!(
+            skip = on,
+            "heap events: console cache writeback skip (LARP_WRITEBACK_SKIP=0 to disable)"
+        );
+        on
+    })
+}
+
 /// In place of `xmem_cache_writeback_range(address, len)`: the range is
 /// final; a range from the current base of a heap the job writes back is
 /// the job's (no other writer starts there), and its end is that heap's
-/// mark. Then the function.
+/// mark. On cache-coherent x86-64 with `heapfeed::on()`, the host GPU never
+/// reads title memory directly (larp copies fed-heap ranges via CPU), so
+/// skipping the console `clwb` loop avoids evicting hot CPU cache lines
+/// (`LARP_WRITEBACK_SKIP`, default ON; `0`/`off` calls the original).
 extern "system" fn written_back(address: usize, len: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
@@ -193,6 +217,9 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
             if base != 0 && base == address {
                 MARKS.job_wrote(i, base, address + len);
             }
+        }
+        if writeback_skip() {
+            return 0;
         }
     }
     original(address, len)
@@ -1568,6 +1595,28 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
             Err(e) => tracing::debug!("hook: the hit records' builder at title+{:#x} not placed: {e}", f.rva),
         }
     }
+    let _ = writeback_skip();
     heapfeed::hooked();
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_writeback_skip;
+
+    #[test]
+    fn writeback_skip_defaults_on_and_respects_kill_switch() {
+        assert!(parse_writeback_skip(None));
+        assert!(parse_writeback_skip(Some("")));
+        assert!(parse_writeback_skip(Some("1")));
+        assert!(parse_writeback_skip(Some(" 1 ")));
+        assert!(parse_writeback_skip(Some("on")));
+        assert!(parse_writeback_skip(Some("true")));
+        for off in ["0", " 0 ", "off", "OFF", "false", "False", "no", "NO"] {
+            assert!(
+                !parse_writeback_skip(Some(off)),
+                "{off:?} must disable LARP_WRITEBACK_SKIP"
+            );
+        }
+    }
 }

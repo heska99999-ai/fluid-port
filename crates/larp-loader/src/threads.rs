@@ -153,26 +153,147 @@ fn end_process() {
     };
 }
 
+/// Maximum distinct thread IDs tracked on the stack by [`end_other_threads`].
+const MAX_TRACKED_THREADS: usize = 2048;
+
+/// Fixed-capacity stack set of thread IDs so [`end_other_threads`] performs
+/// zero heap allocations or deallocations once thread termination has started
+/// (a terminated thread may have held the process heap lock, `#5543`).
+struct ThreadIdSet<const N: usize> {
+    ids: [u32; N],
+    len: usize,
+}
+
+impl<const N: usize> ThreadIdSet<N> {
+    const fn new() -> Self {
+        Self { ids: [0; N], len: 0 }
+    }
+
+    fn contains(&self, id: u32) -> bool {
+        self.ids[..self.len].contains(&id)
+    }
+
+    fn insert(&mut self, id: u32) -> bool {
+        if self.contains(id) || self.len == N {
+            return false;
+        }
+        self.ids[self.len] = id;
+        self.len += 1;
+        true
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn as_slice(&self) -> &[u32] {
+        &self.ids[..self.len]
+    }
+}
+
+/// Reads the mapped `[base, base + SizeOfImage)` range of a PE image at `base`
+/// without taking any locks or allocating.
+///
+/// # Safety
+/// `base` must point to the start of a mapped PE image in this process.
+unsafe fn pe_image_range(base: usize) -> Option<std::ops::Range<usize>> {
+    // SAFETY: caller guarantees `base` is a mapped PE header.
+    unsafe {
+        let dos = base as *const u8;
+        if dos.cast::<[u8; 2]>().read_unaligned() != *b"MZ" {
+            return None;
+        }
+        let e_lfanew = dos.add(0x3c).cast::<u32>().read_unaligned() as usize;
+        let nt = dos.add(e_lfanew);
+        if nt.cast::<[u8; 4]>().read_unaligned() != *b"PE\0\0" {
+            return None;
+        }
+        let magic = nt.add(4 + 20).cast::<u16>().read_unaligned();
+        if magic != 0x020b && magic != 0x010b {
+            return None;
+        }
+        // SizeOfImage sits at offset 0x38 of IMAGE_OPTIONAL_HEADER (PE32 and PE32+).
+        let size = nt.add(4 + 20 + 0x38).cast::<u32>().read_unaligned() as usize;
+        let end = base.checked_add(size)?;
+        (size > 0).then_some(base..end)
+    }
+}
+
+/// Resolves the virtual address range of `module` (empty: current executable).
+/// Must be called before terminating any thread because `GetModuleHandleA`
+/// may touch loader structures.
+fn module_range(module: &std::ffi::CStr) -> Option<std::ops::Range<usize>> {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
+    let name = if module.is_empty() {
+        std::ptr::null()
+    } else {
+        module.as_ptr().cast()
+    };
+    // SAFETY: `name` is null or a NUL-terminated ASCII module name.
+    let base = unsafe { GetModuleHandleA(name) } as usize;
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: `base` is a loaded module in our process.
+    unsafe { pe_image_range(base) }
+}
+
+/// Queries a thread's Win32 start address via a direct syscall (no heap or
+/// loader lock).
+fn thread_start_address(thread: windows_sys::Win32::Foundation::HANDLE) -> Option<usize> {
+    use windows_sys::Wdk::System::Threading::{
+        NtQueryInformationThread, ThreadQuerySetWin32StartAddress,
+    };
+    let mut start = 0usize;
+    // SAFETY: writes one pointer-sized start address.
+    let status = unsafe {
+        NtQueryInformationThread(
+            thread,
+            ThreadQuerySetWin32StartAddress,
+            (&raw mut start).cast(),
+            size_of::<usize>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    (status == 0).then_some(start)
+}
+
 /// Ends every thread of the process but this one and those in `keep` (and
 /// the ones started while doing so), as `ExitProcess` does first; except
 /// the system's thread-pool workers, which `TerminateThread` refuses (the
 /// process fails fast) and which run no title code (no title image uses
 /// that pool).
+///
+/// Heap-free and loader-lock-free once thread termination starts (`#5543`):
+/// `ntdll.dll`'s address range is resolved up front and thread IDs are tracked
+/// in fixed-size stack buffers so a terminated thread holding the heap lock or
+/// loader lock cannot deadlock the remaining teardown loop.
 fn end_other_threads(keep: &[u32]) {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcessId, GetCurrentThreadId, OpenThread, THREAD_TERMINATE, TerminateThread,
-        THREAD_QUERY_INFORMATION,
+        GetCurrentProcessId, GetCurrentThreadId, OpenThread, THREAD_QUERY_INFORMATION,
+        THREAD_TERMINATE, TerminateThread,
+    };
+    // Resolve `ntdll.dll`'s image range BEFORE terminating any thread so later
+    // checks never call `GetModuleHandle*` / acquire the loader lock.
+    let Some(ntdll) = module_range(c"ntdll.dll") else {
+        return;
     };
     // SAFETY: plain queries of the calling process and thread.
     let (process, me) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
-    let mut ended = std::collections::HashSet::new();
+    let mut ended = ThreadIdSet::<MAX_TRACKED_THREADS>::new();
+    let mut batch = ThreadIdSet::<MAX_TRACKED_THREADS>::new();
     loop {
+        batch.clear();
         // SAFETY: a snapshot of every thread, walked with a sized entry.
-        let others: Vec<u32> = unsafe {
+        unsafe {
             let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
             if snapshot == INVALID_HANDLE_VALUE {
                 break;
@@ -181,30 +302,31 @@ fn end_other_threads(keep: &[u32]) {
                 dwSize: size_of::<THREADENTRY32>() as u32,
                 ..std::mem::zeroed()
             };
-            let mut ids = Vec::new();
             let mut more = Thread32First(snapshot, &mut entry) != 0;
             while more {
+                let id = entry.th32ThreadID;
                 if entry.th32OwnerProcessID == process
-                    && entry.th32ThreadID != me
-                    && !keep.contains(&entry.th32ThreadID)
+                    && id != me
+                    && !keep.contains(&id)
+                    && ended.insert(id)
                 {
-                    ids.push(entry.th32ThreadID);
+                    batch.insert(id);
                 }
                 more = Thread32Next(snapshot, &mut entry) != 0;
             }
             CloseHandle(snapshot);
-            ids
-        };
-        let new: Vec<u32> = others.into_iter().filter(|id| ended.insert(*id)).collect();
-        if new.is_empty() {
+        }
+        if batch.is_empty() {
             break;
         }
-        for id in new {
+        for &id in batch.as_slice() {
             // SAFETY: a thread of this process, which is exiting.
             unsafe {
                 let thread = OpenThread(THREAD_TERMINATE | THREAD_QUERY_INFORMATION, 0, id);
                 if !thread.is_null() {
-                    if !starts_in(thread, c"ntdll.dll") {
+                    let in_ntdll =
+                        thread_start_address(thread).is_some_and(|start| ntdll.contains(&start));
+                    if !in_ntdll {
                         TerminateThread(thread, 0);
                     }
                     CloseHandle(thread);
@@ -370,4 +492,43 @@ fn starts_in(thread: windows_sys::Win32::Foundation::HANDLE, module: &std::ffi::
         } != 0
         // SAFETY: a module handle by name (or our exe's); no reference taken.
         && found == unsafe { GetModuleHandleA(name) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thread_id_set_deduplicates_and_caps_without_heap() {
+        let mut set = ThreadIdSet::<3>::new();
+        assert!(set.is_empty());
+        assert!(set.insert(10));
+        assert!(!set.insert(10));
+        assert!(set.insert(20));
+        assert!(set.insert(30));
+        assert!(!set.insert(40), "full set must reject new ids instead of allocating");
+        assert_eq!(set.as_slice(), &[10, 20, 30]);
+        assert!(set.contains(20) && !set.contains(40));
+        set.clear();
+        assert!(set.is_empty());
+        assert!(set.insert(40));
+        assert_eq!(set.as_slice(), &[40]);
+    }
+
+    #[test]
+    fn ntdll_module_range_covers_ntdll_exports_without_loader_lock_at_query_time() {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        let range = module_range(c"ntdll.dll").expect("ntdll.dll must be mapped");
+        assert!(range.end > range.start + 0x10_000);
+        // SAFETY: ntdll is always loaded; `RtlUserThreadStart` is a standard export.
+        let ntdll = unsafe { GetModuleHandleA(c"ntdll.dll".as_ptr().cast()) };
+        let sym = unsafe { GetProcAddress(ntdll, c"RtlUserThreadStart".as_ptr().cast()) }
+            .expect("RtlUserThreadStart export") as usize;
+        assert!(range.contains(&sym), "ntdll range {range:#x?} must contain RtlUserThreadStart {sym:#x}");
+        let local_fn = end_other_threads as *const () as usize;
+        assert!(!range.contains(&local_fn), "ntdll range must not contain our own code");
+
+        let exe_range = module_range(c"").expect("current executable must be mapped");
+        assert!(exe_range.contains(&local_fn), "exe range {exe_range:#x?} must contain local function {local_fn:#x}");
+    }
 }

@@ -10,7 +10,7 @@
 //! dictionary that stands in for blocks -1 to -255) and the residuals of the
 //! endpoints and indices against them. The models, the index rank tables,
 //! the BC7 control codes and the dictionaries are constants of the format,
-//! supplied externally at runtime via `bcpack-tables.bin` ([`Tables::parse`]).
+//! kept in `bcpack-tables.bin` beside this file ([`Tables::builtin`]).
 
 use std::cell::RefCell;
 use std::fmt;
@@ -35,13 +35,16 @@ const LOW: u32 = 1 << 24;
 /// Input bytes per schedule round.
 const ROUND_BYTES: usize = 8;
 
+/// The tables larp ships with (see [`Tables::parse`]).
+const BUILTIN: &[u8] = include_bytes!("bcpack-tables.bin");
+
 // x86_64 only, like the rest of the workspace.
 mod avx2;
 
-/// What decides this decoder's output: its source code. The storage module's
-/// store of decoded results mixes this with the loaded external tables' digest
-/// and is emptied when either changes.
-pub const IDENTITY: [&[u8]; 2] = [include_bytes!("bcpack.rs"), include_bytes!("bcpack/avx2.rs")];
+/// What decides this decoder's output: its source and its tables. The
+/// storage module's store of decoded results is valid only for the decoder
+/// that filled it, and is emptied when either changes.
+pub const IDENTITY: [&[u8]; 3] = [include_bytes!("bcpack.rs"), include_bytes!("bcpack/avx2.rs"), BUILTIN];
 
 /// Bytes of the table file (see [`Tables::parse`]).
 pub const TABLES_SIZE: usize = MODELS * BUCKETS * 2
@@ -130,6 +133,11 @@ impl Reader<'_> {
 }
 
 impl Tables {
+    /// The tables larp ships with.
+    pub fn builtin() -> Result<Tables, Error> {
+        Tables::parse(BUILTIN)
+    }
+
     /// Reads the table file: 128 x 9 u16 model frequencies (per bucket, the
     /// frequency of each of its symbols), the rank tables (BC1 256 B, BC3
     /// alpha 64 B and colour 256 B, BC4 64 B, BC5 64 B), 512 u16 BC7 control
@@ -1219,61 +1227,15 @@ fn bc6<'a>(
 mod tests {
     use super::*;
 
-    /// Builds a valid synthetic `TABLES_SIZE` buffer so unit tests exercise
-    /// table parsing and decoder scratch reuse without bundling external tables.
-    fn synthetic_tables_bytes() -> Vec<u8> {
-        let mut out = Vec::with_capacity(TABLES_SIZE);
-        for m in 0..MODELS {
-            let used = m / 16 + 2;
-            let rest: u32 = (1..used).map(|b| 1u32 << (b - 1)).sum();
-            let f0 = ((1u32 << 16) - rest) as u16;
-            for b in 0..BUCKETS {
-                let f = if b == 0 {
-                    f0
-                } else if b < used {
-                    1u16
-                } else {
-                    0u16
-                };
-                out.extend_from_slice(&f.to_le_bytes());
-            }
-        }
-        // Rank tables (BC1 256, BC3a 64, BC3c 256, BC4 64, BC5 64) + BC7 ctrl (512 u16).
-        out.resize(out.len() + 256 + 64 + 256 + 64 + 64 + 512 * 2, 0);
-        // BC1, BC3, BC4, BC5, BC6H dictionaries.
-        out.resize(out.len() + DICTIONARY * (6 + 16 + 8 + 32 + 2 + 16 + 4 + 32 + 25 + 33), 0);
-        // BC7 dictionary: ctrl (u16), 24 rows (u16), bits ([u8; 2]), 32 index words (i16).
-        for k in 0..DICTIONARY {
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.resize(out.len() + 24 * 2, 0);
-            let bits = [3u8, 0u8];
-            out.extend_from_slice(&bits);
-            let widths = i16::from(bits[0]) | (i16::from(bits[1]) << 8);
-            for j in 0..32usize {
-                let w: i16 = if j == 0 {
-                    if k == 0 { 0 } else { widths }
-                } else if j <= 16 {
-                    ((k + j) & 0x7f) as i16
-                } else {
-                    0
-                };
-                out.extend_from_slice(&w.to_le_bytes());
-            }
-        }
-        assert_eq!(out.len(), TABLES_SIZE);
-        out
-    }
-
     /// The BC7 dictionary as the console's decoder reads it: the word after
     /// the widths is pixel 0's index (the widths again in all entries but the
     /// first), so set 1 holds only the spilled 32nd word. The old reading
     /// (`LARP_BCPACK_OLD_BC7=1`) is the same words one pixel earlier.
     #[test]
     fn bc7_dictionary_indices_line_up() {
-        let bytes = synthetic_tables_bytes();
         let (new, old) = (
-            Tables::parse_with(&bytes, false).unwrap(),
-            Tables::parse_with(&bytes, true).unwrap(),
+            Tables::parse_with(BUILTIN, false).unwrap(),
+            Tables::parse_with(BUILTIN, true).unwrap(),
         );
         for (k, ((_, ix), (_, was))) in new.bc7.iter().zip(&old.bc7).enumerate() {
             assert!(ix.bits[1] != 0 || ix.ix[1][1..] == [0; 15], "entry {k}: {:?}", ix.ix);
@@ -1287,8 +1249,7 @@ mod tests {
 
     #[test]
     fn decode_reuses_thread_local_scratch() {
-        let bytes = synthetic_tables_bytes();
-        let tables = Tables::parse_with(&bytes, false).unwrap();
+        let tables = Tables::parse_with(BUILTIN, false).unwrap();
         let src = [0u8; 4096];
         let mut dst = vec![0u8; 16 * 16];
         // Valid-sized empty/short calls or error recovery both exercise scratch resize/reuse cleanly.

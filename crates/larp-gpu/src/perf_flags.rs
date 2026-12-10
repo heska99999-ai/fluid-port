@@ -84,10 +84,59 @@ pub(crate) fn upload_prereserve() -> usize {
     })
 }
 
+/// `LARP_OPT_RECORD_PRIORITY` (from upstream `#3751` / Neo `0207`):
+/// raises the title's command-list recording threads from `NORMAL` to
+/// `THREAD_PRIORITY_HIGHEST` so the title's 14 `HIGHEST` job threads do not
+/// starve recording on `<=8`-core (`<=16` logical thread) CPUs.
+///
+/// Modes: `0` = off, `1` = on (default on `<=16` logical CPUs), `2` = `ab`
+/// (alternates every 5 s frame-rate line for in-run A/B measurement).
+static RECORD_PRIORITY: OnceLock<u8> = OnceLock::new();
+
+fn record_priority_mode(value: Option<&str>, logical_cpus: usize) -> u8 {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => 1,
+        Some("ab") => 2,
+        Some("0" | "off" | "false" | "no") => 0,
+        _ => u8::from(logical_cpus <= 16),
+    }
+}
+
+#[inline]
+pub(crate) fn opt_record_priority() -> u8 {
+    *RECORD_PRIORITY.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(16, usize::from);
+        let mode = record_priority_mode(std::env::var("LARP_OPT_RECORD_PRIORITY").ok().as_deref(), logical);
+        tracing::info!(
+            mode,
+            logical,
+            "perf: title recording threads at HIGHEST priority (LARP_OPT_RECORD_PRIORITY; default on for <=16 logical CPUs, 0/off disables, ab alternates)"
+        );
+        mode
+    })
+}
+
+#[inline]
+pub(crate) fn record_priority_if_read() -> u8 {
+    RECORD_PRIORITY.get().copied().unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::flag_on;
+    use super::{flag_on, record_priority_mode};
     use std::ffi::OsStr;
+
+    #[test]
+    fn record_priority_defaults_on_for_8_cores_and_honors_overrides() {
+        assert_eq!(record_priority_mode(None, 16), 1);
+        assert_eq!(record_priority_mode(None, 12), 1);
+        assert_eq!(record_priority_mode(None, 24), 0);
+        assert_eq!(record_priority_mode(Some("0"), 16), 0);
+        assert_eq!(record_priority_mode(Some(" off "), 16), 0);
+        assert_eq!(record_priority_mode(Some("1"), 24), 1);
+        assert_eq!(record_priority_mode(Some("on"), 24), 1);
+        assert_eq!(record_priority_mode(Some("AB"), 16), 2);
+    }
 
     #[test]
     fn unset_or_other_values_leave_the_optimization_on() {

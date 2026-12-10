@@ -47,8 +47,8 @@ const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
-/// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 13] = [
+/// runtime knobs, launcher/display/memory switches, logging, and this switch itself.
+const RUNTIME_ONLY: [&str; 65] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -62,9 +62,69 @@ const RUNTIME_ONLY: [&str; 13] = [
     "LARP_LOG",
     "LARP_CARD_TIMES",
     "LARP_WARM_MANIFEST",
+    // Launcher paths & runtime knobs (adapted from Neo common/0006).
+    "LARP_GAME_DIR",
+    "LARP_CACHE_DIR",
+    "LARP_DATA_DIR",
+    "LARP_DLSS_PATH",
+    "LARP_FSR_PATH",
+    "LARP_DITTOSR_PATH",
+    "LARP_SDL_PATH",
+    "LARP_RESOLUTION",
+    "LARP_DISPLAY_MODE",
+    "LARP_FRAME_RATE",
+    "LARP_UPSCALER",
+    "LARP_UPSCALER_SCALE",
+    "LARP_DLSS_PRESET",
+    "LARP_FRAME_GENERATION",
+    "LARP_FRAME_GENERATOR",
+    "LARP_FG_BACKEND",
+    "LARP_REFLEX",
+    "LARP_REFLEX_SLEEP",
+    "LARP_SHARPENING",
+    "LARP_PLANE_FILTER",
+    "LARP_TURN_LIMIT",
+    "LARP_HDR",
+    "LARP_SKIP_INTRO",
+    "LARP_PERF_OVERLAY",
+    "LARP_PROMPTS",
+    "LARP_LANGUAGE",
+    "LARP_SEND_AS_PREPARED",
+    "LARP_SEND_AS_PREPARED_PARTS",
+    "LARP_DRIVER_CACHE_TRIM",
+    "LARP_CARD_RESERVE",
+    "LARP_CARD_TRIM",
+    "LARP_CARD_HEAP_MB",
+    "LARP_SHARE_POOL",
+    "LARP_UPLOAD_TRIM",
+    "LARP_UPLOAD_PRERESERVE",
+    "LARP_SNAPSHOT_POOL_CAP",
+    "LARP_KEPT_MIPS_MB",
+    "LARP_TEXHEAP_PACK",
+    "LARP_KEPT_BY_HEAP",
+    "LARP_RT_FAST_TRACE",
+    "LARP_RESIDENCY_PRIORITY",
+    "LARP_RESIDENCY_ALIAS_POOL",
+    "LARP_ALIAS_DIRECT",
+    "LARP_ARENA_KEEP",
+    "LARP_STREAM_SMALL_RESERVE",
+    "LARP_AUDIO_ASYNC",
+    "LARP_AUDIO_LOCK",
+    "LARP_AUDIO_PRIORITY",
+    "LARP_DENORMALS",
+    "LARP_SHORT_SPIN",
+    "LARP_WEATHER_FIX",
+    "LARP_ASYNC_PIPELINES",
 ];
 /// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
+const RUNTIME_ONLY_PREFIXES: [&str; 6] = [
+    "LARP_PRELOAD_",
+    "LARP_LOG_",
+    "LARP_NEO_",
+    "LARP_OPT_",
+    "LARP_DSTORAGE_",
+    "LARP_STAGE_",
+];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

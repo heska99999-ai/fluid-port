@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
+  - name: Upstream larp Repository & Community
+    url: https://github.com/larpcity/larp
+    about: Visit the upstream larpcity/larp repository for core issues and upstream updates.
   - name: Troubleshooting & Crash Guide
     url: https://github.com/heska99999-ai/fluid-port/blob/main/docs/troubleshooting-and-crashes.md
     about: Check known errors (0x887A0005/0006, exit codes, black world, audio, cache) first.

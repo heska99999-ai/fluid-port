@@ -460,7 +460,8 @@ struct Scheduler {
 
 /// Priority weights per class (low, normal, high and real-time), as the
 /// console's: about 10x per level, counted against request sizes.
-const COST: [u64; 3] = [100, 10, 1];
+const PRIORITY_CLASSES: usize = 4;
+const COST: [u64; PRIORITY_CLASSES] = [1000, 100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
@@ -490,9 +491,9 @@ struct Lanes {
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
-    clock: [u64; 3],
+    clock: [u64; PRIORITY_CLASSES],
     now: u64,
-    lane_now: [u64; 3],
+    lane_now: [u64; PRIORITY_CLASSES],
 }
 
 /// A queue's requests in the scheduler.
@@ -506,7 +507,7 @@ struct Lane {
     /// Submitted, by sequence number: reads not started (with when they
     /// were submitted, and their destination: [`Command::Read`]), status
     /// entries not written, reads running, and failures not yet reported.
-    reads: VecDeque<(u64, Request, Stamp, Option<Destination>)>,
+    reads: VecDeque<(u64, QueuedRequest, Stamp, Option<Destination>)>,
     statuses: VecDeque<(u64, Status)>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
@@ -515,16 +516,16 @@ struct Lane {
     closed: bool,
 }
 
-// SAFETY: requests point into title memory and our own objects, which stay
-// valid until the title has seen them complete; status arrays count their
-// references atomically.
+// SAFETY: requests point into title memory and our own objects; file sources
+// and status arrays count their references atomically, and title buffers stay
+// valid until the title has seen them complete.
 unsafe impl Send for Lane {}
 
 /// A read a worker runs.
 struct Job {
     lane: u64,
     seq: u64,
-    request: Request,
+    request: QueuedRequest,
     /// Its destination ([`Command::Read`]), taken when it has run.
     into: Option<Destination>,
     staging: u64,
@@ -595,9 +596,9 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staging: staging_override().unwrap_or(STAGING),
                     starved: false,
                     blocked: None,
-                    clock: [0; 3],
+                    clock: [0; PRIORITY_CLASSES],
                     now: 0,
-                    lane_now: [0; 3],
+                    lane_now: [0; PRIORITY_CLASSES],
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -691,6 +692,9 @@ fn work(scheduler: &'static Scheduler) {
             larp_gpu::mips::landed(into, result.is_ok());
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        // Release the file handle before taking the scheduler lock and before
+        // `Lanes::finish` publishes status completion.
+        job.request.release_file();
         lanes = scheduler.lock();
         lanes.finish(&job, result.map(drop));
         if std::mem::take(&mut lanes.starved) {
@@ -852,7 +856,7 @@ impl Lanes {
 impl Lane {
     fn new(priority: i8, capacity: u16) -> Lane {
         Lane {
-            class: priority.clamp(-1, 1).wrapping_add(1) as usize,
+            class: priority.clamp(-1, 2).wrapping_add(1) as usize,
             capacity: usize::from(capacity),
             clock: 0,
             unsubmitted: Vec::new(),
@@ -917,6 +921,7 @@ fn close_lane(id: u64) {
         return;
     };
     let mut dropped = Vec::new();
+    let mut dropped_requests = Vec::new();
     let mut lanes = scheduler.lock();
     let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
     let Some(lane) = queues.get_mut(&id) else {
@@ -926,6 +931,7 @@ fn close_lane(id: u64) {
     for command in lane.unsubmitted.drain(..) {
         if let Command::Read(r, into) = command {
             destinations.remove(r.address_destination());
+            dropped_requests.push(r);
             if let Some(into) = into {
                 dropped.push(into);
             }
@@ -933,6 +939,7 @@ fn close_lane(id: u64) {
     }
     for (_, r, _, into) in lane.reads.drain(..) {
         destinations.remove(r.address_destination());
+        dropped_requests.push(r);
         if let Some(into) = into {
             dropped.push(into);
         }
@@ -947,6 +954,7 @@ fn close_lane(id: u64) {
     lanes.lanes.remove(&id);
     scheduler.finished.notify_all();
     drop(lanes);
+    drop(dropped_requests);
     for into in dropped {
         larp_gpu::mips::landed(into, false);
     }
@@ -980,6 +988,52 @@ impl Request {
     /// (not with `PAGE_DESTINATION`).
     fn address_destination(&self) -> Option<(usize, usize)> {
         (self.options & PAGE_DESTINATION == 0).then_some((self.destination as usize, self.destination_size as usize))
+    }
+
+    /// Our file object for a file-backed request (`None` for memory sources,
+    /// unsupported options that never dereference `source`, or null).
+    fn file_source(&self) -> Option<*mut Instance<File>> {
+        (self.options & !(ZLIB | BCPACK) == 0 && !self.source.is_null())
+            .then(|| self.source.cast_mut().cast())
+    }
+}
+
+/// A queued read request, holding a reference on its file source (if any) so
+/// releasing an `IDStorageFile` after enqueueing cannot free it while the
+/// request is still queued or running.
+struct QueuedRequest {
+    request: Request,
+}
+
+impl QueuedRequest {
+    fn new(request: Request) -> Self {
+        if let Some(file) = request.file_source() {
+            add_ref_instance(file);
+        }
+        Self { request }
+    }
+
+    /// Releases the held file reference early (outside the scheduler lock and
+    /// before status completion is published).
+    fn release_file(&mut self) {
+        if let Some(file) = self.request.file_source() {
+            self.request.source = std::ptr::null();
+            release(file);
+        }
+    }
+}
+
+impl Drop for QueuedRequest {
+    fn drop(&mut self) {
+        self.release_file();
+    }
+}
+
+impl std::ops::Deref for QueuedRequest {
+    type Target = Request;
+
+    fn deref(&self) -> &Request {
+        &self.request
     }
 }
 
@@ -1015,7 +1069,7 @@ enum Command {
     /// in a mip handle's transient buffer holds the buffer's memory until
     /// the request has run (`larp_gpu::mips::landed`) or is dropped
     /// unrun (a queue closed).
-    Read(Request, Option<Destination>),
+    Read(QueuedRequest, Option<Destination>),
     Status(Status),
 }
 
@@ -1049,7 +1103,7 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let into = request
         .address_destination()
         .map(|(at, len)| larp_gpu::mips::destination(at, len));
-    queue(this, Command::Read(request, into));
+    queue(this, Command::Read(QueuedRequest::new(request), into));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -1286,8 +1340,8 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
     if request.options & MEMORY_SOURCE != 0 {
         return None;
     }
-    // SAFETY: a file object we created; the title keeps it open until the
-    // request completes.
+    // SAFETY: a file object we created; `QueuedRequest` holds a reference on
+    // it until the request finishes.
     unsafe { &*request.source.cast::<Instance<File>>() }
         .state
         .id
@@ -1326,7 +1380,75 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     stats::timed(Phase::Inflate, || inflate_into(source, out))
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ZlibBackend {
+    Libdeflate,
+    ZlibRs,
+}
+
+fn parse_zlib_backend(raw: Option<&str>) -> ZlibBackend {
+    match raw.map(str::trim) {
+        None | Some("") => ZlibBackend::Libdeflate,
+        Some(v) if v.eq_ignore_ascii_case("libdeflate") || v.eq_ignore_ascii_case("c") => {
+            ZlibBackend::Libdeflate
+        }
+        Some(v)
+            if v.eq_ignore_ascii_case("rs")
+                || v.eq_ignore_ascii_case("zlib-rs")
+                || v.eq_ignore_ascii_case("rust") =>
+        {
+            ZlibBackend::ZlibRs
+        }
+        Some(other) => {
+            tracing::warn!(
+                value = other,
+                "dstorage: unknown LARP_ZLIB_BACKEND, using libdeflate"
+            );
+            ZlibBackend::Libdeflate
+        }
+    }
+}
+
+fn zlib_backend() -> ZlibBackend {
+    static BACKEND: OnceLock<ZlibBackend> = OnceLock::new();
+    *BACKEND.get_or_init(|| {
+        let raw = std::env::var("LARP_ZLIB_BACKEND").ok();
+        let backend = parse_zlib_backend(raw.as_deref());
+        tracing::info!(?backend, "dstorage: zlib inflate backend");
+        backend
+    })
+}
+
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    match zlib_backend() {
+        ZlibBackend::Libdeflate => inflate_into_libdeflate(source, out),
+        ZlibBackend::ZlibRs => inflate_into_zlib_rs(source, out),
+    }
+}
+
+fn inflate_into_libdeflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    thread_local! {
+        static DECOMPRESSOR: std::cell::RefCell<libdeflater::Decompressor> =
+            std::cell::RefCell::new(libdeflater::Decompressor::new());
+    }
+    DECOMPRESSOR.with_borrow_mut(|decompressor| {
+        // Avoid passing a zero-length dangling slice pointer across FFI and keep
+        // exact `written <= out_len` parity for valid empty zlib streams when
+        // `out.is_empty()`.
+        let out_len = out.len();
+        let mut scratch = [0u8; 1];
+        let dest = if out_len == 0 { &mut scratch[..] } else { out };
+        match decompressor.zlib_decompress(source, dest) {
+            Ok(written) if written <= out_len => Ok(written),
+            other => {
+                tracing::debug!(?other, out_len, "dstorage: libdeflate zlib stream");
+                Err(INVALID_DATA)
+            }
+        }
+    })
+}
+
+fn inflate_into_zlib_rs(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -1370,32 +1492,13 @@ fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     })
 }
 
-const BCPACK_TABLES_FILE: &str = "bcpack-tables.bin";
-
-struct LoadedTables {
-    tables: Tables,
-    digest: [u8; 32],
-}
-
-fn bcpack_tables_loaded() -> &'static Result<LoadedTables, String> {
-    static TABLES: OnceLock<Result<LoadedTables, String>> = OnceLock::new();
-    TABLES.get_or_init(load_bcpack_tables)
-}
-
-/// Digest of the loaded external BCPack tables (or all zeroes if unavailable),
-/// mixed into [`store`]'s cache identity so replacing `bcpack-tables.bin`
-/// invalidates previously cached decodes.
-pub(super) fn bcpack_tables_digest() -> [u8; 32] {
-    bcpack_tables_loaded().as_ref().map_or([0u8; 32], |loaded| loaded.digest)
-}
-
-/// The BCPack format's constant tables, loaded once at runtime from an
-/// external `bcpack-tables.bin`. If missing or invalid, every BCPack request
-/// fails: one warning, then trace.
+/// The BCPack format's constant tables, parsed once for the process. If
+/// they do not parse every BCPack request fails: one warning, then debug.
 fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
+    static TABLES: OnceLock<Result<Tables, String>> = OnceLock::new();
     static WARNED: AtomicBool = AtomicBool::new(false);
-    match bcpack_tables_loaded() {
-        Ok(loaded) => Ok(&loaded.tables),
+    match TABLES.get_or_init(load_bcpack_tables) {
+        Ok(tables) => Ok(tables),
         Err(why) if !WARNED.swap(true, Ordering::Relaxed) => {
             tracing::warn!("dstorage: BCPack requests fail: {why}");
             Err(E_NOTIMPL)
@@ -1407,66 +1510,9 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
     }
 }
 
-fn bcpack_table_candidates(
-    exe_path: Option<&std::path::Path>,
-    data_dir: Option<&std::ffi::OsStr>,
-    home_dir: Option<&std::ffi::OsStr>,
-    cwd: Option<&std::path::Path>,
-) -> Vec<std::path::PathBuf> {
-    let mut out = Vec::new();
-    if let Some(exe_dir) = exe_path.and_then(std::path::Path::parent) {
-        out.push(exe_dir.join(BCPACK_TABLES_FILE));
-        if let Some(parent) = exe_dir.parent() {
-            out.push(parent.join(BCPACK_TABLES_FILE));
-        }
-    }
-    if let Some(dir) = data_dir.filter(|v| !v.is_empty()) {
-        out.push(std::path::Path::new(dir).join(BCPACK_TABLES_FILE));
-    }
-    if let Some(dir) = home_dir.filter(|v| !v.is_empty()) {
-        out.push(std::path::Path::new(dir).join(BCPACK_TABLES_FILE));
-    }
-    if let Some(dir) = cwd {
-        out.push(dir.join(BCPACK_TABLES_FILE));
-    }
-    out
-}
-
-fn load_bcpack_tables_path(path: &std::path::Path) -> Result<LoadedTables, String> {
-    let bytes = std::fs::read(path)
-        .map_err(|e| format!("reading external BCPack tables ({}): {e}", path.display()))?;
-    let tables = Tables::parse(&bytes)
-        .map_err(|e| format!("parsing external BCPack tables ({}): {e}", path.display()))?;
-    let digest = *blake3::hash(&bytes).as_bytes();
-    tracing::info!(path = %path.display(), "dstorage: loaded external BCPack tables");
-    Ok(LoadedTables { tables, digest })
-}
-
-/// Loads `bcpack-tables.bin` from `LARP_BCPACK_TABLES` (if set) or the first
-/// matching default runtime location beside `larp.exe`, the launcher root,
-/// `LARP_DATA_DIR`, `LARP_HOME`, or the working directory.
-fn load_bcpack_tables() -> Result<LoadedTables, String> {
-    if let Some(explicit) = std::env::var_os("LARP_BCPACK_TABLES").filter(|v| !v.is_empty()) {
-        return load_bcpack_tables_path(std::path::Path::new(&explicit));
-    }
-    let exe = std::env::current_exe().ok();
-    let data = std::env::var_os("LARP_DATA_DIR");
-    let home = std::env::var_os("LARP_HOME");
-    let cwd = std::env::current_dir().ok();
-    let candidates = bcpack_table_candidates(
-        exe.as_deref(),
-        data.as_deref(),
-        home.as_deref(),
-        cwd.as_deref(),
-    );
-    for path in &candidates {
-        if path.is_file() {
-            return load_bcpack_tables_path(path);
-        }
-    }
-    Err(format!(
-        "external {BCPACK_TABLES_FILE} not found (set LARP_BCPACK_TABLES or place {BCPACK_TABLES_FILE} beside larp.exe or in the launcher root; see README.md)"
-    ))
+/// The tables larp ships with.
+fn load_bcpack_tables() -> Result<Tables, String> {
+    Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
@@ -1496,7 +1542,8 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
     }
-    // SAFETY: a file object we created; the title keeps it open.
+    // SAFETY: a file object we created; `QueuedRequest` holds a reference on
+    // it until the request finishes.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let reader = state.reader();
     let file = reader.as_ref().unwrap_or(&state.file);
@@ -1804,9 +1851,9 @@ mod queue_tests {
             staging,
             starved: false,
             blocked: None,
-            clock: [0; 3],
+            clock: [0; PRIORITY_CLASSES],
             now: 0,
-            lane_now: [0; 3],
+            lane_now: [0; PRIORITY_CLASSES],
         }
     }
 
@@ -1831,8 +1878,38 @@ mod queue_tests {
             .get_mut(&id)
             .unwrap()
             .unsubmitted
-            .push(Command::Read(test_req(source_size, 0), None));
+            .push(Command::Read(QueuedRequest::new(test_req(source_size, 0)), None));
         lanes.submit(id);
+    }
+
+    #[test]
+    fn queue_priority_preserves_all_four_console_classes() {
+        let classes = [-1, 0, 1, 2].map(|priority| Lane::new(priority, 8).class);
+        assert_eq!(classes, [0, 1, 2, 3]);
+        assert_eq!(Lane::new(i8::MIN, 8).class, 0);
+        assert_eq!(Lane::new(i8::MAX, 8).class, 3);
+    }
+
+    #[test]
+    fn realtime_lane_has_its_own_virtual_clock_after_high_starts() {
+        let mut lanes = test_lanes(32 << 20);
+        lanes.lanes.insert(1, Lane::new(1, 8));
+        lanes.lanes.insert(2, Lane::new(1, 8));
+        lanes.lanes.insert(3, Lane::new(2, 8));
+        push_read(&mut lanes, 1, 1 << 20);
+        push_read(&mut lanes, 2, 1 << 20);
+        push_read(&mut lanes, 3, 1 << 20);
+
+        // The first high-priority request ties at virtual time zero and starts
+        // before real-time. Once high advances its class clock, real-time must
+        // win before another high lane; the old three-class clamp merged them.
+        let high = lanes.start().expect("high-priority request starts");
+        assert_eq!(high.lane, 1);
+        lanes.finish(&high, Ok(()));
+
+        let realtime = lanes.start().expect("real-time request starts next");
+        assert_eq!(realtime.lane, 3);
+        lanes.finish(&realtime, Ok(()));
     }
 
     #[test]
@@ -2136,33 +2213,256 @@ mod queue_tests {
         release(q);
     }
 
-    #[test]
-    fn bcpack_table_candidates_search_order() {
-        let candidates = bcpack_table_candidates(
-            Some(std::path::Path::new(r"D:\Larp\bin\larp.exe")),
-            Some(std::ffi::OsStr::new(r"D:\Larp\data")),
-            Some(std::ffi::OsStr::new(r"D:\Larp\home")),
-            Some(std::path::Path::new(r"D:\work")),
-        );
+    fn status_array_for_test(capacity: u32) -> Array {
+        let mut raw = std::ptr::null_mut();
         assert_eq!(
-            candidates,
-            vec![
-                std::path::PathBuf::from(r"D:\Larp\bin\bcpack-tables.bin"),
-                std::path::PathBuf::from(r"D:\Larp\bcpack-tables.bin"),
-                std::path::PathBuf::from(r"D:\Larp\data\bcpack-tables.bin"),
-                std::path::PathBuf::from(r"D:\Larp\home\bcpack-tables.bin"),
-                std::path::PathBuf::from(r"D:\work\bcpack-tables.bin"),
-            ]
+            create_status_array(std::ptr::null(), capacity, std::ptr::null(), std::ptr::null(), &mut raw),
+            S_OK
         );
+        raw.cast()
+    }
+
+    fn open_file_for_test(path: &std::path::Path) -> *mut Instance<File> {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut raw = std::ptr::null_mut();
+        assert_eq!(open_file(std::ptr::null(), wide.as_ptr(), std::ptr::null(), &mut raw), S_OK);
+        raw.cast()
     }
 
     #[test]
-    fn load_bcpack_tables_path_reports_missing_file() {
-        let err = load_bcpack_tables_path(std::path::Path::new(
-            r"Z:\nonexistent-fluid-port-bcpack-tables.bin",
-        ))
-        .err()
-        .expect("missing file must fail");
-        assert!(err.contains("reading external BCPack tables"), "{err}");
+    fn file_read_completes_after_title_releases_file_handle() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-file-addref-{}", std::process::id()));
+        let expected: Vec<u8> = (0..64u8).map(|b| b.wrapping_mul(3).wrapping_add(7)).collect();
+        std::fs::write(&path, &expected).unwrap();
+
+        let file = open_file_for_test(&path);
+        // SAFETY: newly created file with refcount 1.
+        assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 1);
+
+        let q = queue_for_test();
+        let array = status_array_for_test(1);
+        let mut out = [0u8; 32];
+        let req = Request {
+            options: 0,
+            destination: out.as_mut_ptr().cast(),
+            _page_offset: 0,
+            destination_size: out.len() as u32,
+            source: file.cast(),
+            offset: 16,
+            source_size: out.len() as u32,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        enqueue_request(q, &req);
+        // SAFETY: queue now holds a second reference on `file`.
+        assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 2);
+
+        // Title drops its own reference immediately after enqueueing, before Submit.
+        assert_eq!(release::<File>(file), 1);
+
+        enqueue_status(q, array, 0);
+        submit(q);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !is_complete(array, 0) {
+            assert!(std::time::Instant::now() < deadline, "file read did not complete in time");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        assert_eq!(status_result(array, 0), S_OK);
+        assert_eq!(&out[..], &expected[16..48]);
+        // `open_file` opens without `FILE_SHARE_DELETE`; immediate removal proves
+        // the worker released the last `IDStorageFile` reference and closed its
+        // OS handles before publishing status completion.
+        std::fs::remove_file(&path).unwrap();
+
+        release(array);
+        release(q);
+    }
+
+    #[test]
+    fn closing_queue_and_closed_enqueue_release_file_reference() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-file-close-{}", std::process::id()));
+        std::fs::write(&path, [0x5Au8; 64]).unwrap();
+        let file = open_file_for_test(&path);
+
+        let make_req = |options: u64, source_size: u32| Request {
+            options,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: source_size,
+            source: file.cast(),
+            offset: 0,
+            source_size,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+
+        // 1. Unsubmitted file read dropped by `close(q)` releases its reference.
+        let q1 = queue_for_test();
+        enqueue_request(q1, &make_req(0, 16));
+        assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 2);
+        close(q1);
+        assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 1);
+        release(q1);
+
+        // 2. Submitted-but-unstarted file read dropped by `close(q)` releases its reference.
+        let q2 = queue_for_test();
+        let scheduler = scheduler().unwrap();
+        let source_size = {
+            let mut lanes = scheduler.lock();
+            lanes.staged += 1;
+            u32::try_from(lanes.staging.max(1)).unwrap_or(u32::MAX)
+        };
+        enqueue_request(q2, &make_req(0, source_size));
+        assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 2);
+        {
+            let mut lanes = scheduler.lock();
+            // SAFETY: test holds `q2` until `release(q2)`.
+            let q_id = unsafe { (*q2).state.id };
+            lanes.submit(q_id);
+            assert_eq!(lanes.lanes[&q_id].reads.len(), 1);
+        }
+        close(q2);
+        {
+            let mut lanes = scheduler.lock();
+            lanes.staged -= 1;
+            scheduler.work.notify_all();
+        }
+        assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 1);
+        release(q2);
+
+        // 3. Enqueueing onto an already-closed queue releases its reference immediately.
+        let q3 = queue_for_test();
+        close(q3);
+        enqueue_request(q3, &make_req(0, 16));
+        assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 1);
+
+        // 4. Memory-source and unsupported-option requests do not touch `file`'s refcount.
+        let q4 = queue_for_test();
+        enqueue_request(q4, &make_req(MEMORY_SOURCE, 16));
+        enqueue_request(q4, &make_req(PAGE_DESTINATION, 16));
+        enqueue_request(q4, &make_req(1 << 23, 16));
+        assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 1);
+        close(q4);
+        release(q3);
+        release(q4);
+
+        assert_eq!(release::<File>(file), 0);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    fn zlib_compress_for_test(input: &[u8]) -> Vec<u8> {
+        let mut compressor = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
+        let mut compressed = vec![0u8; compressor.zlib_compress_bound(input.len())];
+        let len = compressor.zlib_compress(input, &mut compressed).unwrap();
+        compressed.truncate(len);
+        compressed
+    }
+
+    #[test]
+    fn libdeflate_and_zlib_rs_inflate_valid_streams_identically() {
+        let mut large = vec![0u8; 64 * 1024];
+        for (i, b) in large.iter_mut().enumerate() {
+            *b = if i % 7 == 0 {
+                (i.wrapping_mul(31) ^ (i >> 3)) as u8
+            } else {
+                (i & 0x0F) as u8
+            };
+        }
+
+        for payload in [b"fluid-port directstorage zlib chunk".as_slice(), large.as_slice()] {
+            let compressed = zlib_compress_for_test(payload);
+
+            // Exact-size output buffer.
+            let mut out_c = vec![0u8; payload.len()];
+            let mut out_rs = vec![0u8; payload.len()];
+            assert_eq!(inflate_into_libdeflate(&compressed, &mut out_c), Ok(payload.len()));
+            assert_eq!(inflate_into_zlib_rs(&compressed, &mut out_rs), Ok(payload.len()));
+            assert_eq!(out_c, payload);
+            assert_eq!(out_rs, payload);
+
+            // Oversized output buffer (stream ends short of `out`).
+            let mut big_c = vec![0xCCu8; payload.len() + 64];
+            let mut big_rs = vec![0xCCu8; payload.len() + 64];
+            assert_eq!(inflate_into_libdeflate(&compressed, &mut big_c), Ok(payload.len()));
+            assert_eq!(inflate_into_zlib_rs(&compressed, &mut big_rs), Ok(payload.len()));
+            assert_eq!(&big_c[..payload.len()], payload);
+            assert_eq!(&big_rs[..payload.len()], payload);
+
+            // Trailing alignment/padding bytes after the zlib stream.
+            let mut padded = compressed.clone();
+            padded.extend_from_slice(&[0x00, 0xDE, 0xAD, 0xBE, 0xEF]);
+            let mut pad_c = vec![0u8; payload.len()];
+            let mut pad_rs = vec![0u8; payload.len()];
+            assert_eq!(inflate_into_libdeflate(&padded, &mut pad_c), Ok(payload.len()));
+            assert_eq!(inflate_into_zlib_rs(&padded, &mut pad_rs), Ok(payload.len()));
+            assert_eq!(pad_c, payload);
+            assert_eq!(pad_rs, payload);
+
+            // Undersized output buffer fails with INVALID_DATA.
+            let mut small_c = vec![0u8; payload.len() - 1];
+            let mut small_rs = vec![0u8; payload.len() - 1];
+            assert_eq!(inflate_into_libdeflate(&compressed, &mut small_c), Err(INVALID_DATA));
+            assert_eq!(inflate_into_zlib_rs(&compressed, &mut small_rs), Err(INVALID_DATA));
+        }
+    }
+
+    #[test]
+    fn inflate_handles_empty_output_buffer_consistently() {
+        let empty_stream = zlib_compress_for_test(&[]);
+        assert_eq!(inflate_into_libdeflate(&empty_stream, &mut []), Ok(0));
+        assert_eq!(inflate_into_zlib_rs(&empty_stream, &mut []), Ok(0));
+
+        let mut spare = [0xAAu8; 8];
+        assert_eq!(inflate_into_libdeflate(&empty_stream, &mut spare), Ok(0));
+        assert_eq!(inflate_into_zlib_rs(&empty_stream, &mut spare), Ok(0));
+
+        let non_empty = zlib_compress_for_test(b"x");
+        assert_eq!(inflate_into_libdeflate(&non_empty, &mut []), Err(INVALID_DATA));
+        assert_eq!(inflate_into_zlib_rs(&non_empty, &mut []), Err(INVALID_DATA));
+    }
+
+    #[test]
+    fn inflate_rejects_corrupt_truncated_and_bad_adler32_streams() {
+        let valid = zlib_compress_for_test(b"integrity-checked payload for dstorage");
+        let mut out = vec![0u8; 128];
+
+        // Empty input.
+        assert_eq!(inflate_into_libdeflate(&[], &mut out), Err(INVALID_DATA));
+        assert_eq!(inflate_into_zlib_rs(&[], &mut out), Err(INVALID_DATA));
+
+        // Garbage header.
+        let garbage = [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07];
+        assert_eq!(inflate_into_libdeflate(&garbage, &mut out), Err(INVALID_DATA));
+        assert_eq!(inflate_into_zlib_rs(&garbage, &mut out), Err(INVALID_DATA));
+
+        // Truncated stream (missing checksum / final bits).
+        let truncated = &valid[..valid.len() - 2];
+        assert_eq!(inflate_into_libdeflate(truncated, &mut out), Err(INVALID_DATA));
+        assert_eq!(inflate_into_zlib_rs(truncated, &mut out), Err(INVALID_DATA));
+
+        // Corrupted Adler-32 checksum byte.
+        let mut bad_crc = valid.clone();
+        let last = bad_crc.len() - 1;
+        bad_crc[last] ^= 0x01;
+        assert_eq!(inflate_into_libdeflate(&bad_crc, &mut out), Err(INVALID_DATA));
+        assert_eq!(inflate_into_zlib_rs(&bad_crc, &mut out), Err(INVALID_DATA));
+    }
+
+    #[test]
+    fn zlib_backend_env_parser_defaults_to_libdeflate_and_supports_rs_fallback() {
+        assert_eq!(parse_zlib_backend(None), ZlibBackend::Libdeflate);
+        assert_eq!(parse_zlib_backend(Some("")), ZlibBackend::Libdeflate);
+        assert_eq!(parse_zlib_backend(Some("libdeflate")), ZlibBackend::Libdeflate);
+        assert_eq!(parse_zlib_backend(Some("C")), ZlibBackend::Libdeflate);
+        assert_eq!(parse_zlib_backend(Some("rs")), ZlibBackend::ZlibRs);
+        assert_eq!(parse_zlib_backend(Some("zlib-rs")), ZlibBackend::ZlibRs);
+        assert_eq!(parse_zlib_backend(Some("RUST")), ZlibBackend::ZlibRs);
+        assert_eq!(parse_zlib_backend(Some("  rs  ")), ZlibBackend::ZlibRs);
+        assert_eq!(parse_zlib_backend(Some("unexpected")), ZlibBackend::Libdeflate);
     }
 }

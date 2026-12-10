@@ -10,7 +10,7 @@
 //! the clock to presentation if a title paces by them.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -24,25 +24,117 @@ const ORIGIN: u32 = 0;
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
-/// Final spin-wait margin before a frame-wait deadline (`1.5 ms`), trading
-/// negligible tail CPU spin for sub-millisecond frame pacing jitter.
-const SPIN_MARGIN: Duration = Duration::from_micros(1500);
+/// Legacy final spin-wait margin (`1.5 ms`), used when `LARP_SHORT_SPIN=0`.
+const LEGACY_SPIN_MARGIN: Duration = Duration::from_micros(1500);
+/// Short final spin-wait margin (`250 us`) paired with a high-resolution
+/// waitable timer + yield before the final tail (`LARP_SHORT_SPIN`, default ON).
+const SHORT_SPIN_MARGIN: Duration = Duration::from_micros(250);
+
+/// Whether `LARP_SHORT_SPIN` uses a high-resolution waitable timer + yield with
+/// a `250 us` final busy-spin window (default ON; `0`/`off`/`false`/`no`
+/// reverts to the legacy `1.5 ms` spin window).
+fn parse_short_spin(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+fn short_spin_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_short_spin(std::env::var("LARP_SHORT_SPIN").ok().as_deref());
+        tracing::info!(
+            short_spin = on,
+            spin_us = spin_margin_for(on).as_micros() as u64,
+            "frame pacing: short-spin waitable timer (LARP_SHORT_SPIN=0 for legacy 1500 us spin)"
+        );
+        on
+    })
+}
+
+fn spin_margin_for(short_spin: bool) -> Duration {
+    if short_spin { SHORT_SPIN_MARGIN } else { LEGACY_SPIN_MARGIN }
+}
 
 /// Splits a wait duration into `(coarse_sleep, spin_tail)`: sleeps up to
-/// [`SPIN_MARGIN`] before the deadline and spins the remaining tail.
-fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
+/// `margin` before the deadline and spins the remaining tail.
+fn sleep_spin_split_with(wait: Duration, margin: Duration) -> (Duration, Duration) {
     if wait.is_zero() {
         return (Duration::ZERO, Duration::ZERO);
     }
-    if wait > SPIN_MARGIN {
-        (wait - SPIN_MARGIN, SPIN_MARGIN)
+    if wait > margin {
+        (wait - margin, margin)
     } else {
         (Duration::ZERO, wait)
     }
 }
 
-/// Hybrid sleep + `SPIN_MARGIN` spin tail wait; returns immediately when
-/// `wait` is zero.
+/// Per-thread high-resolution Windows waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`).
+struct HighResTimer(windows_sys::Win32::Foundation::HANDLE);
+
+impl HighResTimer {
+    fn create() -> Option<Self> {
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW,
+        };
+        const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+        // SAFETY: null security attributes and name create a private anonymous waitable timer.
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        (!handle.is_null()).then_some(Self(handle))
+    }
+
+    fn sleep(&self, dur: Duration) -> bool {
+        use windows_sys::Win32::System::Threading::{INFINITE, SetWaitableTimer, WaitForSingleObject};
+        // Negative value in 100-nanosecond intervals denotes relative due time.
+        let ticks_100ns = (dur.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
+        let due_time: i64 = -ticks_100ns;
+        // SAFETY: `self.0` is a valid handle owned by this thread; `due_time` outlives the call.
+        unsafe {
+            if SetWaitableTimer(self.0, &due_time, 0, None, std::ptr::null(), 0) == 0 {
+                return false;
+            }
+            WaitForSingleObject(self.0, INFINITE);
+            true
+        }
+    }
+}
+
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a valid non-null waitable timer handle.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+thread_local! {
+    static WAIT_TIMER: Option<HighResTimer> = HighResTimer::create();
+}
+
+fn sleep_high_res(dur: Duration) {
+    let slept = WAIT_TIMER
+        .try_with(|t| t.as_ref().is_some_and(|timer| timer.sleep(dur)))
+        .unwrap_or(false);
+    if !slept {
+        std::thread::sleep(dur);
+    }
+}
+
+/// Hybrid sleep + tail spin wait; returns immediately when `wait` is zero.
+/// With `LARP_SHORT_SPIN` (default ON), sleeps via a high-resolution waitable
+/// timer up to `250 us` before the deadline, yields any early wakeup down to
+/// `250 us`, and spins only the final `250 us`.
 fn sleep_then_spin(wait: Duration) {
     if wait.is_zero() {
         return;
@@ -50,9 +142,23 @@ fn sleep_then_spin(wait: Duration) {
     let Some(deadline) = Instant::now().checked_add(wait) else {
         return;
     };
-    let (coarse, _) = sleep_spin_split(wait);
+    let short = short_spin_enabled();
+    let margin = spin_margin_for(short);
+    let (coarse, _) = sleep_spin_split_with(wait, margin);
     if !coarse.is_zero() {
-        std::thread::sleep(coarse);
+        if short {
+            sleep_high_res(coarse);
+        } else {
+            std::thread::sleep(coarse);
+        }
+    }
+    if short {
+        while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+            if rem <= SHORT_SPIN_MARGIN {
+                break;
+            }
+            std::thread::yield_now();
+        }
     }
     while Instant::now() < deadline {
         std::hint::spin_loop();
@@ -243,23 +349,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sleep_spin_split_keeps_zero_overhead_and_caps_spin_tail_at_1500us() {
-        assert_eq!(sleep_spin_split(Duration::ZERO), (Duration::ZERO, Duration::ZERO));
+    fn sleep_spin_split_keeps_zero_overhead_and_caps_spin_tail_for_short_and_legacy_modes() {
+        // Legacy 1500 us mode (`LARP_SHORT_SPIN=0`)
         assert_eq!(
-            sleep_spin_split(Duration::from_micros(500)),
+            sleep_spin_split_with(Duration::ZERO, LEGACY_SPIN_MARGIN),
+            (Duration::ZERO, Duration::ZERO)
+        );
+        assert_eq!(
+            sleep_spin_split_with(Duration::from_micros(500), LEGACY_SPIN_MARGIN),
             (Duration::ZERO, Duration::from_micros(500))
         );
         assert_eq!(
-            sleep_spin_split(Duration::from_micros(1500)),
+            sleep_spin_split_with(Duration::from_micros(1500), LEGACY_SPIN_MARGIN),
             (Duration::ZERO, Duration::from_micros(1500))
         );
         assert_eq!(
-            sleep_spin_split(Duration::from_micros(1501)),
+            sleep_spin_split_with(Duration::from_micros(1501), LEGACY_SPIN_MARGIN),
             (Duration::from_micros(1), Duration::from_micros(1500))
         );
         assert_eq!(
-            sleep_spin_split(SIXTIETH),
+            sleep_spin_split_with(SIXTIETH, LEGACY_SPIN_MARGIN),
             (Duration::from_micros(16_667 - 1500), Duration::from_micros(1500))
+        );
+
+        // Short 250 us mode (`LARP_SHORT_SPIN`, default ON)
+        assert_eq!(
+            sleep_spin_split_with(Duration::ZERO, SHORT_SPIN_MARGIN),
+            (Duration::ZERO, Duration::ZERO)
+        );
+        assert_eq!(
+            sleep_spin_split_with(Duration::from_micros(250), SHORT_SPIN_MARGIN),
+            (Duration::ZERO, Duration::from_micros(250))
+        );
+        assert_eq!(
+            sleep_spin_split_with(Duration::from_micros(251), SHORT_SPIN_MARGIN),
+            (Duration::from_micros(1), Duration::from_micros(250))
+        );
+        assert_eq!(
+            sleep_spin_split_with(SIXTIETH, SHORT_SPIN_MARGIN),
+            (Duration::from_micros(16_667 - 250), Duration::from_micros(250))
         );
 
         let t0 = Instant::now();
@@ -267,5 +395,20 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_millis(5));
 
         sleep_then_spin(Duration::MAX);
+    }
+
+    #[test]
+    fn short_spin_switch_defaults_on_and_reverts_to_1500us_when_disabled() {
+        assert!(parse_short_spin(None));
+        assert!(parse_short_spin(Some("")));
+        assert!(parse_short_spin(Some("1")));
+        assert!(parse_short_spin(Some(" 1 ")));
+        assert!(parse_short_spin(Some("on")));
+        assert!(parse_short_spin(Some("true")));
+        for off in ["0", " 0 ", "off", "OFF", "false", "False", "no", "NO"] {
+            assert!(!parse_short_spin(Some(off)), "{off:?} must disable LARP_SHORT_SPIN");
+        }
+        assert_eq!(spin_margin_for(true), Duration::from_micros(250));
+        assert_eq!(spin_margin_for(false), Duration::from_micros(1500));
     }
 }

@@ -626,6 +626,15 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// Non-blocking peek of a title pipeline's host pipeline for read-only draw
+/// probes so they never queue or trigger a pipeline wait before `prepare`.
+pub(crate) fn peek_host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    make::peek(&pipeline(this).host)
+}
+
 /// The quad mask variant of a title pipeline's host pipeline: its pixel
 /// program's variant in place of the program (`Shader::quad_translated`), or a
 /// pixel stage that kills by the mask where it has none, and the sample mask
@@ -1217,5 +1226,27 @@ mod stream_tests {
         let mut bad = program(&[]);
         bad.code = vec![0xFF, 0xFF];
         assert_eq!(super::store_flags(&bad), (true, true, true));
+    }
+
+    #[test]
+    fn peek_host_pipeline_is_non_blocking_and_handles_null_or_unmade() {
+        assert!(super::peek_host_pipeline(std::ptr::null_mut()).is_none());
+        let pending = std::sync::Arc::new(super::make::Pending::new(Vec::new(), None));
+        assert!(super::make::peek(&pending).is_none());
+        let pipeline = Box::new(super::Pipeline {
+            object: crate::object::Object::new(&super::FUNCTIONS),
+            packet: [0; 8],
+            shaders: Vec::new(),
+            bound: std::sync::atomic::AtomicBool::new(false),
+            host: std::sync::Arc::clone(&pending),
+            quad: std::sync::OnceLock::new(),
+            builder: false,
+        });
+        let raw = Box::into_raw(pipeline);
+        // Non-blocking peek returns None without triggering compilation or waiting.
+        assert!(super::peek_host_pipeline(raw.cast::<crate::object::Object>().cast_const()).is_none());
+        assert!(super::make::peek(&pending).is_none());
+        // SAFETY: constructed above with Box::into_raw and never handed out.
+        drop(unsafe { Box::from_raw(raw) });
     }
 }

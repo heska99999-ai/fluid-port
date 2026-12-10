@@ -242,7 +242,7 @@ struct Feed {
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
-    staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+    staging: Staging::with_max_idle("upload memory of the fed graphics heap", uploads_made, 2),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
@@ -274,19 +274,24 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
     FEED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Releases idle upload arenas of the feed and of its shards ([`shards`]).
+/// Releases idle upload arenas of the feed and of its shards ([`shards`]),
+/// dropping the D3D12 upload buffers outside every lock.
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
-    let mut released = match FEED.try_lock() {
-        Ok(mut feed) => feed.staging.trim(finished, now).len(),
-        Err(_) => return,
-    };
-    for shard in shards() {
-        if let Ok(mut shard) = shard.try_lock() {
-            released += shard.staging.trim(finished, now).len();
-        }
+    let mut released = Vec::new();
+    if let Ok(mut feed) = FEED.try_lock() {
+        released.extend(feed.staging.trim(finished, now));
     }
-    if released != 0 {
-        tracing::debug!(arenas = released, "fed graphics heap: released idle upload arenas");
+    for shard in shards() {
+        let shard_released = match shard.try_lock() {
+            Ok(mut shard) => shard.staging.trim(finished, now),
+            Err(_) => continue,
+        };
+        released.extend(shard_released);
+    }
+    let count = released.len();
+    drop(released);
+    if count != 0 {
+        tracing::debug!(arenas = count, "fed graphics heap: released idle upload arenas");
     }
 }
 
@@ -828,7 +833,7 @@ fn shards() -> &'static [Mutex<Shard>] {
         (0..n)
             .map(|_| {
                 Mutex::new(Shard {
-                    staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+                    staging: Staging::with_max_idle("upload memory of the fed graphics heap", uploads_made, 1),
                     queued: Vec::new(),
                     counts: [0; 2 * EVENTS + 6],
                 })

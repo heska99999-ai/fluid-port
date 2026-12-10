@@ -64,8 +64,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
     D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2, ID3D12Heap,
-    ID3D12Resource,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2, ID3D12Device,
+    ID3D12Heap, ID3D12Resource,
 };
 
 const PAGE: usize = 64 << 10;
@@ -98,6 +98,8 @@ struct Layout {
     /// (`crate::regions::pool_placements`).
     placement: u64,
     heaps: Vec<ID3D12Heap>,
+    /// Residency priority assigned to each heap in [`Self::heaps`] (`#4650` / `#4684`).
+    priorities: Vec<crate::residency::Priority>,
     places: HashMap<usize, Place>,
 }
 
@@ -273,6 +275,51 @@ enum Why {
     NoHeap,
 }
 
+/// Residency priority for an alias-pool heap (`#4650`, Pack 13 M1).
+///
+/// All alias-pool heaps (both tier-2 unified heaps and tier-1 split RT/DS,
+/// texture, and buffer heaps) receive `Critical` (`HIGH`) so WDDM protects the
+/// shared alias pool on 12 GB cards at the same priority as render targets and
+/// depth buffers and evicts cold streamed textures first.
+const fn heap_priority(_one_heap: bool, _heap_index: usize) -> crate::residency::Priority {
+    crate::residency::Priority::Critical
+}
+
+/// Refreshes residency priority and synchronously repromotes all live
+/// alias-pool heaps back into local VRAM after a transient WDDM pressure event
+/// (`#4684`).
+pub(crate) fn repromote_heaps(device: &ID3D12Device) {
+    if !crate::residency::alias_pool_enabled() {
+        return;
+    }
+    let (mut critical, mut elevated) = (Vec::new(), Vec::new());
+    {
+        let g = state();
+        if let Some(s) = g.as_ref() {
+            for layout in &s.layouts {
+                for (heap, &priority) in layout.heaps.iter().zip(&layout.priorities) {
+                    match priority {
+                        crate::residency::Priority::Critical => critical.push(heap.clone()),
+                        crate::residency::Priority::Elevated | crate::residency::Priority::Low => {
+                            elevated.push(heap.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut moved = 0usize;
+    if crate::residency::repromote_heaps(device, &critical, crate::residency::Priority::Critical) {
+        moved += critical.len();
+    }
+    if crate::residency::repromote_heaps(device, &elevated, crate::residency::Priority::Elevated) {
+        moved += elevated.len();
+    }
+    if moved > 0 {
+        tracing::debug!(heaps = moved, "alias pool: repromoted heaps to local VRAM after pressure");
+    }
+}
+
 /// Which heap a resource of `desc` goes in on a host whose heaps hold one
 /// kind: targets, other textures, buffers.
 fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
@@ -383,6 +430,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         [D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS]
     };
     let mut heaps: Vec<ID3D12Heap> = Vec::new();
+    let mut priorities: Vec<crate::residency::Priority> = Vec::new();
     let mut held = 0u64;
     for (n, there) in placed.iter().enumerate() {
         let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
@@ -405,9 +453,14 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             return Err(Why::NoHeap);
         };
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
+        let priority = heap_priority(one_heap, n);
+        if crate::residency::alias_pool_enabled() {
+            crate::residency::set_heap(&host.device, &heap, priority);
+        }
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
         held += desc.SizeInBytes;
         heaps.push(heap);
+        priorities.push(priority);
     }
     let own: u64 = ones.iter().map(|o| o.size).sum();
     COUNT[LAID_OUT].fetch_add(1, Relaxed);
@@ -430,7 +483,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         .enumerate()
         .map(|(i, o)| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc }))
         .collect();
-    Ok(Layout { range, placement, heaps, places })
+    Ok(Layout { range, placement, heaps, priorities, places })
 }
 
 /// The size and alignment of a texture of `desc` made castable to `casts`,
@@ -487,4 +540,19 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::heap_priority;
+    use crate::residency::Priority;
+
+    #[test]
+    fn alias_pool_heap_priority_protects_targets_and_unified_heaps() {
+        // Tier 2 unified heap and all Tier 1 alias-pool heaps receive Critical (HIGH).
+        assert_eq!(heap_priority(true, 0), Priority::Critical);
+        assert_eq!(heap_priority(false, 0), Priority::Critical);
+        assert_eq!(heap_priority(false, 1), Priority::Critical);
+        assert_eq!(heap_priority(false, 2), Priority::Critical);
+    }
 }

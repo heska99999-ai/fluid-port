@@ -64,25 +64,43 @@ impl Mode {
     }
 }
 
-/// A title callback and its context (addresses, so tasks can cross threads).
+/// A title callback (or pre-captured async completion routine) and its context
+/// (addresses, so tasks can cross threads without re-reading freed blocks).
 #[derive(Clone, Copy)]
-struct Task {
-    context: usize,
-    callback: usize,
+enum Task {
+    Callback { context: usize, callback: usize },
+    Completion { block: usize, routine: usize },
 }
 
 impl Task {
     fn new(context: *mut c_void, callback: Callback) -> Task {
-        Task {
+        Task::Callback {
             context: context as usize,
             callback: callback as usize,
         }
     }
 
+    fn completion(block: *mut AsyncBlock, routine: CompletionRoutine) -> Task {
+        Task::Completion {
+            block: block as usize,
+            routine: routine as usize,
+        }
+    }
+
     fn run(self, canceled: bool) {
-        // SAFETY: built from a `Callback` in `new`.
-        let callback: Callback = unsafe { std::mem::transmute(self.callback) };
-        callback(self.context as *mut c_void, canceled);
+        match self {
+            Task::Callback { context, callback } => {
+                // SAFETY: built from a `Callback` in `Task::new`.
+                let callback: Callback = unsafe { std::mem::transmute(callback) };
+                callback(context as *mut c_void, canceled);
+            }
+            Task::Completion { block, routine } => {
+                // SAFETY: `routine` was pre-captured from `(*block).callback`
+                // before `OP_CLEANUP` and `status.store` (`#5490`).
+                let routine: CompletionRoutine = unsafe { std::mem::transmute(routine) };
+                routine(block as *mut AsyncBlock);
+            }
+        }
     }
 }
 
@@ -919,13 +937,6 @@ fn complete_with_context(
 }
 
 fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
-    extern "system" fn complete(block: *mut c_void, _canceled: bool) {
-        let block = block.cast::<AsyncBlock>();
-        // SAFETY: read before the status was published; see below.
-        if let Some(routine) = unsafe { (*block).callback } {
-            routine(block);
-        }
-    }
     if result == E_PENDING {
         return;
     }
@@ -936,11 +947,17 @@ fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, requi
         }
         state.completing = true;
     }
-    // Read before publishing: once the status is set, the title may free
-    // the block.
+    // Pre-capture the completion routine AND retain an `Arc<Queue>` before
+    // `OP_CLEANUP` or publishing `status`: once cleanup runs or status leaves
+    // `E_PENDING`, the title may close the queue handle or reuse/free `block`
+    // (`#5490`).
     // SAFETY: a block in flight is valid; status stays `E_PENDING` until
     // published below.
-    let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
+    let (target_queue, routine) = unsafe {
+        let routine = (*block).callback;
+        let target_queue = routine.and_then(|_| queue((*block).queue));
+        (target_queue, routine)
+    };
     let (status, size) = words(block);
     let release_now = result < 0 || required_size == 0;
     if release_now {
@@ -970,9 +987,9 @@ fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, requi
         state.done = true;
         call.finished.notify_all();
     }
-    if routine.is_some() {
-        let task = Task::new(block.cast(), complete);
-        match queue(handle) {
+    if let Some(routine) = routine {
+        let task = Task::completion(block, routine);
+        match target_queue {
             Some(queue) if queue.submit(COMPLETION, 0, task) == S_OK => {}
             _ => task.run(true),
         }
@@ -2324,5 +2341,70 @@ mod tests {
             assert_eq!(hr, terminal, "round {round}: wait=true must never return E_PENDING");
         }
         XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn complete_call_retains_queue_and_precaptured_routine_across_cleanup_and_block_mutation() {
+        static RAN: AtomicUsize = AtomicUsize::new(0);
+        RAN.store(0, Ordering::SeqCst);
+
+        extern "system" fn completion(block: *mut AsyncBlock) {
+            // SAFETY: `block` stays allocated for the duration of this test;
+            // we verify `complete_call` invoked the pre-captured routine even
+            // after `OP_CLEANUP` cleared `(*block).callback` and closed the
+            // caller's queue handle.
+            assert!(unsafe { (*block).callback }.is_none());
+            RAN.fetch_add(1, Ordering::SeqCst);
+        }
+
+        extern "system" fn mutating_cleanup_provider(
+            op: u32,
+            data: *const ProviderData,
+        ) -> HRESULT {
+            if op == OP_CLEANUP {
+                // SAFETY: `data` and `data.block` are valid during `OP_CLEANUP`.
+                unsafe {
+                    let block = (*data).block;
+                    let q = (*block).queue;
+                    (*block).queue = std::ptr::null();
+                    (*block).callback = None;
+                    // Drop the caller's last handle to the queue inside cleanup;
+                    // `complete_call`'s retained `Arc<Queue>` must keep it alive.
+                    XTaskQueueCloseHandle(q);
+                }
+            }
+            S_OK
+        }
+
+        // Immediate completion port runs synchronously inside `queue.submit`
+        // once `complete_call` finishes publishing status.
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 3 /* Immediate */, &mut q), S_OK);
+        assert!(!q.is_null());
+
+        let mut block = Box::new(AsyncBlock {
+            queue: q,
+            context: std::ptr::null_mut(),
+            callback: Some(completion),
+            internal: [0; 4],
+        });
+        assert_eq!(
+            XAsyncBegin(
+                &mut *block,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                Some(mutating_cleanup_provider),
+            ),
+            S_OK
+        );
+
+        XAsyncComplete(&mut *block, S_OK, 0);
+        assert_eq!(XAsyncGetStatus(&mut *block, false), S_OK);
+        assert_eq!(
+            RAN.load(Ordering::SeqCst),
+            1,
+            "pre-captured completion routine must run via retained Arc<Queue>"
+        );
     }
 }

@@ -228,6 +228,17 @@ pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
     list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).collect()
 }
 
+/// Whether submission of this title list orders the whole batch behind
+/// earlier work on the other host queue.
+pub(crate) fn has_setup_sync(this: This) -> bool {
+    // SAFETY: the submitter passes a closed title list or null.
+    !this.is_null()
+        && unsafe { &*this.cast::<List>() }
+            .syncs
+            .load(std::sync::atomic::Ordering::Relaxed)
+            != 0
+}
+
 /// Runs `f` on the host list and draw state of the title's list `this`, if it is one of
 /// ours (its function table is ours) and has a host list: for work of the layer's that a
 /// hooked call of the title records in the middle of the list (`crate::rt`).
@@ -305,7 +316,7 @@ const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 /// (each keeps its state's built pool, [`crate::draw::State::spare_bytes`],
 /// itself capped per state): spare states are only a cache — a state past
 /// this budget is dropped, not grown.
-const SPARE_STATES_BYTES: u64 = 32 << 20;
+const SPARE_STATES_BYTES: u64 = 96 << 20;
 
 struct SpareStates {
     states: Vec<crate::draw::State>,
@@ -332,24 +343,53 @@ fn spare_state() -> crate::draw::State {
     }
 }
 
+/// Effective byte budget for [`SPARE_STATES`], bounded by
+/// `LARP_SNAPSHOT_POOL_CAP` (default 64 MiB) when enabled.
+fn spare_states_budget() -> u64 {
+    match crate::host::snapshot_pool_cap_bytes() {
+        Some(cap) => SPARE_STATES_BYTES.min(cap),
+        None => SPARE_STATES_BYTES,
+    }
+}
+
+/// Effective retained upload-byte budget for [`IDLE`], bounded by
+/// `LARP_SNAPSHOT_POOL_CAP` (default 64 MiB) when enabled.
+fn idle_upload_budget() -> u64 {
+    match crate::host::snapshot_pool_cap_bytes() {
+        Some(cap) => IDLE_MOST.1.min(cap),
+        None => IDLE_MOST.1,
+    }
+}
+
 /// Keeps `state` if it fits under the count cap and the byte budget; a
 /// state it does not keep is given back, for the caller to drop after
 /// letting go of [`SPARE_STATES`] (freeing it is not done under the lock).
 #[must_use]
 fn keep_spare(spare: &mut SpareStates, state: crate::draw::State) -> Option<crate::draw::State> {
     let bytes = state.spare_bytes() as u64;
-    keep_spare_counted(spare, state, bytes)
+    keep_spare_with_budget(spare, state, bytes, spare_states_budget())
 }
 
 /// [`keep_spare`] with the state's counted bytes given, the budget
 /// arithmetic of its own for the tests.
 #[must_use]
+#[cfg(test)]
 fn keep_spare_counted(
     spare: &mut SpareStates,
     state: crate::draw::State,
     bytes: u64,
 ) -> Option<crate::draw::State> {
-    if spare.states.len() < IDLE_MOST.0 && spare.bytes.saturating_add(bytes) <= SPARE_STATES_BYTES {
+    keep_spare_with_budget(spare, state, bytes, SPARE_STATES_BYTES)
+}
+
+#[must_use]
+fn keep_spare_with_budget(
+    spare: &mut SpareStates,
+    state: crate::draw::State,
+    bytes: u64,
+    budget: u64,
+) -> Option<crate::draw::State> {
+    if spare.states.len() < IDLE_MOST.0 && spare.bytes.saturating_add(bytes) <= budget {
         spare.bytes += bytes;
         spare.states.push(state);
         None
@@ -391,6 +431,18 @@ mod spare_state_tests {
         assert_eq!(spare.states.len(), IDLE_MOST.0);
         assert!(keep_spare_counted(&mut spare, Default::default(), 0).is_some());
         assert_eq!(spare.states.len(), IDLE_MOST.0, "a state past the count cap must not be kept");
+    }
+
+    #[test]
+    fn spare_states_respect_snapshot_pool_cap_64mb() {
+        let cap = crate::host::SNAPSHOT_POOL_CAP_DEFAULT;
+        assert_eq!(cap, 64 << 20);
+        let mut spare = empty();
+        assert!(keep_spare_with_budget(&mut spare, Default::default(), 32 << 20, cap).is_none());
+        assert!(keep_spare_with_budget(&mut spare, Default::default(), 32 << 20, cap).is_none());
+        assert_eq!(spare.bytes, cap);
+        assert!(keep_spare_with_budget(&mut spare, Default::default(), 1, cap).is_some());
+        assert_eq!(spare.states.len(), 2);
     }
 }
 
@@ -476,16 +528,22 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             drop(rejected);
         }
         if !to_idle.is_empty() {
-            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-            for (host, bytes) in to_idle {
-                if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-                    idle.0.push(Idle(host, bytes));
-                    idle.1 += bytes;
-                } else {
-                    #[cfg(feature = "diagnostics")]
-                    crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+            let max_bytes = idle_upload_budget();
+            let mut rejected = Vec::new();
+            {
+                let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+                for (host, bytes) in to_idle {
+                    if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= max_bytes {
+                        idle.0.push(Idle(host, bytes));
+                        idle.1 += bytes;
+                    } else {
+                        #[cfg(feature = "diagnostics")]
+                        crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                        rejected.push(host);
+                    }
                 }
             }
+            drop(rejected);
         }
         return;
     }
@@ -515,14 +573,20 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // goes; and its allocators' leases.
         host.release();
         let bytes = host.scratch_kept();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
-            idle.1 += bytes;
-        } else {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::HostListsOver, 1);
-        }
+        let max_bytes = idle_upload_budget();
+        let rejected = {
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= max_bytes {
+                idle.0.push(Idle(host, bytes));
+                idle.1 += bytes;
+                None
+            } else {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                Some(host)
+            }
+        };
+        drop(rejected);
     }
 }
 
@@ -559,6 +623,10 @@ fn cut(this: This, wait: ValueWait) {
     let Some(current) = list.host.as_ref() else {
         return;
     };
+    list.state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .flush_kept(current);
     if current.untouched() {
         list.gate.push(wait);
         return;
@@ -648,6 +716,10 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
     let Some(current) = list.host.as_ref() else {
         return;
     };
+    list.state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .flush_kept(current);
     if list.gate.is_empty()
         && current.untouched()
         && let Some(last) = list.earlier.last()
@@ -1047,6 +1119,9 @@ extern "system" fn close(this: This) -> HRESULT {
     );
     crate::stageprof::flush_record_local();
     if let Some(host) = host_list(this) {
+        // SAFETY: the title passes one of our lists.
+        let state = unsafe { &(*this.cast::<List>()).state };
+        state.lock().unwrap_or_else(|e| e.into_inner()).flush_kept(host);
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
     }
@@ -1057,6 +1132,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         return E_INVALIDARG;
     }
     larp_tracy::title_thread_name("title: records lists");
+    recording_priority();
     let _zone = larp_tracy::zone!("list: reset");
     crate::dlssfg::discard_recording(this);
     // Every submission of the list has run (submissions are waited for).
@@ -1082,6 +1158,82 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         state.reset(pipeline);
     });
     S_OK
+}
+
+/// The title's recording threads (`LARP_OPT_RECORD_PRIORITY`, from `#3751`):
+/// raises any thread that resets one of the title's lists below
+/// `THREAD_PRIORITY_HIGHEST` to `HIGHEST` so the title's 14 `HIGHEST` job
+/// threads do not starve list recording on `<=8`-core CPUs, and restores its
+/// original priority in `ab` off-phases.
+fn recording_priority() {
+    if crate::perf_flags::opt_record_priority() == 0 {
+        return;
+    }
+    let want = record_priority_wanted();
+    #[cfg(not(windows))]
+    let _ = want;
+    #[cfg(windows)]
+    {
+        use std::cell::Cell;
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, GetCurrentThreadId, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY,
+            THREAD_PRIORITY_HIGHEST,
+        };
+        const UNSEEN: i32 = i32::MIN;
+        const LEFT: i32 = i32::MAX;
+        thread_local! {
+            static RAISED_FROM: Cell<i32> = const { Cell::new(UNSEEN) };
+            static NAMED: Cell<bool> = const { Cell::new(false) };
+        }
+        RAISED_FROM.with(|from| {
+            let was = from.get();
+            if was == LEFT || (!want && was == UNSEEN) {
+                return;
+            }
+            // SAFETY: pseudo-handle of the current thread only.
+            unsafe {
+                let thread = GetCurrentThread();
+                if want && was == UNSEEN {
+                    let now = GetThreadPriority(thread);
+                    let raised = now < THREAD_PRIORITY_HIGHEST.0
+                        && SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST).is_ok();
+                    from.set(if raised { now } else { LEFT });
+                    if !NAMED.with(|n| n.replace(true)) {
+                        tracing::info!(
+                            thread = GetCurrentThreadId(),
+                            priority = now,
+                            "recording threads: a thread that records the title's lists {}",
+                            if raised { "raised to HIGHEST" } else { "left as it is" },
+                        );
+                    }
+                } else if !want && was != UNSEEN && SetThreadPriority(thread, THREAD_PRIORITY(was)).is_ok() {
+                    from.set(UNSEEN);
+                }
+            }
+        });
+    }
+}
+
+static RECORD_PRIORITY_PHASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+fn record_priority_wanted() -> bool {
+    match crate::perf_flags::opt_record_priority() {
+        0 => false,
+        1 => true,
+        _ => RECORD_PRIORITY_PHASE.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+pub(crate) fn record_priority_line() {
+    if crate::perf_flags::record_priority_if_read() != 2 {
+        return;
+    }
+    let was = RECORD_PRIORITY_PHASE.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+    tracing::info!(
+        "recording threads (LARP_OPT_RECORD_PRIORITY=ab): {} over the frames of the line above, {} from now",
+        if was { "raised" } else { "as the title made them" },
+        if was { "as the title made them" } else { "raised" },
+    );
 }
 
 /// A resource barrier as titles pass it: type, flags, then a resource and
@@ -1137,20 +1289,37 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             },
             ..*b
         }),
-        2 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                // A depth texture's unordered access is its colour twin's
-                // (the host gives the depth texture none): the barrier is
-                // on the texture shaders write, one of the layer's own.
-                match crate::resource::twin_resource(b.first) {
-                    Some(twin) => twin.as_raw().cast_const().cast(),
-                    None => host(b.first)?,
+        2 => {
+            if !b.first.is_null()
+                && let Some((_, Some(twin))) = crate::resource::host_side(b.first)
+            {
+                list.holds_twin(&twin);
+                // Mark the twin as queried in diagnostics builds without
+                // requiring extra methods on `Twin`.
+                let _ = crate::resource::twin_resource(b.first);
+                if twin.enhanced() {
+                    // Enhanced-barrier twin: emit scoped Enhanced Texture barriers
+                    // rather than mixing legacy ResourceBarrier on it.
+                    crate::barriers::record_twin_uav(list, &twin.colour.texture);
+                    if let Some(plane) = &twin.plane {
+                        crate::barriers::record_twin_uav(list, &plane.texture);
+                    }
+                    return None;
                 }
-            },
-            ..*b
-        }),
+                return Some(Barrier {
+                    first: twin.colour.texture.as_raw().cast_const().cast(),
+                    ..*b
+                });
+            }
+            Some(Barrier {
+                first: if b.first.is_null() {
+                    b.first
+                } else {
+                    host(b.first)?
+                },
+                ..*b
+            })
+        }
         _ => None,
     }
 }
@@ -1985,33 +2154,89 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
     0
 }
 
-/// `DispatchX` calls since the last report line, by the value of their
-/// flags.
 #[cfg(feature = "diagnostics")]
-static DISPATCH_X: std::sync::Mutex<std::collections::BTreeMap<u32, u64>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+pub(crate) const RECORDING_SHARDS: usize = 32;
 
-/// Of the `DispatchX` calls with [`USE_THREAD_DIMENSIONS`] that reached the
-/// host since the last report line: the threads they asked for and the
-/// groups dispatched for them.
+/// Recording threads use separate counter shards while the report drains them.
 #[cfg(feature = "diagnostics")]
-static DISPATCH_X_RUN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+pub(crate) fn recording_shard() -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! { static SHARD: usize = NEXT.fetch_add(1, Relaxed) % RECORDING_SHARDS; }
+    SHARD.with(|&shard| shard)
+}
+
+/// `DispatchX` counts for the title's thread-dimension and wave-size flags,
+/// other flag combinations, and the thread and group totals that ran.
+#[cfg(feature = "diagnostics")]
+#[repr(align(64))]
+struct DispatchCounts {
+    common: [std::sync::atomic::AtomicU64; 4],
+    ran: [std::sync::atomic::AtomicU64; 2],
+    other: std::sync::Mutex<std::collections::BTreeMap<u32, u64>>,
+}
+
+#[cfg(feature = "diagnostics")]
+static DISPATCH_X: [DispatchCounts; RECORDING_SHARDS] = [const {
+    DispatchCounts {
+        common: [const { std::sync::atomic::AtomicU64::new(0) }; 4],
+        ran: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
+        other: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+    }
+}; RECORDING_SHARDS];
+
+#[cfg(feature = "diagnostics")]
+const DISPATCH_FLAGS: [u32; 4] = [0, USE_THREAD_DIMENSIONS, 0x8000, 0x8000 | USE_THREAD_DIMENSIONS];
 
 /// A `DispatchX` call with [`USE_THREAD_DIMENSIONS`] goes to the host: the
 /// threads it asked for and the groups dispatched for it.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn note_dispatch_x(threads: u64, groups: u64) {
-    DISPATCH_X_RUN[0].fetch_add(threads, std::sync::atomic::Ordering::Relaxed);
-    DISPATCH_X_RUN[1].fetch_add(groups, std::sync::atomic::Ordering::Relaxed);
+    use std::sync::atomic::Ordering::Relaxed;
+    let counts = &DISPATCH_X[recording_shard()];
+    counts.ran[0].fetch_add(threads, Relaxed);
+    counts.ran[1].fetch_add(groups, Relaxed);
+}
+
+#[cfg(feature = "diagnostics")]
+fn record_dispatch_x_flags(flags: u32) {
+    let counts = &DISPATCH_X[recording_shard()];
+    if let Some(i) = DISPATCH_FLAGS.iter().position(|&common| common == flags) {
+        counts.common[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        *counts.other.lock().unwrap_or_else(|e| e.into_inner()).entry(flags).or_default() += 1;
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+fn drain_dispatch_x() -> (std::collections::BTreeMap<u32, u64>, [u64; 2]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut by = std::collections::BTreeMap::<u32, u64>::new();
+    let mut ran = [0u64, 0u64];
+    for shard in &DISPATCH_X {
+        for (flags, count) in DISPATCH_FLAGS.into_iter().zip(&shard.common) {
+            let n = count.swap(0, Relaxed);
+            if n != 0 {
+                *by.entry(flags).or_default() += n;
+            }
+        }
+        let other = std::mem::take(&mut *shard.other.lock().unwrap_or_else(|e| e.into_inner()));
+        for (flags, n) in other {
+            *by.entry(flags).or_default() += n;
+        }
+        for (total, count) in ran.iter_mut().zip(&shard.ran) {
+            *total += count.swap(0, Relaxed);
+        }
+    }
+    (by, ran)
 }
 
 /// The report's line of `DispatchX` calls by flags.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn dispatch_x_line(frames: f64) {
-    let by = std::mem::take(&mut *DISPATCH_X.lock().unwrap_or_else(|e| e.into_inner()));
+    let (by, ran) = drain_dispatch_x();
     let by: Vec<String> = by.iter().map(|(flags, n)| format!("{flags:#x}: {:.1}", *n as f64 / frames)).collect();
-    let [threads, groups] =
-        [0, 1].map(|k| DISPATCH_X_RUN[k].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    let [threads, groups] = ran.map(|n| n as f64 / frames);
     tracing::debug!(
         "  DispatchX calls per frame by their flags: [{}]; those with bit 5 (x y z count threads) that ran asked for \
          {threads:.1} threads and {groups:.1} groups were dispatched (each count divided by the program's group size, \
@@ -2032,9 +2257,7 @@ const USE_THREAD_DIMENSIONS: u32 = 1 << 5;
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     let _zone = larp_tracy::zone_fine!("list: dispatch");
     #[cfg(feature = "diagnostics")]
-    {
-        *DISPATCH_X.lock().unwrap_or_else(|e| e.into_inner()).entry(flags).or_default() += 1;
-    }
+    record_dispatch_x_flags(flags);
     state::dispatch_x(this, x, y, z, flags & USE_THREAD_DIMENSIONS != 0);
 }
 
@@ -2543,10 +2766,20 @@ extern "system" fn execute_indirect(
         return;
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if !seen.contains(&(signature as usize)) {
-        seen.push(signature as usize);
+    thread_local! {
+        static RECENT: [std::cell::Cell<Option<usize>>; 16] = const { [const { std::cell::Cell::new(None) }; 16] };
+    }
+    static SEEN: std::sync::Mutex<Option<crate::host::FastSet<usize>>> = std::sync::Mutex::new(None);
+    let key = signature as usize;
+    let first = RECENT.with(|recent| {
+        let index = (((key >> 4) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize;
+        let slot = &recent[index];
+        if slot.replace(Some(key)) == Some(key) {
+            return false;
+        }
+        SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key)
+    });
+    if first {
         tracing::warn!(
             stride,
             ?args,
@@ -3030,3 +3263,38 @@ pub(crate) fn submitted_as(this: This) -> This {
 
 #[cfg(test)]
 mod wait_tests;
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod dispatch_shard_tests {
+    use super::*;
+
+    #[test]
+    fn sharded_dispatch_x_counts_aggregate_across_threads() {
+        let _ = drain_dispatch_x();
+        let handles: Vec<_> = (0..4)
+            .map(|i| {
+                std::thread::spawn(move || {
+                    assert!(recording_shard() < RECORDING_SHARDS);
+                    record_dispatch_x_flags(0);
+                    record_dispatch_x_flags(USE_THREAD_DIMENSIONS);
+                    record_dispatch_x_flags(0x8000);
+                    record_dispatch_x_flags(0x8000 | USE_THREAD_DIMENSIONS);
+                    record_dispatch_x_flags(0x1234 + i);
+                    note_dispatch_x(64, 1);
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let (by, ran) = drain_dispatch_x();
+        assert_eq!(by.get(&0), Some(&4));
+        assert_eq!(by.get(&USE_THREAD_DIMENSIONS), Some(&4));
+        assert_eq!(by.get(&0x8000), Some(&4));
+        assert_eq!(by.get(&(0x8000 | USE_THREAD_DIMENSIONS)), Some(&4));
+        for i in 0..4 {
+            assert_eq!(by.get(&(0x1234 + i)), Some(&1));
+        }
+        assert_eq!(ran, [256, 4]);
+    }
+}

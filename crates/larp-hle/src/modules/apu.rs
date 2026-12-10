@@ -21,13 +21,144 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use opus_pure::OpusDecoder;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
+
+/// Safe wrapper around static C `libopus` (`opusic-sys`, AVX2/SSE4.1 runtime SIMD).
+struct OpusDecoder {
+    raw: *mut opusic_sys::OpusDecoder,
+    channels: usize,
+}
+
+// SAFETY: each `OpusDecoder` is owned exclusively by one `Stream` under its
+// per-stream `Mutex`, and libopus decoder state holds no thread-local data.
+unsafe impl Send for OpusDecoder {}
+
+impl Drop for OpusDecoder {
+    fn drop(&mut self) {
+        // SAFETY: `self.raw` was allocated by `opus_decoder_create`.
+        unsafe { opusic_sys::opus_decoder_destroy(self.raw) };
+    }
+}
+
+impl OpusDecoder {
+    fn new(sample_rate: i32, channels: usize) -> Result<Self, i32> {
+        if !(1..=2).contains(&channels) {
+            return Err(opusic_sys::OPUS_BAD_ARG);
+        }
+        let mut err = 0;
+        // SAFETY: `err` is valid for writes; libopus validates sample rate and channels.
+        let raw = unsafe {
+            opusic_sys::opus_decoder_create(sample_rate, channels as std::ffi::c_int, &mut err)
+        };
+        if err != opusic_sys::OPUS_OK || raw.is_null() {
+            if !raw.is_null() {
+                // SAFETY: created above.
+                unsafe { opusic_sys::opus_decoder_destroy(raw) };
+            }
+            return Err(if err != opusic_sys::OPUS_OK { err } else { opusic_sys::OPUS_ALLOC_FAIL });
+        }
+        Ok(Self { raw, channels })
+    }
+
+    fn channels(&self) -> usize {
+        self.channels
+    }
+
+    fn reset_state(&mut self) -> Result<(), i32> {
+        // SAFETY: `self.raw` is a live decoder; `OPUS_RESET_STATE` takes no extra args.
+        let rc = unsafe {
+            opusic_sys::opus_decoder_ctl(self.raw, opusic_sys::OPUS_RESET_STATE as std::ffi::c_int)
+        };
+        if rc == opusic_sys::OPUS_OK { Ok(()) } else { Err(rc) }
+    }
+
+    /// Decodes one non-empty Opus packet into interleaved `f32` PCM (`pcm.len() >= frame_size * channels`).
+    fn decode(&mut self, packet: &[u8], frame_size: usize, pcm: &mut [f32]) -> Result<usize, i32> {
+        if packet.is_empty()
+            || frame_size == 0
+            || pcm.len() < frame_size.saturating_mul(self.channels)
+        {
+            return Err(opusic_sys::OPUS_BAD_ARG);
+        }
+        let Ok(len) = i32::try_from(packet.len()) else {
+            return Err(opusic_sys::OPUS_BAD_ARG);
+        };
+        let Ok(fs) = std::ffi::c_int::try_from(frame_size) else {
+            return Err(opusic_sys::OPUS_BAD_ARG);
+        };
+        // SAFETY: `self.raw` is valid, `packet` has `len` readable bytes, and
+        // `pcm` holds at least `frame_size * self.channels` `f32` elements.
+        let frames = unsafe {
+            opusic_sys::opus_decode_float(
+                self.raw,
+                packet.as_ptr(),
+                len,
+                pcm.as_mut_ptr(),
+                fs,
+                0,
+            )
+        };
+        if frames < 0 { Err(frames) } else { Ok(frames as usize) }
+    }
+
+    /// Decodes one non-empty Opus packet into interleaved `i16` PCM (`pcm.len() >= frame_size * channels`).
+    #[cfg(test)]
+    fn decode_i16(&mut self, packet: &[u8], frame_size: usize, pcm: &mut [i16]) -> Result<usize, i32> {
+        if packet.is_empty()
+            || frame_size == 0
+            || pcm.len() < frame_size.saturating_mul(self.channels)
+        {
+            return Err(opusic_sys::OPUS_BAD_ARG);
+        }
+        let Ok(len) = i32::try_from(packet.len()) else {
+            return Err(opusic_sys::OPUS_BAD_ARG);
+        };
+        let Ok(fs) = std::ffi::c_int::try_from(frame_size) else {
+            return Err(opusic_sys::OPUS_BAD_ARG);
+        };
+        // SAFETY: `self.raw` is valid, `packet` has `len` readable bytes, and
+        // `pcm` holds at least `frame_size * self.channels` `i16` elements.
+        let frames = unsafe {
+            opusic_sys::opus_decode(
+                self.raw,
+                packet.as_ptr(),
+                len,
+                pcm.as_mut_ptr(),
+                fs,
+                0,
+            )
+        };
+        if frames < 0 { Err(frames) } else { Ok(frames as usize) }
+    }
+
+    /// Runs libopus packet-loss concealment (`data = NULL, len = 0`) for `frame_size` frames.
+    #[cfg(test)]
+    fn decode_plc(&mut self, frame_size: usize, pcm: &mut [f32]) -> Result<usize, i32> {
+        if frame_size == 0 || pcm.len() < frame_size.saturating_mul(self.channels) {
+            return Err(opusic_sys::OPUS_BAD_ARG);
+        }
+        let Ok(fs) = std::ffi::c_int::try_from(frame_size) else {
+            return Err(opusic_sys::OPUS_BAD_ARG);
+        };
+        // SAFETY: `self.raw` is valid; null packet pointer + 0 length invokes PLC.
+        let frames = unsafe {
+            opusic_sys::opus_decode_float(
+                self.raw,
+                std::ptr::null(),
+                0,
+                pcm.as_mut_ptr(),
+                fs,
+                0,
+            )
+        };
+        if frames < 0 { Err(frames) } else { Ok(frames as usize) }
+    }
+}
 
 const E_NOTIMPL: HRESULT = 0x8000_4001_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
@@ -926,7 +1057,63 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opus_pure::{Application, OpusEncoder};
+
+    enum Application {
+        Audio,
+    }
+
+    struct OpusEncoder {
+        raw: *mut opusic_sys::OpusEncoder,
+        channels: usize,
+    }
+
+    impl Drop for OpusEncoder {
+        fn drop(&mut self) {
+            // SAFETY: `self.raw` was allocated by `opus_encoder_create`.
+            unsafe { opusic_sys::opus_encoder_destroy(self.raw) };
+        }
+    }
+
+    impl OpusEncoder {
+        fn new(sample_rate: i32, channels: usize, app: Application) -> Result<Self, i32> {
+            let application = match app {
+                Application::Audio => opusic_sys::OPUS_APPLICATION_AUDIO as std::ffi::c_int,
+            };
+            let mut err = 0;
+            // SAFETY: `err` is valid for writes.
+            let raw = unsafe {
+                opusic_sys::opus_encoder_create(
+                    sample_rate,
+                    channels as std::ffi::c_int,
+                    application,
+                    &mut err,
+                )
+            };
+            if err != opusic_sys::OPUS_OK || raw.is_null() {
+                if !raw.is_null() {
+                    // SAFETY: created above.
+                    unsafe { opusic_sys::opus_encoder_destroy(raw) };
+                }
+                return Err(err);
+            }
+            Ok(Self { raw, channels })
+        }
+
+        fn encode(&mut self, pcm: &[f32], frame_size: usize, out: &mut [u8]) -> Result<usize, i32> {
+            assert!(pcm.len() >= frame_size * self.channels);
+            // SAFETY: `self.raw` is valid and `pcm`/`out` have the declared sizes.
+            let n = unsafe {
+                opusic_sys::opus_encode_float(
+                    self.raw,
+                    pcm.as_ptr(),
+                    frame_size as std::ffi::c_int,
+                    out.as_mut_ptr(),
+                    out.len() as i32,
+                )
+            };
+            if n < 0 { Err(n) } else { Ok(n as usize) }
+        }
+    }
 
     fn id(kind: u32, stream: u32) -> CommandId {
         CommandId {
@@ -1543,6 +1730,68 @@ mod tests {
         assert_eq!(on_title, expected);
         assert_eq!(on_ours, expected);
         assert!(out_title == out_ours, "the same frames decoded on either thread");
+    }
+
+    #[test]
+    fn libopus_decoder_create_decode_f32_i16_reset_and_plc() {
+        // Invalid channel counts and sample rates are rejected cleanly.
+        assert!(OpusDecoder::new(48_000, 0).is_err());
+        assert!(OpusDecoder::new(48_000, 3).is_err());
+        assert!(OpusDecoder::new(44_100, 2).is_err());
+        assert!(OpusDecoder::new(0, 1).is_err());
+
+        for channels in [1usize, 2] {
+            let tone: Vec<f32> = (0..960 * channels)
+                .map(|i| {
+                    let frame = (i / channels) as f32;
+                    let freq = if i % channels == 0 { 440.0 } else { 660.0 };
+                    (frame * freq * std::f32::consts::TAU / 48_000.0).sin() * 0.5
+                })
+                .collect();
+            let mut enc = OpusEncoder::new(48_000, channels, Application::Audio).unwrap();
+            let mut packet = [0u8; 1500];
+            let n = enc.encode(&tone, 960, &mut packet).unwrap();
+            assert!(n > 0);
+
+            let mut dec = OpusDecoder::new(48_000, channels).unwrap();
+            assert_eq!(dec.channels(), channels);
+
+            // Empty packet slice is rejected rather than invoking PLC.
+            let mut f32_pcm = vec![0.0f32; 960 * channels];
+            assert!(dec.decode(&[], 960, &mut f32_pcm).is_err());
+
+            // Decode to f32 PCM and verify non-silent finite signal.
+            assert_eq!(dec.decode(&packet[..n], 960, &mut f32_pcm), Ok(960));
+            assert!(f32_pcm.iter().all(|s| s.is_finite()));
+            let energy: f32 = f32_pcm.iter().map(|s| s * s).sum::<f32>() / f32_pcm.len() as f32;
+            assert!(energy > 0.01, "channels={channels} f32 energy={energy}");
+
+            // Packet-loss concealment produces 960 finite samples without crashing.
+            let mut plc_pcm = vec![f32::NAN; 960 * channels];
+            assert_eq!(dec.decode_plc(960, &mut plc_pcm), Ok(960));
+            assert!(plc_pcm.iter().all(|s| s.is_finite()));
+
+            // Reset state restores clean initial decoder state: decoding the
+            // same first packet again matches a brand-new decoder bit-for-bit.
+            assert_eq!(dec.reset_state(), Ok(()));
+            let mut after_reset = vec![0.0f32; 960 * channels];
+            assert_eq!(dec.decode(&packet[..n], 960, &mut after_reset), Ok(960));
+            let mut fresh = OpusDecoder::new(48_000, channels).unwrap();
+            let mut fresh_out = vec![0.0f32; 960 * channels];
+            assert_eq!(fresh.decode(&packet[..n], 960, &mut fresh_out), Ok(960));
+            assert_eq!(
+                after_reset.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                fresh_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "reset_state must match a freshly created decoder (channels={channels})"
+            );
+
+            // Decode to i16 PCM and verify non-silent audio.
+            let mut i16_dec = OpusDecoder::new(48_000, channels).unwrap();
+            let mut i16_pcm = vec![0i16; 960 * channels];
+            assert_eq!(i16_dec.decode_i16(&packet[..n], 960, &mut i16_pcm), Ok(960));
+            let peak = i16_pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+            assert!(peak > 1000, "channels={channels} i16 peak={peak}");
+        }
     }
 }
 

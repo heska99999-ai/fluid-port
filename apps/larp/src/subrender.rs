@@ -43,8 +43,11 @@
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::{Cell, UnsafeCell};
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::sync::{OnceLock, RwLock};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use larp_game::subrender::{Act, By, Fill, Subrender, Table};
 
@@ -103,82 +106,195 @@ impl Live {
     }
 }
 
+const SHARDS: usize = 64;
+const TRACK_CACHE: usize = 1024;
+const VIEW_CACHE_LEN: usize = 64;
+
+#[derive(Default)]
+struct RecordHasher(u64);
+
+impl Hasher for RecordHasher {
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_usize(byte as usize);
+        }
+    }
+
+    fn write_usize(&mut self, word: usize) {
+        self.0 = (self.0.rotate_left(5) ^ word as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type RecordMap<K, V> = HashMap<K, V, BuildHasherDefault<RecordHasher>>;
+
 /// Cache-line-padded shard to avoid cross-core RwLock cache-line bouncing
 /// across added subrender recording threads (slots 5..=7).
 #[repr(align(64))]
-struct Shard<T>(std::sync::RwLock<Option<T>>);
+struct Shard<K, V>(RwLock<Option<RecordMap<K, V>>>);
 
-const TRACK_SHARDS: usize = 64;
-const SHADOW_VIEW_SHARDS: usize = 16;
-const FIB_HASH_64: usize = 0x9E37_79B9_7F4A_7C15_u64 as usize;
+impl<K: Copy + Eq + Hash, V: Copy> Shard<K, V> {
+    const EMPTY: Self = Self(RwLock::new(None));
+
+    fn get(&self, key: K) -> Option<V> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&key).copied()
+    }
+
+    #[cold]
+    fn get_or_make(&self, key: K, make: impl FnOnce() -> V) -> V {
+        if let Some(value) = self.get(key) {
+            return value;
+        }
+        let mut map = self.0.write().unwrap_or_else(|e| e.into_inner());
+        *map.get_or_insert_with(Default::default).entry(key).or_insert_with(make)
+    }
+}
+
+#[inline]
+fn cache_slot(hash: u64, len: usize) -> usize {
+    // Take high bits so regularly spaced records don't all hit one slot.
+    (hash.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - len.ilog2())) as usize
+}
+
+type TrackCells = [AtomicU64; 6];
+type ViewKey = (usize, usize, usize);
+
+/// Direct-mapped per-thread cache entry read directly by `larp_track_cell`'s
+/// pure-GPR fast path (`size_of == 16`, layout fixed for asm indexing).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TrackCacheEntry {
+    key: usize,
+    cells: *const TrackCells,
+}
+
+const _: () = assert!(size_of::<TrackCacheEntry>() == 16);
+const _: () = assert!(std::mem::offset_of!(TrackCacheEntry, key) == 0);
+const _: () = assert!(std::mem::offset_of!(TrackCacheEntry, cells) == 8);
+const _: () = assert!(TRACK_CACHE == 1024);
+
+/// Windows TLS index (`0..64` lives in TEB `gs:[0x1480 + idx * 8]`) holding
+/// each thread's `*mut TrackCacheEntry` base pointer for `larp_track_cell`'s
+/// pure-GPR fast path. `u32::MAX` until lazily allocated via `TlsAlloc()`.
+static TRACK_TLS_SLOT: AtomicU32 = AtomicU32::new(u32::MAX);
+
+unsafe extern "system" {
+    fn TlsAlloc() -> u32;
+    fn TlsSetValue(dw_tls_index: u32, lp_tls_value: *const core::ffi::c_void) -> i32;
+}
+
+/// Returns the shared Windows TLS slot (or `u32::MAX` if `TlsAlloc` failed).
+fn track_tls_slot() -> u32 {
+    let slot = TRACK_TLS_SLOT.load(Ordering::Acquire);
+    if slot != u32::MAX {
+        return slot;
+    }
+    // SAFETY: plain Win32 TLS slot allocation; `TLS_OUT_OF_INDEXES == u32::MAX`.
+    let allocated = unsafe { TlsAlloc() };
+    if allocated == u32::MAX {
+        return u32::MAX;
+    }
+    match TRACK_TLS_SLOT.compare_exchange(u32::MAX, allocated, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => allocated,
+        Err(existing) => existing,
+    }
+}
+
+/// Ensures the current thread's `TRACK_TLS` table pointer is published to its
+/// Windows TEB `TlsSlots` entry so `larp_track_cell` hits the pure-GPR fast path.
+#[inline]
+fn publish_track_tls(table: *const TrackCacheEntry) {
+    TRACK_TLS_BOUND.with(|bound| {
+        if bound.get() {
+            return;
+        }
+        let slot = track_tls_slot();
+        if slot < 64 {
+            // SAFETY: `table` points to this thread's `TRACK_TLS` storage, valid
+            // for the entire lifetime of this thread.
+            if unsafe { TlsSetValue(slot, table.cast()) } != 0 {
+                bound.set(true);
+            }
+        }
+    });
+}
+
+thread_local! {
+    /// Per-thread direct-mapped cache for [`TRACK`] entries (which are
+    /// `'static` and never removed), read lock-free in pure-GPR asm by
+    /// `larp_track_cell` and populated on miss by `track_cell`.
+    static TRACK_TLS: UnsafeCell<[TrackCacheEntry; TRACK_CACHE]> =
+        const { UnsafeCell::new([TrackCacheEntry { key: 0, cells: std::ptr::null() }; TRACK_CACHE]) };
+    /// Whether this thread's `TRACK_TLS` base pointer has been stored in `TRACK_TLS_SLOT`.
+    static TRACK_TLS_BOUND: Cell<bool> = const { Cell::new(false) };
+    /// Per-thread 64-slot direct-mapped cache for [`SHADOW_VIEWS`].
+    static VIEW_CACHE: [Cell<(ViewKey, usize)>; VIEW_CACHE_LEN] =
+        const { [const { Cell::new(((0, 0, 0), 0)) }; VIEW_CACHE_LEN] };
+}
 
 /// The pointers a texture's state record would hold for the queue slots
 /// behind the build's five (two for each: `first_use_rec`, `worker_xrec`),
 /// by the record's address. A record's cells are never taken away: the
 /// title clears a record it allocates, and so are they then.
-static TRACK: [Shard<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>; TRACK_SHARDS] =
-    [const { Shard(std::sync::RwLock::new(None)) }; TRACK_SHARDS];
-
-const TRACK_CACHE: usize = 1024;
-
-thread_local! {
-    /// Per-thread direct-mapped cache for [`TRACK`] entries (which are
-    /// `'static` and never removed), avoiding `RwLock` and SipHash overhead
-    /// on the added recording threads' texture-state tracking hot path.
-    static TRACK_TLS: [std::cell::Cell<(usize, *const [std::sync::atomic::AtomicU64; 6])>; TRACK_CACHE] =
-        const { [const { std::cell::Cell::new((0, std::ptr::null())) }; TRACK_CACHE] };
-}
-
-#[inline]
-fn track_slot(entry: usize) -> usize {
-    ((entry >> 4).wrapping_mul(FIB_HASH_64) >> (usize::BITS - 10)) & (TRACK_CACHE - 1)
-}
-
-#[inline]
-fn track_shard(entry: usize) -> &'static std::sync::RwLock<Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>> {
-    let idx = (entry.wrapping_mul(FIB_HASH_64) >> (usize::BITS - 6)) & (TRACK_SHARDS - 1);
-    &TRACK[idx].0
-}
+static TRACK: [Shard<usize, &'static TrackCells>; SHARDS] = [const { Shard::EMPTY }; SHARDS];
 
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
 /// (5 to 7).
-extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
+extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const AtomicU64 {
     let at = ((slot - BUILT) * 2 + kind).min(5);
-    let idx = track_slot(entry);
-    let cached = TRACK_TLS.with(|c| c[idx].get());
-    if cached.0 == entry && !cached.1.is_null() {
-        // SAFETY: cached points to a leaked `'static [AtomicU64; 6]`.
-        return unsafe { &(*cached.1)[at] };
-    }
-    let shard = track_shard(entry);
-    let cells: &'static [std::sync::atomic::AtomicU64; 6] =
-        if let Some(&cells) = shard.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
-            cells
-        } else {
-            let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
-            *map.get_or_insert_with(Default::default)
-                .entry(entry)
-                .or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])))
-        };
-    TRACK_TLS.with(|c| c[idx].set((entry, std::ptr::from_ref(cells))));
-    &cells[at]
+    let cells = TRACK_TLS.with(|cache| {
+        let base = cache.get().cast::<TrackCacheEntry>();
+        publish_track_tls(base);
+        let idx = cache_slot((entry >> 4) as u64, TRACK_CACHE);
+        // SAFETY: `TRACK_TLS` is thread-local; only this thread accesses it.
+        let cached = unsafe { &mut *base.add(idx) };
+        if cached.key == entry && !cached.cells.is_null() {
+            return cached.cells;
+        }
+        let cells: &'static TrackCells = TRACK[(entry >> 6) & (SHARDS - 1)]
+            .get_or_make(entry, || Box::leak(Box::new([const { AtomicU64::new(0) }; 6])));
+        cached.key = entry;
+        cached.cells = cells as *const TrackCells;
+        cached.cells
+    });
+    // SAFETY: `cells` points to a leaked `'static` `[AtomicU64; 6]` and `at <= 5`.
+    unsafe { &(*cells)[at] }
 }
 
 /// After the title cleared a record it just allocated (`entry`).
 fn track_made(entry: usize, _: usize) {
-    let idx = track_slot(entry);
-    let cached = TRACK_TLS.with(|c| c[idx].get());
-    if cached.0 == entry && !cached.1.is_null() {
-        // SAFETY: cached points to a leaked `'static [AtomicU64; 6]`.
-        for cell in unsafe { &*cached.1 }.iter() {
+    let hit = TRACK_TLS.with(|cache| {
+        let base = cache.get().cast::<TrackCacheEntry>();
+        let idx = cache_slot((entry >> 4) as u64, TRACK_CACHE);
+        // SAFETY: `TRACK_TLS` is thread-local; only this thread accesses it.
+        let cached = unsafe { *base.add(idx) };
+        if cached.key == entry && !cached.cells.is_null() {
+            // SAFETY: `cells` is a leaked `'static` `[AtomicU64; 6]`.
+            Some(unsafe { &*cached.cells })
+        } else {
+            None
+        }
+    });
+    if let Some(cells) = hit {
+        for cell in cells {
             cell.store(0, Ordering::Relaxed);
         }
         return;
     }
-    let shard = track_shard(entry);
-    if let Some(&cells) = shard.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
-        TRACK_TLS.with(|c| c[idx].set((entry, std::ptr::from_ref(cells))));
-        for cell in cells.iter() {
+    if let Some(cells) = TRACK[(entry >> 6) & (SHARDS - 1)].get(entry) {
+        TRACK_TLS.with(|cache| {
+            let base = cache.get().cast::<TrackCacheEntry>();
+            publish_track_tls(base);
+            let idx = cache_slot((entry >> 4) as u64, TRACK_CACHE);
+            // SAFETY: `TRACK_TLS` is thread-local; only this thread accesses it.
+            unsafe {
+                *base.add(idx) = TrackCacheEntry { key: entry, cells: cells as *const TrackCells };
+            }
+        });
+        for cell in cells {
             cell.store(0, Ordering::Relaxed);
         }
     }
@@ -191,22 +307,7 @@ struct View([u8; 32]);
 
 /// An added thread's views of the shadow maps' depth targets, by the row,
 /// the thread and the target.
-static SHADOW_VIEWS: [Shard<std::collections::HashMap<(usize, usize, usize), usize>>; SHADOW_VIEW_SHARDS] =
-    [const { Shard(std::sync::RwLock::new(None)) }; SHADOW_VIEW_SHARDS];
-
-const SHADOW_CACHE: usize = 256;
-
-thread_local! {
-    static SHADOW_TLS: [std::cell::Cell<((usize, usize, usize), usize)>; SHADOW_CACHE] =
-        const { [const { std::cell::Cell::new(((0, 0, 0), 0)) }; SHADOW_CACHE] };
-}
-
-#[inline]
-fn shadow_view_shard(row: usize, thread: usize, index: usize) -> &'static std::sync::RwLock<Option<std::collections::HashMap<(usize, usize, usize), usize>>> {
-    let mix = row ^ thread.wrapping_shl(4) ^ index;
-    let idx = (mix.wrapping_mul(FIB_HASH_64) >> (usize::BITS - 4)) & (SHADOW_VIEW_SHARDS - 1);
-    &SHADOW_VIEWS[idx].0
-}
+static SHADOW_VIEWS: [Shard<ViewKey, usize>; SHARDS] = [const { Shard::EMPTY }; SHARDS];
 
 /// The view of target `index` of the row at `row` for the thread whose
 /// index byte is `scaled / 16`. The title's five views of a target differ
@@ -215,26 +316,23 @@ fn shadow_view_shard(row: usize, thread: usize, index: usize) -> &'static std::s
 /// on one thread: an added thread's is a copy of the first thread's, taken
 /// again at every use so that it follows the title's making the views anew.
 extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
-    let thread = scaled >> 4;
-    let key = (row, thread, index);
-    let slot = ((key.0 ^ key.1.rotate_left(13) ^ key.2.rotate_left(29)).wrapping_mul(FIB_HASH_64)
-        >> (usize::BITS - 8))
-        & (SHADOW_CACHE - 1);
-    let cached = SHADOW_TLS.with(|c| c[slot].get());
-    let view = if cached.1 != 0 && cached.0 == key {
-        cached.1
-    } else {
-        let shard = shadow_view_shard(row, thread, index);
-        let known = shard.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
-        let view = known.unwrap_or_else(|| {
-            let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
-            *map.get_or_insert_with(Default::default)
-                .entry(key)
-                .or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
-        });
-        SHADOW_TLS.with(|c| c[slot].set((key, view)));
+    let key = (row, scaled >> 4, index);
+    let view = VIEW_CACHE.with(|cache| {
+        let mut hash = RecordHasher::default();
+        hash.write_usize(row >> 3);
+        hash.write_usize(key.1);
+        hash.write_usize(index);
+        let h = hash.finish();
+        let cached = &cache[cache_slot(h, VIEW_CACHE_LEN)];
+        let (known, view) = cached.get();
+        if known == key && view != 0 {
+            return view;
+        }
+        let shard = (h >> 48) as usize & (SHARDS - 1);
+        let view = SHADOW_VIEWS[shard].get_or_make(key, || Box::into_raw(Box::new(View([0; 32]))) as usize);
+        cached.set((key, view));
         view
-    };
+    });
     unsafe {
         let first = *((*(row as *const usize) + index * 8) as *const usize);
         std::ptr::copy_nonoverlapping(first as *const u8, view as *mut u8, 32);
@@ -263,12 +361,47 @@ std::arch::global_asm!(
     "
     .globl larp_track_cell
 larp_track_cell:
-    pushfq
-    push rbp
-    mov rbp, rsp
     push rcx
     push rdx
     push r8
+    // Pure-GPR fast path: probe this thread's direct-mapped `TRACK_TLS` cache
+    // via TEB `TlsSlots[TRACK_TLS_SLOT]` without saving XMM0..XMM5 or RFLAGS
+    // (every caller either already clobbered flags via `cmp ..., 5` or saves
+    // RFLAGS itself via `pushfq`/`popfq`).
+    // Stack: [rsp+0]=r8 [rsp+8]=rdx [rsp+16]=rcx [rsp+24]=ret [rsp+32]=kind [rsp+40]=slot [rsp+48]=entry
+    mov eax, dword ptr [rip + {tls_slot}]
+    cmp eax, 64
+    jae 2f
+    mov rax, qword ptr gs:[rax*8 + 0x1480]
+    test rax, rax
+    jz 2f
+    mov r8, qword ptr [rsp + 48]
+    mov rcx, r8
+    shr rcx, 4
+    mov rdx, 0x9e3779b97f4a7c15
+    imul rcx, rdx
+    shr rcx, 54
+    shl rcx, 4
+    cmp qword ptr [rax + rcx], r8
+    jne 2f
+    mov rax, qword ptr [rax + rcx + 8]
+    test rax, rax
+    jz 2f
+    mov rcx, qword ptr [rsp + 40]
+    sub rcx, 5
+    mov rdx, qword ptr [rsp + 32]
+    lea rcx, [rdx + rcx*2]
+    mov edx, 5
+    cmp rcx, rdx
+    cmova rcx, rdx
+    lea rax, [rax + rcx*8]
+    pop r8
+    pop rdx
+    pop rcx
+    ret
+2:  // Slow path: save remaining Win64 volatile regs + XMM0..XMM5 and call `track_cell`.
+    push rbp
+    mov rbp, rsp
     push r9
     push r10
     push r11
@@ -280,9 +413,9 @@ larp_track_cell:
     movups [rsp + 0x50], xmm3
     movups [rsp + 0x60], xmm4
     movups [rsp + 0x70], xmm5
-    mov rcx, [rbp + 40]
-    mov rdx, [rbp + 32]
-    mov r8, [rbp + 24]
+    mov rcx, qword ptr [rbp + 56]
+    mov rdx, qword ptr [rbp + 48]
+    mov r8, qword ptr [rbp + 40]
     call {cell}
     movups xmm0, [rsp + 0x20]
     movups xmm1, [rsp + 0x30]
@@ -290,15 +423,14 @@ larp_track_cell:
     movups xmm3, [rsp + 0x50]
     movups xmm4, [rsp + 0x60]
     movups xmm5, [rsp + 0x70]
-    lea rsp, [rbp - 48]
+    lea rsp, [rbp - 24]
     pop r11
     pop r10
     pop r9
+    pop rbp
     pop r8
     pop rdx
     pop rcx
-    pop rbp
-    popfq
     ret
 
     .globl larp_shadow_view
@@ -480,6 +612,7 @@ larp_track_clear_first:
     ret
     ",
     cell = sym track_cell,
+    tls_slot = sym TRACK_TLS_SLOT,
     view = sym shadow_view,
 );
 
@@ -709,11 +842,20 @@ fn asked(most: usize) -> Option<usize> {
         return (most > BUILT).then_some(most);
     };
     match text.trim().parse::<usize>() {
-        Ok(n) if n == BUILT => None,
-        Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
-        _ => {
-            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
+        Ok(n) if n <= BUILT => {
+            if n < BUILT {
+                tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is below {BUILT}; clamping to {BUILT}");
+            }
             None
+        }
+        Ok(n) if n > most => {
+            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} exceeds max {most}; clamping to {most}");
+            (most > BUILT).then_some(most)
+        }
+        Ok(n) => Some(n),
+        Err(_) => {
+            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not a number ({BUILT} to {most}); using {most}");
+            (most > BUILT).then_some(most)
         }
     }
 }
@@ -914,5 +1056,160 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn clearing_reused_record_preserves_cached_cells() {
+        let entry = 0x1234_5680;
+        let cells: [&AtomicU64; 6] = std::array::from_fn(|n| {
+            // SAFETY: track_cell returns a cell in the record's leaked allocation.
+            unsafe { &*track_cell(entry, BUILT + n / 2, n % 2) }
+        });
+        for cell in cells {
+            cell.store(17, Ordering::Relaxed);
+        }
+        std::thread::spawn(move || track_made(entry, 0)).join().unwrap();
+        for (n, cell) in cells.into_iter().enumerate() {
+            assert_eq!(cell.load(Ordering::Relaxed), 0);
+            assert_eq!(std::ptr::from_ref(cell), track_cell(entry, BUILT + n / 2, n % 2));
+        }
+    }
+
+    #[test]
+    fn cached_shadow_view_is_copied_again_for_each_use() {
+        let original = [1u8; 32];
+        let replacement = [2u8; 32];
+        let mut targets = [original.as_ptr() as usize];
+        let target = targets.as_mut_ptr();
+        let row = target as usize;
+        let row = std::ptr::from_ref(&row) as usize;
+
+        let view = shadow_view(row, BUILT * 16, 0);
+        // SAFETY: shadow_view returns a live 32-byte view, read here by its owner.
+        assert_eq!(unsafe { (view as *const [u8; 32]).read() }, original);
+        // SAFETY: target points to the first slot of targets above.
+        unsafe { target.write(replacement.as_ptr() as usize) };
+        assert_eq!(shadow_view(row, BUILT * 16, 0), view);
+        // SAFETY: the same view was refreshed by shadow_view.
+        assert_eq!(unsafe { (view as *const [u8; 32]).read() }, replacement);
+        assert_ne!(shadow_view(row, (BUILT + 1) * 16, 0), view);
+    }
+
+    #[test]
+    fn larp_track_cell_fast_and_slow_paths_preserve_all_registers_and_match() {
+        // Call `larp_track_cell` directly through inline asm with canary values in
+        // volatile GPRs + XMM0..XMM5 across both a cold miss (slow path) and a warm
+        // hit (pure-GPR fast path), verifying exact pointer match and bit-for-bit
+        // register preservation.
+        fn invoke_track_cell_asm(entry: usize, slot: usize, kind: usize) -> (*const AtomicU64, [u64; 6], [[u64; 2]; 6]) {
+            let ret: usize;
+            let mut out_gprs = [0u64; 6];
+            let mut out_xmms = [[0u64; 2]; 6];
+            let in_xmms: [[u64; 2]; 6] = [
+                [0x1111_2222_3333_4444, 0x5555_6666_7777_8888],
+                [0x2222_3333_4444_5555, 0x6666_7777_8888_9999],
+                [0x3333_4444_5555_6666, 0x7777_8888_9999_aaaa],
+                [0x4444_5555_6666_7777, 0x8888_9999_aaaa_bbbb],
+                [0x5555_6666_7777_8888, 0x9999_aaaa_bbbb_cccc],
+                [0x6666_7777_8888_9999, 0xaaaa_bbbb_cccc_dddd],
+            ];
+            // SAFETY: `larp_track_cell` takes `(entry, slot, kind)` on the stack,
+            // returns the cell pointer in `rax`, and preserves all other registers.
+            unsafe {
+                std::arch::asm!(
+                    "movups xmm0, [{xmms_in} + 0x00]",
+                    "movups xmm1, [{xmms_in} + 0x10]",
+                    "movups xmm2, [{xmms_in} + 0x20]",
+                    "movups xmm3, [{xmms_in} + 0x30]",
+                    "movups xmm4, [{xmms_in} + 0x40]",
+                    "movups xmm5, [{xmms_in} + 0x50]",
+                    "push {entry}",
+                    "push {slot}",
+                    "push {kind}",
+                    "mov rcx, 0xcafe0001c0de0001",
+                    "mov rdx, 0xcafe0002c0de0002",
+                    "mov r8,  0xcafe0003c0de0003",
+                    "mov r9,  0xcafe0004c0de0004",
+                    "mov r10, 0xcafe0005c0de0005",
+                    "mov r11, 0xcafe0006c0de0006",
+                    "call larp_track_cell",
+                    "add rsp, 24",
+                    "mov [{gprs_out} + 0x00], rcx",
+                    "mov [{gprs_out} + 0x08], rdx",
+                    "mov [{gprs_out} + 0x10], r8",
+                    "mov [{gprs_out} + 0x18], r9",
+                    "mov [{gprs_out} + 0x20], r10",
+                    "mov [{gprs_out} + 0x28], r11",
+                    "movups [{xmms_out} + 0x00], xmm0",
+                    "movups [{xmms_out} + 0x10], xmm1",
+                    "movups [{xmms_out} + 0x20], xmm2",
+                    "movups [{xmms_out} + 0x30], xmm3",
+                    "movups [{xmms_out} + 0x40], xmm4",
+                    "movups [{xmms_out} + 0x50], xmm5",
+                    entry = in(reg) entry,
+                    slot = in(reg) slot,
+                    kind = in(reg) kind,
+                    xmms_in = in(reg) in_xmms.as_ptr(),
+                    gprs_out = in(reg) out_gprs.as_mut_ptr(),
+                    xmms_out = in(reg) out_xmms.as_mut_ptr(),
+                    lateout("rax") ret,
+                    out("rcx") _,
+                    out("rdx") _,
+                    out("r8") _,
+                    out("r9") _,
+                    out("r10") _,
+                    out("r11") _,
+                    out("xmm0") _,
+                    out("xmm1") _,
+                    out("xmm2") _,
+                    out("xmm3") _,
+                    out("xmm4") _,
+                    out("xmm5") _,
+                );
+            }
+            (ret as *const AtomicU64, out_gprs, out_xmms)
+        }
+
+        let expected_gprs = [
+            0xcafe0001c0de0001u64,
+            0xcafe0002c0de0002,
+            0xcafe0003c0de0003,
+            0xcafe0004c0de0004,
+            0xcafe0005c0de0005,
+            0xcafe0006c0de0006,
+        ];
+        let expected_xmms: [[u64; 2]; 6] = [
+            [0x1111_2222_3333_4444, 0x5555_6666_7777_8888],
+            [0x2222_3333_4444_5555, 0x6666_7777_8888_9999],
+            [0x3333_4444_5555_6666, 0x7777_8888_9999_aaaa],
+            [0x4444_5555_6666_7777, 0x8888_9999_aaaa_bbbb],
+            [0x5555_6666_7777_8888, 0x9999_aaaa_bbbb_cccc],
+            [0x6666_7777_8888_9999, 0xaaaa_bbbb_cccc_dddd],
+        ];
+
+        // Fresh thread ensures cold TLS miss first, then pure-GPR fast-path hits.
+        std::thread::spawn(move || {
+            let entry = 0x4567_89a0usize;
+            for slot in 5..=7 {
+                for kind in 0..=1 {
+                    let (p1, g1, x1) = invoke_track_cell_asm(entry, slot, kind);
+                    assert_eq!(g1, expected_gprs);
+                    assert_eq!(x1, expected_xmms);
+                    // Second call for same entry hits pure-GPR fast path.
+                    let (p2, g2, x2) = invoke_track_cell_asm(entry, slot, kind);
+                    assert_eq!(p1, p2);
+                    assert_eq!(g2, expected_gprs);
+                    assert_eq!(x2, expected_xmms);
+                    assert_eq!(p1, track_cell(entry, slot, kind));
+                }
+            }
+            // Out-of-range slot clamps identically to `.min(5)` in fast path.
+            let (clamped, gc, xc) = invoke_track_cell_asm(entry, 12, 1);
+            assert_eq!(gc, expected_gprs);
+            assert_eq!(xc, expected_xmms);
+            assert_eq!(clamped, track_cell(entry, 7, 1));
+        })
+        .join()
+        .unwrap();
     }
 }

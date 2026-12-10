@@ -630,8 +630,28 @@ pub extern "system" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
     }
 }
 
+/// Known sentinel pointer passed to `XMemFree` by title/middleware teardown
+/// paths (`Androtim/MiniXS#557`): non-canonical/unaligned debug marker that
+/// faults if forwarded to `__XMemAllocationHooks__` or `XMemFreeDefault`.
+const INVALID_FREE_SENTINEL: usize = 0x000F_FFFF_DEAD_BEEF;
+
+fn is_sentinel_free_address(address: *mut c_void) -> bool {
+    address as usize == INVALID_FREE_SENTINEL
+}
+
 /// See [`XMemAlloc`].
 pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
+    if is_sentinel_free_address(address) {
+        static WARNED: AtomicUsize = AtomicUsize::new(0);
+        if WARNED.fetch_add(1, Ordering::Relaxed) < 4 {
+            tracing::warn!(
+                address = format_args!("{address:p}"),
+                attributes = format_args!("{attributes:#x}"),
+                "XMemFree: ignored sentinel address"
+            );
+        }
+        return;
+    }
     match hooks()[1] {
         0 => XMemFreeDefault(address, attributes),
         hook => {
@@ -679,7 +699,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
 
 /// Frees what [`XMemAllocDefault`] returned, given the same attributes.
 pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
-    if address.is_null() {
+    if address.is_null() || is_sentinel_free_address(address) {
         return;
     }
     // SAFETY: the address came from `XMemAlloc` with these attributes: a
@@ -2251,5 +2271,18 @@ mod tests {
         assert!(!known.ends(4 * PAGE) && !known.ends(5 * PAGE) && !known.ends(7 * PAGE));
         known.one(6 * PAGE, PAGE);
         assert!(known.starts(6 * PAGE) && known.ends(6 * PAGE) && known.ends(7 * PAGE));
+    }
+
+    #[test]
+    fn xmem_free_ignores_deadbeef_sentinel_without_faulting() {
+        let sentinel = INVALID_FREE_SENTINEL as *mut c_void;
+        assert!(is_sentinel_free_address(sentinel));
+        assert!(!is_sentinel_free_address(std::ptr::null_mut()));
+        let before = HEAP_BYTES.load(Ordering::Relaxed);
+        XMemFree(sentinel, 0);
+        XMemFree(sentinel, ALLOC_32BIT);
+        XMemFreeDefault(sentinel, 0);
+        XMemFreeDefault(sentinel, ALLOC_32BIT);
+        assert_eq!(HEAP_BYTES.load(Ordering::Relaxed), before);
     }
 }

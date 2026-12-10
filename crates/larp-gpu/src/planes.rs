@@ -61,8 +61,37 @@ float3 linear_to_pq(float3 nits) {
     float3 p = pow(y, 0.1593017578125);
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
+float4 area_sample(float2 uv) {
+    uint tw, th;
+    plane.GetDimensions(tw, th);
+    float2 tex_size = float2(tw, th);
+    float2 foot = abs(float2(ddx(uv.x), ddy(uv.y))) * tex_size;
+    if ((foot.x <= 1.001 && foot.y <= 1.001) || foot.x > 6.0 || foot.y > 6.0) {
+        return plane.SampleLevel(stretch, uv, 0.0);
+    }
+    float2 p = uv * tex_size;
+    float2 p0 = p - 0.5 * foot;
+    float2 p1 = p + 0.5 * foot;
+    int2 max_i = int2(int(tw) - 1, int(th) - 1);
+    int2 lo = clamp(int2(floor(p0)), int2(0, 0), max_i);
+    int2 hi = clamp(int2(ceil(p1)) - int2(1, 1), int2(0, 0), max_i);
+    float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+    float total = 0.0;
+    [loop]
+    for (int iy = lo.y; iy <= hi.y; ++iy) {
+        float wy = max(0.0, min(p1.y, float(iy + 1)) - max(p0.y, float(iy)));
+        [loop]
+        for (int ix = lo.x; ix <= hi.x; ++ix) {
+            float wx = max(0.0, min(p1.x, float(ix + 1)) - max(p0.x, float(ix)));
+            float w = wx * wy;
+            sum += plane.Load(int3(ix, iy, 0)) * w;
+            total += w;
+        }
+    }
+    return (total > 0.0) ? (sum / total) : plane.SampleLevel(stretch, uv, 0.0);
+}
 float4 texel(Corner c) : SV_Target {
-    float4 col = plane.Sample(stretch, c.uv);
+    float4 col = ((flags & 4u) != 0u) ? area_sample(c.uv) : plane.Sample(stretch, c.uv);
     // flags & 2: SDR UI plane over HDR10 PQ back buffer
     if ((flags & 2u) != 0u) {
         float3 lin709 = pow(saturate(col.rgb), 2.2);
@@ -330,6 +359,40 @@ fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     })
 }
 
+/// Whether `LARP_PLANE_FILTER` enables exact box/area filtering when downscaling
+/// display planes (e.g. the 4K UI plane onto 1440p): default ON; `0`/`off`/`false`/`no`
+/// restores single-tap bilinear sampling.
+fn parse_plane_filter(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+fn plane_filter_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_plane_filter(std::env::var("LARP_PLANE_FILTER").ok().as_deref());
+        tracing::info!(
+            on,
+            "present planes: area filtering for downscaled planes (LARP_PLANE_FILTER=0 to disable)"
+        );
+        on
+    })
+}
+
+/// Whether `src` (`[w, h]`) is being downscaled into viewport `dst` (`[w, h]`),
+/// so area filtering improves sharpness over single-tap bilinear sampling.
+fn should_area_filter(src: [u64; 2], dst: [f32; 2]) -> bool {
+    src[0] > 0
+        && src[1] > 0
+        && dst[0] > 0.0
+        && dst[1] > 0.0
+        && ((src[0] as f32) > dst[0] + 0.5 || (src[1] as f32) > dst[1] + 0.5)
+}
+
 pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     static STRETCH: OnceLock<bool> = OnceLock::new();
     if *STRETCH.get_or_init(|| std::env::var("LARP_STRETCH").is_ok_and(|v| v.trim() == "1")) {
@@ -372,18 +435,6 @@ pub(crate) fn record(
         list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
-        let hdr = crate::hdr::hdr_active();
-        let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
-        let paper_white = crate::hdr::paper_white();
-        let flags: u32 = if hdr && blend {
-            2
-        } else if hdr {
-            1
-        } else {
-            0
-        };
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
-        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let window_viewport = aspect_viewport(size);
         let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
@@ -393,15 +444,31 @@ pub(crate) fn record(
             MinDepth: 0.0,
             MaxDepth: 1.0,
         });
+        let source = plane.GetDesc();
         if blend && !crate::hud_layout::active()
-            && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
-            let source = plane.GetDesc();
-            if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
-                let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
-                vp.TopLeftX += (vp.Width - width) * 0.5;
-                vp.Width = width;
-            }
+            && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1]))
+            && source.Height > 0
+            && source.Width * 9 == u64::from(source.Height) * 16
+        {
+            let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
+            vp.TopLeftX += (vp.Width - width) * 0.5;
+            vp.Width = width;
         }
+        let hdr = crate::hdr::hdr_active();
+        let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
+        let paper_white = crate::hdr::paper_white();
+        let mut flags: u32 = if hdr && blend {
+            2
+        } else if hdr {
+            1
+        } else {
+            0
+        };
+        if plane_filter_enabled() && should_area_filter([source.Width, u64::from(source.Height)], [vp.Width, vp.Height]) {
+            flags |= 4;
+        }
+        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
+        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         if !blend && window_viewport.is_some() {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
         }
@@ -431,5 +498,32 @@ mod tests {
         let uw = aspect_viewport_for([3840, 2160], [3440, 1440]).unwrap();
         assert_eq!(uw.TopLeftY, 0.0);
         assert!((uw.Width - 2857.67).abs() < 1.0);
+    }
+
+    #[test]
+    fn plane_filter_switch_and_downscale_detection() {
+        assert!(parse_plane_filter(None));
+        assert!(parse_plane_filter(Some("")));
+        assert!(parse_plane_filter(Some("1")));
+        assert!(parse_plane_filter(Some("on")));
+        for off in ["0", " 0 ", "off", "OFF", "false", "False", "no", "NO"] {
+            assert!(!parse_plane_filter(Some(off)), "{off:?} must disable LARP_PLANE_FILTER");
+        }
+        // 4K UI onto 1440p / 1080p: downscaling -> area filter active
+        assert!(should_area_filter([3840, 2160], [2560.0, 1440.0]));
+        assert!(should_area_filter([3840, 2160], [1920.0, 1080.0]));
+        // 4K onto 4K, 1440p onto 1440p, 1080p upscaled to 1440p: no downscale
+        assert!(!should_area_filter([3840, 2160], [3840.0, 2160.0]));
+        assert!(!should_area_filter([2560, 1440], [2560.0, 1440.0]));
+        assert!(!should_area_filter([1920, 1080], [2560.0, 1440.0]));
+        assert!(!should_area_filter([0, 2160], [2560.0, 1440.0]));
+    }
+
+    #[test]
+    fn plane_shader_compiles_with_area_filter() {
+        use windows::core::s;
+        let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1")).expect("plane VS compiles");
+        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1")).expect("plane PS compiles");
+        assert!(!vs.is_empty() && !ps.is_empty());
     }
 }

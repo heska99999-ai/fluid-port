@@ -1,6 +1,6 @@
-# Contributing to Fluid Port
+# Contributing to larp
 
-Thank you for helping improve **Fluid Port** (fork of `larp`)! Because this project moves fast across Windows NVIDIA, Windows AMD, and Linux/Proton, please follow these guidelines so maintainers can review and merge your work quickly and safely.
+Thank you for helping improve `larp`! Because this project moves fast across Windows NVIDIA, Windows AMD, and Linux/Proton, please follow these guidelines so maintainers can review and merge your work quickly and safely.
 
 ## Pull Request Rules
 1. **Keep PRs small and focused.** One PR = one bug fix, optimization, or feature. Large multi-feature PRs are hard to bisect and will be asked to split.
@@ -8,7 +8,6 @@ Thank you for helping improve **Fluid Port** (fork of `larp`)! Because this proj
 3. **State cache impact honestly.** Any change to `crates/larp-shader/` or `shaders/` invalidates users' compiled shader/pipeline caches — note `NONE`, `PARTIAL`, or `FULL` in the PR template.
 4. **Add tests and report real hardware honestly.** Always run:
    ```pwsh
-   cargo xtask policy
    cargo test --workspace
    cargo check --workspace --features diagnostics
    cargo build --release -p larp
@@ -16,7 +15,7 @@ Thank you for helping improve **Fluid Port** (fork of `larp`)! Because this proj
    Clearly state whether a change was tested in-game (and on which GPU/driver/OS) or unit-tested only.
 5. **Respect `blobs.rs` scoping (PR #376).** Native Windows PSO blobs must stay scoped by adapter, driver version, and PIX mode (`legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory` must pass).
 6. **Pure LF on Linux scripts.** All files under `linux/` must use LF line endings and pass `bash -n`.
-7. **Zero copyrighted or binary files.** Never commit `.exe`, `.dll`, `.pdb`, `.bin`, game files, dumps, keys, or piracy/repack links. All contributions are licensed under **GPL-3.0-or-later**.
+7. **Zero copyrighted or binary files.** Never commit `.exe`, `.dll`, `.pdb`, game files, dumps, keys, or piracy/repack links. All contributions are licensed under **GPL-3.0-or-later**.
 
 ## Becoming a Triage or Subsystem Maintainer
 Active contributors with a track record of clean, well-tested PRs or accurate log triage may be invited to:

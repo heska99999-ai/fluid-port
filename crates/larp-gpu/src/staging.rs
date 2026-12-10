@@ -33,7 +33,7 @@ use crate::host::host;
 const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
-/// Maximum number of idle spare arenas retained per [`Staging`] after each sweep.
+/// Default maximum number of idle spare arenas retained per [`Staging`] after each sweep.
 const MAX_IDLE_ARENAS: usize = 4;
 const IDLE_MS: u64 = 5_000;
 
@@ -84,6 +84,8 @@ pub(crate) struct Staging<B = ID3D12Resource> {
     arenas: Vec<Option<Arena<B>>>,
     /// The arena pieces are cut from now.
     current: Option<usize>,
+    /// Maximum idle spare arenas kept across [`Staging::trim`] sweeps.
+    max_idle_arenas: usize,
     /// The name its arenas are given on the host.
     name: &'static str,
     /// Told of every upload buffer made: whether an arena, and its bytes.
@@ -110,7 +112,7 @@ impl<B> Staging<B> {
                 continue;
             };
             if arena.usage.reusable(finished) {
-                if arena.usage.expired(finished, now) || idle >= MAX_IDLE_ARENAS {
+                if arena.usage.expired(finished, now) || idle >= self.max_idle_arenas {
                     released.push(slot.take().unwrap().buffer);
                 } else {
                     idle += 1;
@@ -120,7 +122,7 @@ impl<B> Staging<B> {
         while self.arenas.last().is_some_and(Option::is_none) {
             self.arenas.pop();
         }
-        if self.arenas.is_empty() && self.arenas.capacity() > MAX_IDLE_ARENAS {
+        if self.arenas.is_empty() && self.arenas.capacity() > self.max_idle_arenas {
             self.arenas.shrink_to_fit();
         }
         released
@@ -130,8 +132,19 @@ impl<B> Staging<B> {
 impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
+    #[allow(dead_code)]
     pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, name, made }
+        Self::with_max_idle(name, made, MAX_IDLE_ARENAS)
+    }
+
+    /// No arenas yet, with an explicit cap on idle spare arenas kept across
+    /// [`Staging::trim`] sweeps.
+    pub(crate) const fn with_max_idle(
+        name: &'static str,
+        made: fn(bool, u64),
+        max_idle_arenas: usize,
+    ) -> Staging {
+        Staging { arenas: Vec::new(), current: None, max_idle_arenas, name, made }
     }
 
     /// The bytes a cut for `len` bytes holds: pieces lie on 16-byte bounds
@@ -377,6 +390,7 @@ mod tests {
         let staging = Mutex::new(Staging {
             arenas: initial,
             current: Some(MAX_IDLE_ARENAS + 2),
+            max_idle_arenas: MAX_IDLE_ARENAS,
             name: "test upload",
             made: |_, _| {},
         });
@@ -434,6 +448,7 @@ mod tests {
                 None,
             ],
             current: Some(3),
+            max_idle_arenas: MAX_IDLE_ARENAS,
             name: "test upload",
             made: |_, _| {},
         };
@@ -458,5 +473,36 @@ mod tests {
         assert_eq!(released, vec![1, 2, 3, 5, 6, 7, 8]);
         assert!(staging.arenas.is_empty());
         assert_eq!(staging.arenas.capacity(), 0);
+    }
+
+    #[test]
+    fn trim_respects_per_instance_max_idle_arenas() {
+        let make_arena = |id: usize| {
+            Some(Arena {
+                buffer: id,
+                data: std::ptr::null_mut(),
+                used: ARENA,
+                usage: Usage { waiting: 0, sent_in: 5, idle_since: Some(IDLE_MS) },
+            })
+        };
+        let mut shard_staging = Staging {
+            arenas: vec![make_arena(0), make_arena(1), make_arena(2), make_arena(3)],
+            current: Some(3),
+            max_idle_arenas: 1,
+            name: "shard",
+            made: |_, _| {},
+        };
+        // Current (3) stays, at most 1 idle spare (0) stays, 1 & 2 are evicted.
+        assert_eq!(shard_staging.trim(5, IDLE_MS + 1), vec![1, 2]);
+
+        let mut main_staging = Staging {
+            arenas: vec![make_arena(0), make_arena(1), make_arena(2), make_arena(3)],
+            current: Some(3),
+            max_idle_arenas: 2,
+            name: "main",
+            made: |_, _| {},
+        };
+        // Current (3) stays, at most 2 idle spares (0, 1) stay, 2 is evicted.
+        assert_eq!(main_staging.trim(5, IDLE_MS + 1), vec![2]);
     }
 }

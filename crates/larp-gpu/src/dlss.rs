@@ -109,6 +109,14 @@ const UPSCALER_SHIFT: u32 = 32;
 /// Why DLSS and FSR, by their number less one, cannot answer in this run.
 static MISSING: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
 
+/// Why NGX would not make a DLSS feature in this run, where it would not
+/// (#5160): DLSS is not ready from then on ([`ready`]), so what is asked
+/// changes, and the title's next frame reset ([`render_frame_begins`])
+/// takes FSR in its place, or the title's own where DLSS itself was asked
+/// for. A feature not made leaves the title's upscaled picture unwritten:
+/// a black scene under the interface for as long as DLSS stays taken.
+static REFUSED: OnceLock<String> = OnceLock::new();
+
 /// The title's request for its frame reset (`g_frame_reset_request`, a
 /// byte), as an address; 0 where the reset is not hooked, and what is asked
 /// later than the start is then for the next start.
@@ -129,11 +137,17 @@ const GRID: i32 = 16;
 /// Whether `upscaler` can answer in this run.
 fn ready(upscaler: u32) -> bool {
     match upscaler {
-        DLSS => NGX.get().is_some(),
+        DLSS => dlss_ready(NGX.get().is_some(), REFUSED.get().is_some()),
         FSR => crate::fsr::ready(crate::ffx::Library::Amd),
         DITTO => crate::fsr::ready(crate::ffx::Library::Ditto),
         _ => true,
     }
+}
+
+/// DLSS answers where NGX loaded and has not refused a feature
+/// ([`REFUSED`]).
+fn dlss_ready(loaded: bool, refused: bool) -> bool {
+    loaded && !refused
 }
 
 fn name(upscaler: u32) -> &'static str {
@@ -154,10 +168,28 @@ fn upscaler_of(taken: u64) -> u32 {
 /// is ready, else FSR where it is, else the title's own; one asked that is
 /// not ready leaves the title's own ([`status`] says why).
 fn asked_upscaler() -> u32 {
-    match ASKED_UPSCALER.load(Relaxed) {
+    answering(ASKED_UPSCALER.load(Relaxed), ready)
+}
+
+/// [`asked_upscaler`] for what is asked and which upscalers are ready.
+fn answering(asked: u32, ready: impl Fn(u32) -> bool) -> u32 {
+    match asked {
         DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
         u if ready(u) => u,
         _ => OWN,
+    }
+}
+
+/// NGX would not make a DLSS feature: `why`, the first said ([`REFUSED`]).
+fn refuse(what: &str, result: u32) {
+    let result = result_text(result);
+    let why = format!("NGX would not make its feature ({what}: {result})");
+    if REFUSED.set(why.clone()).is_ok() {
+        tracing::error!(
+            why,
+            "DLSS: not ready for the rest of this run; the title's next frame reset takes FSR \
+             where DLSS was the default and FSR is there, else the title's own upscaler"
+        );
     }
 }
 
@@ -225,8 +257,10 @@ pub fn status() -> String {
     let mut said = Vec::new();
     let asked = ASKED_UPSCALER.load(Relaxed);
     if matches!(asked, DLSS | FSR | DITTO) && !ready(asked) {
+        let refused = (asked == DLSS).then(|| REFUSED.get()).flatten();
         let why = MISSING[asked as usize - 1]
             .get()
+            .or(refused)
             .map(String::as_str)
             .unwrap_or_else(|| larp_core::i18n::text("status.not_readied"));
         said.push(larp_core::i18n::format("status.upscaler_missing", &[&name(asked), &why]));
@@ -353,8 +387,234 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
+/// NGX's bias-current-colour mask (`NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask`).
+const BIAS_MASK: &std::ffi::CStr = c"DLSS.Input.Bias.Current.Color.Mask";
+/// `FfxApiResource` places in `ffxDispatchDescUpscale`: resource pointer first,
+/// `FfxApiResourceState` `0x28` bytes on.
+const REACTIVE_OFFSET: usize = 0xD8;
+const COMPOSITION_OFFSET: usize = 0x108;
+const RESOURCE_STATE_OFFSET: usize = 0x28;
+/// Legacy D3D12 state for compute reads (`D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE`).
+const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the preset requested by default.
 const PRESET_M: u32 = 13;
+
+/// One FidelityFX mask resource from `ffxDispatchDescUpscale`.
+#[derive(Clone, Copy, Debug)]
+struct MaskInput {
+    resource: This,
+    state: u32,
+}
+
+/// The title's reactive (`0xD8`) and transparency/composition (`0x108`) masks.
+#[derive(Clone, Copy, Debug)]
+struct TitleMasks {
+    reactive: MaskInput,
+    composition: MaskInput,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MaskKind {
+    Reactive,
+    Composition,
+}
+
+fn read_title_masks(desc: *const u8) -> TitleMasks {
+    let read_mask = |at: usize| MaskInput {
+        resource: read::<usize>(desc, at) as This,
+        state: read(desc, at + RESOURCE_STATE_OFFSET),
+    };
+    TitleMasks {
+        reactive: read_mask(REACTIVE_OFFSET),
+        composition: read_mask(COMPOSITION_OFFSET),
+    }
+}
+
+/// `LARP_WATER_MASK`: off by default (opt-in); `1`, `on`, `true`, or `yes`
+/// enables binding the title's reactive / transparency mask to
+/// `DLSS.Input.Bias.Current.Color.Mask` (off by default because feeding the
+/// title's FSR reactive mask into DLSS 4 Preset K discards temporal history
+/// and softens/shimmers foliage, water, and edges).
+fn parse_water_mask(value: Option<&str>) -> bool {
+    matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+fn water_mask_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_water_mask(std::env::var("LARP_WATER_MASK").ok().as_deref());
+        if on {
+            tracing::info!("DLSS: binding the title's reactive/transparency mask (LARP_WATER_MASK=1)");
+        }
+        on
+    })
+}
+
+/// Picks which title mask DLSS binds as `DLSS.Input.Bias.Current.Color.Mask`:
+/// the reactive mask first, else the transparency & composition mask.
+fn pick_bias_mask(has_reactive: bool, has_composition: bool) -> Option<MaskKind> {
+    if has_reactive {
+        Some(MaskKind::Reactive)
+    } else if has_composition {
+        Some(MaskKind::Composition)
+    } else {
+        None
+    }
+}
+
+/// `FfxApiResourceState` bits as the legacy D3D12 states (`ffxGetDX12StateFromResourceState`).
+fn ffx_legacy_state(state: u32) -> u32 {
+    const MAP: [(u32, u32); 9] = [
+        (crate::ffx::STATE_UNORDERED_ACCESS, 0x8),
+        (crate::ffx::STATE_COMPUTE_READ, NON_PIXEL_SHADER_RESOURCE),
+        (1 << 3, 0x80),  // pixel read
+        (1 << 4, 0x800), // copy source
+        (1 << 5, 0x400), // copy destination
+        (1 << 6, 0x200), // indirect argument
+        (1 << 8, 0x4),   // render target
+        (1 << 9, 0x10),  // depth attachment
+        (1 << 0, 0),     // common
+    ];
+    MAP.iter().filter(|(bit, _)| state & bit != 0).fold(0, |s, (_, legacy)| s | legacy)
+}
+
+/// Legacy `(from, to)` transition needed before DLSS reads a mask whose stated
+/// `FfxApiResourceState` does not already include compute read.
+fn plan_mask_transition(state: u32) -> Option<(u32, u32)> {
+    (state & crate::ffx::STATE_COMPUTE_READ == 0)
+        .then(|| (ffx_legacy_state(state), NON_PIXEL_SHADER_RESOURCE))
+}
+
+/// The bias-current-color mask prepared for one DLSS evaluation.
+struct BiasMask {
+    title: This,
+    raw: *mut c_void,
+    moved: Option<(u32, u32)>,
+}
+
+impl BiasMask {
+    fn before(&self, list: &crate::host::HostList) {
+        if let Some((from, to)) = self.moved {
+            crate::barriers::title_transition(list, self.title as usize, u32::MAX, from, to);
+        }
+    }
+
+    fn after(&self, list: &crate::host::HostList) {
+        if let Some((from, to)) = self.moved {
+            crate::barriers::title_transition(list, self.title as usize, u32::MAX, to, from);
+        }
+    }
+}
+
+fn prepare_bias_mask(list: &crate::host::HostList, masks: &TitleMasks) -> Option<BiasMask> {
+    if !water_mask_enabled() {
+        return None;
+    }
+    let hosted = |m: &MaskInput| !m.resource.is_null() && crate::resource::host_side(m.resource).is_some();
+    let kind = pick_bias_mask(hosted(&masks.reactive), hosted(&masks.composition))?;
+    let mask = match kind {
+        MaskKind::Reactive => masks.reactive,
+        MaskKind::Composition => masks.composition,
+    };
+    let host = input_resource(list, mask.resource)?;
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        let which = match kind {
+            MaskKind::Reactive => "reactive",
+            MaskKind::Composition => "transparency and composition",
+        };
+        tracing::info!(
+            mask = which,
+            state = format_args!("{:#x}", mask.state),
+            "DLSS: binding title {which} mask as DLSS.Input.Bias.Current.Color.Mask (LARP_WATER_MASK; said once)"
+        );
+    }
+    Some(BiasMask {
+        title: mask.resource,
+        raw: host.as_raw(),
+        moved: plan_mask_transition(mask.state),
+    })
+}
+
+fn note_title_masks(upscaler: &str, masks: &TitleMasks) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if SAID.swap(true, Relaxed) {
+        return;
+    }
+    let describe = |m: &MaskInput| -> String {
+        if m.resource.is_null() {
+            return "none".to_owned();
+        }
+        let host = match crate::resource::host_resource(m.resource) {
+            Some(t) => {
+                // SAFETY: a live texture.
+                let d = unsafe { t.GetDesc() };
+                format!("{}x{} format {}", d.Width, d.Height, d.Format.0)
+            }
+            None => "no host copy".to_owned(),
+        };
+        format!("state {:#x}, {host}", m.state)
+    };
+    tracing::debug!(
+        upscaler,
+        reactive = describe(&masks.reactive),
+        transparency_composition = describe(&masks.composition),
+        dlss_bias_mask = water_mask_enabled(),
+        "upscaler: masks on first dispatch (said once)"
+    );
+}
+
+/// `LARP_DLSS_AUTO_EXPOSURE` (or `LARP_UPSCALER_AUTO_EXPOSURE`):
+/// - unset / auto (`None`): follow Pack 11 default (`(ctx.flags & FFX_AUTO_EXPOSURE != 0) || exposure.is_none()`),
+///   which is required for HDR DLSS exposure normalization when the title sets
+///   `FFX_AUTO_EXPOSURE` and passes no `ExposureTexture`;
+/// - `0`/`off`/`false`/`no` (`Some(false)`): force NGX auto-exposure OFF;
+/// - `1`/`on`/`true`/`yes` (`Some(true)`): force NGX auto-exposure ON.
+fn parse_dlss_auto_exposure(value: Option<&str>) -> Option<bool> {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => Some(false),
+        Some("1" | "on" | "true" | "yes") => Some(true),
+        _ => None,
+    }
+}
+
+fn dlss_auto_exposure_override() -> Option<bool> {
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let raw = std::env::var("LARP_DLSS_AUTO_EXPOSURE")
+            .ok()
+            .or_else(|| std::env::var("LARP_UPSCALER_AUTO_EXPOSURE").ok());
+        let choice = parse_dlss_auto_exposure(raw.as_deref());
+        if let Some(forced) = choice {
+            tracing::info!(
+                auto_exposure = forced,
+                "DLSS auto exposure override (LARP_DLSS_AUTO_EXPOSURE)"
+            );
+        }
+        choice
+    })
+}
+
+/// Whether NGX auto-exposure should be enabled for a DLSS feature: follows the
+/// title's `FFX_AUTO_EXPOSURE` flag or enables when no `ExposureTexture` is
+/// supplied (Pack 11 default), unless explicitly overridden via
+/// `LARP_DLSS_AUTO_EXPOSURE`.
+fn resolve_auto_exposure(override_mode: Option<bool>, ctx_flags: u32, has_exposure: bool) -> bool {
+    match override_mode {
+        Some(forced) => forced,
+        None => (ctx_flags & FFX_AUTO_EXPOSURE != 0) || !has_exposure,
+    }
+}
+
+/// Whether an existing DLSS feature matches the requested exposure mode: must match
+/// exactly so an auto-exposure feature from a frame without an exposure texture
+/// never overrides a later frame that brings the title's own exposure texture.
+fn exposure_mode_matches(feature_auto: bool, asked_auto: bool) -> bool {
+    feature_auto == asked_auto
+}
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -1429,6 +1689,7 @@ fn make_feature(
     let result = unsafe { (ngx.allocate)(&mut params) };
     if !succeeded(result) || params.is_null() {
         once_failed("allocating a parameter map", result);
+        refuse("allocating a parameter map", result);
         return None;
     }
     let map = Map { params, layout: ngx.layout };
@@ -1485,6 +1746,7 @@ fn make_feature(
         // SAFETY: a map from `allocate`.
         unsafe { (ngx.destroy)(params) };
         once_failed("creating the feature", result);
+        refuse("creating the feature", result);
         return None;
     }
     CREATED.fetch_add(1, Relaxed);
@@ -1577,6 +1839,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
+    let masks = read_title_masks(desc);
+    note_title_masks(if ctx.fsr.is_some() { "FSR" } else { "DLSS" }, &masks);
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
     if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
@@ -1668,13 +1932,19 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let mut made_here = false;
         let (feature, old) = {
             let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
-            // With no exposure texture the feature finds the exposure.
-            let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
+            // Follow the title's FFX_AUTO_EXPOSURE flag (and enable when no
+            // ExposureTexture is supplied) by default, matching Pack 11, unless
+            // explicitly overridden via LARP_DLSS_AUTO_EXPOSURE.
+            let auto_exposure = resolve_auto_exposure(
+                dlss_auto_exposure_override(),
+                ctx.flags,
+                exposure.is_some(),
+            );
             let fits = slot.as_ref().is_some_and(|f| {
                 f.output == upscale
                     && render[0] <= f.render[0]
                     && render[1] <= f.render[1]
-                    && (f.auto_exposure || !auto_exposure)
+                    && exposure_mode_matches(f.auto_exposure, auto_exposure)
             });
             let asked = (wanted_render, upscale, auto_exposure);
             let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
@@ -1706,7 +1976,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
+        let hdr = ctx.flags & FFX_HDR != 0;
+        let sharpen_src = crate::sharpen::prepare_dlss_target(out, hdr);
+        let dlss_out = sharpen_src.as_ref().map_or(out, |(r, _, _)| {
+            list.keep(r);
+            r.as_raw()
+        });
         crate::cardzones::own(list, "layer: upscaler (DLSS)");
+        let bias = prepare_bias_mask(list, &masks);
+        if let Some(b) = &bias {
+            b.before(list);
+        }
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         crate::cardzones::own(list, CARD_UPSCALING);
         let (result, reset) = {
@@ -1723,10 +2003,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             let reset = feature.history.needs_reset(dispatch, reset);
             map.set_resource(c"Color", color);
-            map.set_resource(c"Output", out);
+            map.set_resource(c"Output", dlss_out);
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
+            if water_mask_enabled() {
+                // Pass null when the title named no mask this frame so a reused
+                // parameter map never retains a stale mask pointer.
+                map.set_resource(BIAS_MASK, bias.as_ref().map_or(std::ptr::null_mut(), |b| b.raw));
+            }
             map.set_f32(c"Jitter.Offset.X", jitter[0]);
             map.set_f32(c"Jitter.Offset.Y", jitter[1]);
             map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
@@ -1743,6 +2028,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             feature.history.evaluated(dispatch, result);
             (result, reset)
         };
+        if let Some(b) = &bias {
+            b.after(list);
+        }
         // NGX left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the feature: released only after it.
@@ -1751,7 +2039,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
-            crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
+            if let Some((src, strength, mode)) = sharpen_src {
+                crate::sharpen::record_from(list, state, &src, out, hdr, strength, mode);
+            }
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
             crate::dlssfg::dispatched(
@@ -1760,6 +2050,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 &crate::dlssfg::Dispatched {
                     depth: title_depth,
                     vectors: title_vectors,
+                    depth_state: read(
+                        desc,
+                        0x48 + std::mem::offset_of!(crate::ffx::Resource, state),
+                    ),
+                    vectors_state: read(
+                        desc,
+                        0x78 + std::mem::offset_of!(crate::ffx::Resource, state),
+                    ),
                     render,
                     upscale,
                     vectors_scale: scale,
@@ -1793,10 +2091,125 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter};
+    use super::{
+        COMPOSITION_OFFSET, DEFAULT, DITTO, DLSS, FFX_AUTO_EXPOSURE, FSR, History, MaskKind,
+        NON_PIXEL_SHADER_RESOURCE, OWN, REACTIVE_OFFSET, REFUSED, RESOURCE_STATE_OFFSET,
+        answering, dlss_ready, exposure_mode_matches, parse_dlss_auto_exposure,
+        parse_negate_jitter, parse_water_mask, pick_bias_mask, plan_mask_transition,
+        read_title_masks, refuse, resolve_auto_exposure,
+    };
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
+
+    /// #5160: once NGX refuses DLSS's feature, DLSS is not ready, and
+    /// what is asked moves off it: to FSR for the default where FSR is
+    /// there, else to the title's own, which writes the picture DLSS no
+    /// longer would.
+    #[test]
+    fn a_refused_dlss_hands_the_picture_on() {
+        let with = |refused: bool| {
+            move |u| match u {
+                DLSS => dlss_ready(true, refused),
+                FSR => true,
+                _ => false,
+            }
+        };
+        assert_eq!(answering(DEFAULT, with(false)), DLSS);
+        assert_eq!(answering(DEFAULT, with(true)), FSR);
+        assert_eq!(answering(DLSS, with(false)), DLSS);
+        assert_eq!(answering(DLSS, with(true)), OWN);
+        assert_eq!(answering(FSR, with(true)), FSR);
+        assert_eq!(answering(OWN, with(true)), OWN);
+        let none = |u| u == DLSS && dlss_ready(true, true);
+        assert_eq!(answering(DEFAULT, none), OWN);
+        assert_eq!(answering(DITTO, none), OWN);
+        assert!(!dlss_ready(false, false));
+    }
+
+    /// The first refusal is the reason kept, with NGX's name for its result
+    /// (the only test that touches [`REFUSED`]).
+    #[test]
+    fn the_first_refusal_is_the_reason() {
+        refuse("creating the feature", 0xBAD0_0002);
+        refuse("allocating a parameter map", 0xBAD0_000D);
+        let why = REFUSED.get().expect("a refusal is kept");
+        assert!(why.contains("creating the feature"), "{why}");
+        assert!(why.contains("0xbad00002 (PlatformError"), "{why}");
+        assert!(!why.contains("parameter map"), "{why}");
+    }
+
+    #[test]
+    fn water_mask_switch_and_mask_selection() {
+        // Opt-in (default OFF) so DLSS 4 Preset K keeps full temporal history.
+        assert!(!parse_water_mask(None));
+        assert!(!parse_water_mask(Some("")));
+        for off in ["0", " OFF ", "false", "NO"] {
+            assert!(!parse_water_mask(Some(off)), "{off:?}");
+        }
+        for on in ["1", " 1 ", "on", "ON", "true", "YES"] {
+            assert!(parse_water_mask(Some(on)), "{on:?}");
+        }
+        assert_eq!(pick_bias_mask(true, true), Some(MaskKind::Reactive));
+        assert_eq!(pick_bias_mask(true, false), Some(MaskKind::Reactive));
+        assert_eq!(pick_bias_mask(false, true), Some(MaskKind::Composition));
+        assert_eq!(pick_bias_mask(false, false), None);
+    }
+
+    #[test]
+    fn title_masks_read_from_ffx_offsets_and_plan_transitions() {
+        let mut desc = [0u8; 0x1B0];
+        desc[REACTIVE_OFFSET..REACTIVE_OFFSET + 8].copy_from_slice(&0x1234usize.to_le_bytes());
+        desc[REACTIVE_OFFSET + RESOURCE_STATE_OFFSET..REACTIVE_OFFSET + RESOURCE_STATE_OFFSET + 4]
+            .copy_from_slice(&crate::ffx::STATE_UNORDERED_ACCESS.to_le_bytes());
+        desc[COMPOSITION_OFFSET..COMPOSITION_OFFSET + 8].copy_from_slice(&0x5678usize.to_le_bytes());
+        desc[COMPOSITION_OFFSET + RESOURCE_STATE_OFFSET..COMPOSITION_OFFSET + RESOURCE_STATE_OFFSET + 4]
+            .copy_from_slice(&(1u32 << 8).to_le_bytes());
+        let masks = read_title_masks(desc.as_ptr());
+        assert_eq!(masks.reactive.resource as usize, 0x1234);
+        assert_eq!(masks.reactive.state, crate::ffx::STATE_UNORDERED_ACCESS);
+        assert_eq!(masks.composition.resource as usize, 0x5678);
+        assert_eq!(masks.composition.state, 1 << 8);
+
+        assert_eq!(plan_mask_transition(crate::ffx::STATE_COMPUTE_READ), None);
+        assert_eq!(plan_mask_transition(crate::ffx::STATE_PIXEL_COMPUTE_READ), None);
+        assert_eq!(
+            plan_mask_transition(crate::ffx::STATE_UNORDERED_ACCESS),
+            Some((0x8, NON_PIXEL_SHADER_RESOURCE))
+        );
+        assert_eq!(plan_mask_transition(1 << 8), Some((0x4, NON_PIXEL_SHADER_RESOURCE)));
+    }
+
+    #[test]
+    fn dlss_auto_exposure_follows_title_flags_by_default_and_honors_overrides() {
+        assert_eq!(parse_dlss_auto_exposure(None), None);
+        assert_eq!(parse_dlss_auto_exposure(Some("")), None);
+        assert_eq!(parse_dlss_auto_exposure(Some("auto")), None);
+        for off in ["0", " off ", "false", "NO"] {
+            assert_eq!(parse_dlss_auto_exposure(Some(off)), Some(false), "{off:?}");
+        }
+        for on in ["1", " ON ", "true", "yes"] {
+            assert_eq!(parse_dlss_auto_exposure(Some(on)), Some(true), "{on:?}");
+        }
+
+        // Unset (Pack 11 default): enabled when title sets FFX_AUTO_EXPOSURE or omits ExposureTexture.
+        assert!(resolve_auto_exposure(None, FFX_AUTO_EXPOSURE, false));
+        assert!(resolve_auto_exposure(None, FFX_AUTO_EXPOSURE, true));
+        assert!(resolve_auto_exposure(None, 0, false));
+        assert!(!resolve_auto_exposure(None, 0, true));
+
+        // Explicit overrides win unconditionally.
+        assert!(!resolve_auto_exposure(Some(false), FFX_AUTO_EXPOSURE, false));
+        assert!(!resolve_auto_exposure(Some(false), 0, false));
+        assert!(resolve_auto_exposure(Some(true), 0, true));
+        assert!(resolve_auto_exposure(Some(true), 0, false));
+
+        // Feature reuse requires exact exposure-mode equality.
+        assert!(exposure_mode_matches(false, false));
+        assert!(exposure_mode_matches(true, true));
+        assert!(!exposure_mode_matches(true, false));
+        assert!(!exposure_mode_matches(false, true));
+    }
 
     #[test]
     fn negate_jitter_flag_trims_environment_whitespace() {

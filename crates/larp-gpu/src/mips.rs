@@ -1096,15 +1096,11 @@ pub fn landed(into: Destination, ok: bool) {
             return;
         }
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
-            // Pre-create the host texture here on the IO completion thread
-            // (outside `MIPS` and `Host::submit`) so `Host::mips_send` never
-            // stalls the submit thread on D3D12MA / CreateHeap for streamed
-            // mip upgrades.
-            if hosted.made().is_none() {
-                let _ = hosted.texture(crate::texevents::Maker::Thread);
-            }
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            if d.upload.is_some() {
+                made_ahead(&hosted);
+            }
             (id, d, shape, new, origin)
         }
     };
@@ -1148,6 +1144,68 @@ pub fn landed(into: Destination, ok: bool) {
         c.open -= 1;
         advance(&mut m.store, handle, r);
     });
+}
+
+/// Hands `hosted` to the single dedicated `larp-mips-textures` worker thread
+/// (`LARP_TEX_EARLY`, PR `#3092`) so its host texture is created ahead of
+/// `Host::mips_send` without contending across 16 DirectStorage IO threads.
+/// Capped at [`crate::texearly::EARLY_MOST`] (256) textures and
+/// [`crate::texearly::EARLY_BYTES_MOST`] (64 MiB) undrained.
+fn made_ahead(hosted: &Arc<Hosted>) {
+    if !crate::texearly::enabled() || hosted.made().is_some() || hosted.unmade() || !hosted.give_early() {
+        return;
+    }
+    static MAKER: std::sync::OnceLock<Option<crate::texearly::Ahead<Arc<Hosted>>>> = std::sync::OnceLock::new();
+    let maker = MAKER.get_or_init(|| {
+        crate::texearly::Ahead::start(
+            "larp-mips-textures",
+            crate::texearly::EARLY_MOST as usize,
+            make_early,
+            || add(EARLY_PANICKED, 1),
+        )
+    });
+    let given = maker
+        .as_ref()
+        .map_or(crate::texearly::Given::Stopped, |maker| maker.give(hosted.clone()));
+    if given != crate::texearly::Given::Queued {
+        add(
+            if given == crate::texearly::Given::Full {
+                EARLY_FULL
+            } else {
+                EARLY_NO_THREAD
+            },
+            1,
+        );
+        hosted.not_given_early();
+    }
+}
+
+fn make_early(hosted: Arc<Hosted>) {
+    use crate::texearly::{EARLY_BYTES_MOST, EARLY_MOST, MadeEarly};
+    if Arc::strong_count(&hosted) <= 1 {
+        add(EARLY_UNHELD, 1);
+        hosted.early_dealt_with();
+        return;
+    }
+    let room = hosted
+        .bytes_estimate()
+        .is_some_and(|bytes| crate::texevents::early_has_room(bytes, EARLY_MOST, EARLY_BYTES_MOST));
+    if !room {
+        let full = crate::texevents::early_undrained().count >= EARLY_MOST;
+        add(if full { EARLY_HELD_BACK } else { EARLY_HELD_BYTES }, 1);
+        hosted.not_given_early();
+        return;
+    }
+    let made = hosted.make_early();
+    add(
+        match made {
+            MadeEarly::Made => EARLY_MADE,
+            MadeEarly::NotMade => EARLY_NOT_MADE,
+            MadeEarly::Already => EARLY_ALREADY,
+        },
+        1,
+    );
+    hosted.early_dealt_with();
 }
 
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
@@ -1605,6 +1663,9 @@ struct Stored {
     users: u32,
     since: u64,
     bytes: u64,
+    /// D3D12MA heap identifier recorded when kept (`0` if unplaced / unknown),
+    /// for whole-heap eviction under `LARP_KEPT_BY_HEAP`.
+    heap: u64,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
 }
@@ -1648,7 +1709,8 @@ impl Store {
             add(NOT_FOUND, 1);
             return None;
         }
-        if s.users == 0 {
+        let was_kept = s.users == 0;
+        if was_kept {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(FROM_KEPT, 1);
@@ -1656,7 +1718,11 @@ impl Store {
             add(FROM_SHOWN, 1);
         }
         s.users += 1;
-        Some((s.hosted.clone(), s.hashes.clone()))
+        let out = Some((s.hosted.clone(), s.hashes.clone()));
+        if was_kept {
+            self.sync_kept_atomics();
+        }
+        out
     }
 
     /// `hosted`, a complete texture of `name` that a handle shows from now
@@ -1672,9 +1738,10 @@ impl Store {
             }
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            self.sync_kept_atomics();
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, heap: 0, hashes });
         true
     }
 
@@ -1691,20 +1758,24 @@ impl Store {
             self.by_name.remove(&name);
             return;
         };
+        let heap = if s.heap != 0 { s.heap } else { s.hosted.made().and_then(crate::texheap::heap_of).unwrap_or(0) };
         self.tick += 1;
-        (s.since, s.bytes) = (self.tick, bytes);
+        (s.since, s.bytes, s.heap) = (self.tick, bytes, heap);
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
+        self.sync_kept_atomics();
         add(KEPT_ENTERED, 1);
         self.trim();
     }
 
-    /// Drops kept textures, least recently kept first, until the host
-    /// textures' heaps have the free space the card's budget asks for
-    /// (module comment, "The limit"; the bytes dropped whose textures may
-    /// not have gone yet count as free). With no budget reported, nothing
-    /// is kept. The card is queried once a frame. The ceiling is enforced
-    /// at every keep because a frame can release tens of textures.
+    /// Drops kept textures until the host textures' heaps have the free space
+    /// the card's budget asks for (module comment, "The limit"; the bytes
+    /// dropped whose textures may not have gone yet count as free). With
+    /// `LARP_KEPT_BY_HEAP` (default on), prioritizes emptying whole texture
+    /// heaps (kept-only heaps first, then least-pinned heaps) instead of
+    /// scattering evictions across blocks. With no budget reported, nothing
+    /// is kept. The card is queried once a frame. The ceiling is enforced at
+    /// every keep because a frame can release tens of textures.
     fn trim(&mut self) {
         if self.kept.is_empty() {
             return;
@@ -1723,27 +1794,94 @@ impl Store {
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(f.target(), kept_cap());
-        self.trim_to_limit(frame);
-        let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
-        if asked == 0 {
+        let cap = kept_cap();
+        self.limit = crate::cardmem::kept_limit(kept_limit(f.target(), cap), cap.is_some(), f.used, f.target());
+        if self.limit == 0 {
+            self.trim_to_limit(frame);
             return;
         }
-        let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
-            free += bytes;
+        let need_limit = self.kept_bytes.saturating_sub(self.limit);
+        let going: u64 = self.going.iter().map(|g| g.2).sum();
+        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
+        let need_budget = if asked > 0 {
+            crate::texheap::bytes().map_or(0, |[heaps, taken]| {
+                let free = heaps.saturating_sub(taken) + going;
+                asked.saturating_sub(free)
+            })
+        } else {
+            0
+        };
+        let need = need_limit.max(need_budget);
+        if need == 0 {
+            return;
+        }
+        if kept_by_heap() {
+            self.drop_by_heap(frame, need);
+        } else {
+            let mut dropped = 0u64;
+            while dropped < need {
+                let Some(bytes) = self.drop_oldest(frame) else { break };
+                dropped += bytes;
+            }
         }
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
-        while self.limit == 0 || self.kept_bytes > self.limit {
-            if self.drop_oldest(frame).is_none() {
-                break;
+        if self.limit == 0 {
+            while self.drop_oldest(frame).is_some() {}
+            return;
+        }
+        if self.kept_bytes <= self.limit {
+            return;
+        }
+        if kept_by_heap() {
+            let need = self.kept_bytes.saturating_sub(self.limit);
+            self.drop_by_heap(frame, need);
+        } else {
+            while self.kept_bytes > self.limit {
+                if self.drop_oldest(frame).is_none() {
+                    break;
+                }
             }
         }
+    }
+
+    /// Drops kept textures chosen by [`heap_plan`] so whole D3D12MA heaps
+    /// empty and return to WDDM first.
+    fn drop_by_heap(&mut self, frame: u64, need: u64) {
+        if need == 0 || self.kept.is_empty() {
+            return;
+        }
+        let mut entries = Vec::with_capacity(self.kept.len());
+        for (&since, &name) in &self.kept {
+            if let Some(s) = self.by_name.get(&name) {
+                entries.push(KeptEntry { since, name, bytes: s.bytes, heap: s.heap });
+            }
+        }
+        let plan = heap_plan(&entries, need, crate::texheap::heap_used);
+        for name in plan {
+            let _ = self.drop_name(name, frame);
+        }
+    }
+
+    fn sync_kept_atomics(&self) {
+        KEPT_BYTES.store(self.kept_bytes, std::sync::atomic::Ordering::Release);
+        KEPT_COUNT.store(self.kept.len(), std::sync::atomic::Ordering::Release);
+    }
+
+    /// Removes kept texture `name` from the store (counted): its bytes, or
+    /// `None` if absent.
+    fn drop_name(&mut self, name: Name, frame: u64) -> Option<u64> {
+        let s = self.by_name.remove(&name)?;
+        self.kept.remove(&s.since);
+        self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+        self.sync_kept_atomics();
+        self.going.push_back((crate::host::started(), frame, s.bytes));
+        add(DROPPED, 1);
+        add(DROPPED_BYTES, s.bytes);
+        crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
+        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
+        Some(s.bytes)
     }
 
     /// The least recently kept texture leaves the store (counted): its
@@ -1752,6 +1890,7 @@ impl Store {
         let (_, name) = self.kept.pop_first()?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+        self.sync_kept_atomics();
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
@@ -1759,6 +1898,109 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
     }
+}
+
+/// One kept texture candidate for [`heap_plan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeptEntry {
+    since: u64,
+    name: Name,
+    bytes: u64,
+    /// Owning D3D12MA heap identifier (`0` if untracked).
+    heap: u64,
+}
+
+/// Plans which kept textures to drop to free at least `need` bytes while
+/// emptying whole D3D12MA heaps first (`LARP_KEPT_BY_HEAP`):
+///
+/// - Groups kept textures by their D3D12MA heap (`heap != 0`).
+/// - Computes `other = heap_used(heap).saturating_sub(kept_sum)`: bytes pinned
+///   in that heap by active (non-kept) textures.
+/// - Orders heaps by `(other, used, oldest_since)` ascending so kept-only heaps
+///   (`other == 0`) go first, emptiest first, followed by least-pinned mixed
+///   heaps, and untracked textures (`heap == 0`) last (oldest first).
+/// - Within each heap, drops oldest (`since` ascending) first; once eviction
+///   starts on a kept-only heap (`other == 0`), empties the whole heap so
+///   D3D12MA can return its `ID3D12Heap` to WDDM immediately.
+fn heap_plan(entries: &[KeptEntry], need: u64, mut heap_used: impl FnMut(u64) -> u64) -> Vec<Name> {
+    if need == 0 || entries.is_empty() {
+        return Vec::new();
+    }
+    struct Group {
+        other: u64,
+        used: u64,
+        oldest: u64,
+        items: Vec<(u64, Name, u64)>,
+    }
+    let mut by_heap: HashMap<u64, Vec<(u64, Name, u64)>> = HashMap::new();
+    let mut untracked: Vec<(u64, Name, u64)> = Vec::new();
+    for &e in entries {
+        if e.heap == 0 {
+            untracked.push((e.since, e.name, e.bytes));
+        } else {
+            by_heap.entry(e.heap).or_default().push((e.since, e.name, e.bytes));
+        }
+    }
+    let mut groups: Vec<Group> = Vec::with_capacity(by_heap.len());
+    for (heap, mut items) in by_heap {
+        items.sort_unstable_by_key(|&(since, _, _)| since);
+        let kept_sum: u64 = items.iter().map(|&(_, _, b)| b).sum();
+        let used = heap_used(heap).max(kept_sum);
+        let other = used.saturating_sub(kept_sum);
+        let oldest = items[0].0;
+        groups.push(Group { other, used, oldest, items });
+    }
+    groups.sort_unstable_by_key(|g| (g.other, g.used, g.oldest));
+
+    let mut drop_list = Vec::new();
+    let mut freed = 0u64;
+    for group in groups {
+        if freed >= need {
+            break;
+        }
+        let empty_whole = group.other == 0;
+        for (_, name, bytes) in group.items {
+            drop_list.push(name);
+            freed = freed.saturating_add(bytes);
+            if !empty_whole && freed >= need {
+                break;
+            }
+        }
+    }
+    if freed < need && !untracked.is_empty() {
+        untracked.sort_unstable_by_key(|&(since, _, _)| since);
+        for (_, name, bytes) in untracked {
+            drop_list.push(name);
+            freed = freed.saturating_add(bytes);
+            if freed >= need {
+                break;
+            }
+        }
+    }
+    drop_list
+}
+
+/// Parses `LARP_KEPT_BY_HEAP`. Default ON; `0`/`off`/`false`/`no` disables.
+fn parse_kept_by_heap(value: Option<&str>) -> bool {
+    let Some(v) = value.map(str::trim) else {
+        return true;
+    };
+    !(v == "0"
+        || v.eq_ignore_ascii_case("off")
+        || v.eq_ignore_ascii_case("false")
+        || v.eq_ignore_ascii_case("no"))
+}
+
+fn kept_by_heap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_kept_by_heap(std::env::var("LARP_KEPT_BY_HEAP").ok().as_deref());
+        tracing::info!(
+            on,
+            "kept mip levels: evict whole texture heaps first under budget pressure (LARP_KEPT_BY_HEAP, default on; 0/off disables)"
+        );
+        on
+    })
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling.
@@ -1785,7 +2027,11 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap};
+    use super::{KEPT_COUNT, KeptEntry, Name, Store, heap_plan, kept_bytes, kept_limit, parse_kept_by_heap, parse_kept_cap, submission};
+
+    fn tex(id: u32) -> Name {
+        Name { path: 1, index: id, first: 0 }
+    }
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
@@ -1807,16 +2053,117 @@ mod kept_cap_tests {
         // Never overflows.
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
     }
+
+    #[test]
+    fn kept_by_heap_defaults_on_and_respects_kill_switches() {
+        assert!(parse_kept_by_heap(None));
+        assert!(parse_kept_by_heap(Some("")));
+        assert!(parse_kept_by_heap(Some("1")));
+        assert!(parse_kept_by_heap(Some("on")));
+        for off in ["0", " 0 ", "off", "OFF", "false", "no"] {
+            assert!(!parse_kept_by_heap(Some(off)), "{off:?} must disable LARP_KEPT_BY_HEAP");
+        }
+    }
+
+    #[test]
+    fn heap_plan_empties_kept_only_heaps_whole_emptiest_first() {
+        let mb = |n: u64| n << 20;
+        let entries = [
+            // Heap 1: mixed (10 MiB active + 2 MiB kept), oldest overall
+            KeptEntry { since: 1, name: tex(1), bytes: mb(2), heap: 1 },
+            // Heap 2: kept-only (6 MiB total: two 3 MiB textures)
+            KeptEntry { since: 2, name: tex(2), bytes: mb(3), heap: 2 },
+            KeptEntry { since: 3, name: tex(3), bytes: mb(3), heap: 2 },
+            // Heap 3: kept-only, emptiest (4 MiB total: two 2 MiB textures), newest
+            KeptEntry { since: 10, name: tex(4), bytes: mb(2), heap: 3 },
+            KeptEntry { since: 11, name: tex(5), bytes: mb(2), heap: 3 },
+        ];
+        let used = |h: u64| match h {
+            1 => mb(12),
+            2 => mb(6),
+            3 => mb(4),
+            _ => 0,
+        };
+        // Even asking for 1 MiB empties all of kept-only Heap 3 (4 MiB) so its
+        // whole ID3D12Heap can return to WDDM, leaving Heap 2 and Heap 1 intact.
+        assert_eq!(heap_plan(&entries, mb(1), used), vec![tex(4), tex(5)]);
+        // Asking for 5 MiB empties Heap 3 (4 MiB) + all of Heap 2 (6 MiB), leaving mixed Heap 1.
+        assert_eq!(heap_plan(&entries, mb(5), used), vec![tex(4), tex(5), tex(2), tex(3)]);
+    }
+
+    #[test]
+    fn heap_plan_prefers_least_pinned_mixed_heaps_without_overshooting_and_untracked_last() {
+        let mb = |n: u64| n << 20;
+        let entries = [
+            // Heap 10: heavily pinned (20 MiB active + 4 MiB kept), oldest
+            KeptEntry { since: 1, name: tex(10), bytes: mb(4), heap: 10 },
+            // Heap 20: lightly pinned (2 MiB active + 2+2 MiB kept)
+            KeptEntry { since: 5, name: tex(20), bytes: mb(2), heap: 20 },
+            KeptEntry { since: 6, name: tex(21), bytes: mb(2), heap: 20 },
+            // Untracked (heap == 0)
+            KeptEntry { since: 2, name: tex(30), bytes: mb(2), heap: 0 },
+        ];
+        let used = |h: u64| match h {
+            10 => mb(24),
+            20 => mb(6),
+            _ => 0,
+        };
+        // Mixed heap does not overshoot: asking for 1 MiB drops only oldest in Heap 20.
+        assert_eq!(heap_plan(&entries, mb(1), used), vec![tex(20)]);
+        // Asking for 3 MiB drops both in Heap 20 (4 MiB), stops before Heap 10.
+        assert_eq!(heap_plan(&entries, mb(3), used), vec![tex(20), tex(21)]);
+        // Asking for 9 MiB drains Heap 20 (4 MiB), Heap 10 (4 MiB), then untracked (2 MiB).
+        assert_eq!(heap_plan(&entries, mb(9), used), vec![tex(20), tex(21), tex(10), tex(30)]);
+        // Zero need returns empty plan.
+        assert!(heap_plan(&entries, 0, used).is_empty());
+    }
+
+    #[test]
+    fn heap_plan_breaks_ties_by_oldest_since() {
+        let mb = |n: u64| n << 20;
+        let entries = [
+            KeptEntry { since: 20, name: tex(1), bytes: mb(4), heap: 100 },
+            KeptEntry { since: 5, name: tex(2), bytes: mb(4), heap: 200 },
+        ];
+        let used = |_| mb(4);
+        assert_eq!(heap_plan(&entries, mb(2), used), vec![tex(2)]);
+    }
+
+    #[test]
+    fn kept_atomics_mirror_store_state_lock_free() {
+        use std::sync::atomic::Ordering::Acquire;
+        let mut store = Store::default();
+        store.kept_bytes = 4 << 20;
+        store.kept.insert(1, tex(1));
+        store.sync_kept_atomics();
+        assert_eq!(kept_bytes(), 4 << 20);
+        assert_eq!(KEPT_COUNT.load(Acquire), 1);
+
+        store.kept.clear();
+        store.kept_bytes = 0;
+        store.sync_kept_atomics();
+        assert_eq!(kept_bytes(), 0);
+        assert_eq!(KEPT_COUNT.load(Acquire), 0);
+        // With KEPT_COUNT == 0, submission() returns lock-free without touching MIPS.
+        submission();
+    }
 }
-/// The bytes of the kept textures (`crate::hostmem`'s line), under the
-/// handles' lock.
+/// Lock-free mirror of [`Store::kept_bytes`] and kept entry count so
+/// [`kept_bytes`] and [`submission`] avoid locking `MIPS` when nothing is kept.
+static KEPT_BYTES: AtomicU64 = AtomicU64::new(0);
+static KEPT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The bytes of the kept textures (`crate::hostmem`'s line), lock-free.
 pub(crate) fn kept_bytes() -> u64 {
-    with_mips(|m| m.store.kept_bytes)
+    KEPT_BYTES.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// The store's look at the card's memory once a submission
-/// (`Host::mips_send`).
+/// (`Host::mips_send`). Skips locking `MIPS` when no textures are kept.
 pub(crate) fn submission() {
+    if KEPT_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
     with_mips(|m| m.store.trim());
 }
 
@@ -1911,13 +2258,13 @@ struct Loading {
 /// A loaded handle's upload memory, kept until its upload is on the queue.
 struct Unsent {
     /// Keeps the memory mapped.
-    _buffer: ID3D12Resource,
+    buffer: ID3D12Resource,
     /// The mapping's start: the footprints' offsets are from there.
     base: *const u8,
     copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
 }
-// SAFETY: the mapping of a live upload buffer the card only reads; it is
-// read under the handles' lock.
+// SAFETY: detiling finishes before publication. The upload allocation is
+// dedicated or cut from an append-only arena, and the card only reads it.
 unsafe impl Send for Unsent {}
 
 thread_local! {
@@ -1980,6 +2327,9 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
+            if d.upload.is_some() {
+                made_ahead(hosted);
+            }
             let layout = shape.layout();
             let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
             let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
@@ -1995,7 +2345,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
                 && let Some(loading) = record.loaded.as_mut()
             {
-                loading.unsent = Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
+                loading.unsent = Some(Unsent { buffer: buffer.clone(), base: d.base, copies: copies.clone() });
             }
             ops.extend(d.upload);
             ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
@@ -2284,7 +2634,7 @@ pub(crate) fn sent(handle: u64) {
 pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     let _zone = larp_tracy::zone!("mips: a loaded level's image");
     enum Got {
-        Image(CpuImage),
+        Upload(ID3D12Resource, *const u8, Plan),
         Card(Arc<Hosted>, Plan),
     }
     let got = with_mips(|m| {
@@ -2310,28 +2660,19 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
             premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it has no texture"));
             return None;
         };
-        let Some(plan) = plan(&shape, &hosted, level) else {
+        let Some(mut plan) = plan(&shape, &hosted, level) else {
             premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it does not hold it"));
             return None;
         };
         match &l.unsent {
             Some(u) => {
-                // Each piece where the detiling put it.
-                let mut at = Vec::with_capacity(plan.parts.len());
-                for &(sub, _) in &plan.parts {
-                    let Some(&(_, f)) = u.copies.iter().find(|c| c.0 == sub) else {
-                        premise(NOT_READ, || {
-                            format!("level {level} of loaded handle {handle:#x} asked for: subresource {sub} was not detiled")
-                        });
-                        return None;
-                    };
-                    at.push((sub, f));
+                if let Err(sub) = upload_footprints(&mut plan.parts, &u.copies) {
+                    premise(NOT_READ, || {
+                        format!("level {level} of loaded handle {handle:#x} asked for: subresource {sub} was not detiled")
+                    });
+                    return None;
                 }
-                // SAFETY: the upload memory's mapping holds each footprint
-                // (the buffer is kept under the lock held here).
-                let bytes = unsafe { tight(u.base, &at, plan.rows, plan.row_bytes) };
-                add(IMAGES_UPLOAD, 1);
-                Some(Got::Image(plan.image(bytes)))
+                Some(Got::Upload(u.buffer.clone(), u.base, plan))
             }
             None if l.sent => Some(Got::Card(hosted, plan)),
             None => {
@@ -2341,7 +2682,15 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
         }
     })?;
     let (hosted, plan) = match got {
-        Got::Image(image) => return Some(image),
+        Got::Upload(buffer, base, plan) => {
+            // SAFETY: the cloned resource keeps the mapping alive even if
+            // the handle is sent or released. The footprints name an
+            // immutable upload cut; the drain can read it concurrently.
+            let bytes = unsafe { tight(base, &plan.parts, plan.rows, plan.row_bytes) };
+            drop(buffer);
+            add(IMAGES_UPLOAD, 1);
+            return Some(plan.image(bytes));
+        }
         Got::Card(hosted, plan) => (hosted, plan),
     };
     let began = std::time::Instant::now();
@@ -2481,6 +2830,17 @@ fn plan(shape: &Shape, hosted: &Hosted, level: u32) -> Option<Plan> {
     })
 }
 
+/// Substitute the detiler's offsets and pitches without changing slice order.
+fn upload_footprints(
+    parts: &mut [(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    copies: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+) -> Result<(), u32> {
+    for (sub, footprint) in parts {
+        *footprint = copies.iter().find(|c| c.0 == *sub).ok_or(*sub)?.1;
+    }
+    Ok(())
+}
+
 /// The pieces `parts` (footprints from `base`) as one plain image: per
 /// piece, per depth slice, `rows` rows of `row_bytes`.
 ///
@@ -2498,6 +2858,28 @@ unsafe fn tight(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRI
         }
     }
     out
+}
+
+#[cfg(test)]
+mod upload_image_tests {
+    use super::*;
+
+    #[test]
+    fn unsent_image_uses_upload_footprints_in_level_order() {
+        let footprint = |offset, pitch| D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: offset,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { RowPitch: pitch, Depth: 1, ..Default::default() },
+        };
+        let mut level = [(2, footprint(0, 2)), (6, footprint(4, 2))];
+        let copies = [(6, footprint(0, 3)), (2, footprint(8, 4))];
+        upload_footprints(&mut level, &copies).unwrap();
+
+        let mapped = [21, 22, 0, 23, 24, 0, 0, 0, 11, 12, 0, 0, 13, 14];
+        // SAFETY: both remapped footprints are within `mapped`.
+        let image = unsafe { tight(mapped.as_ptr(), &level, 2, 2) };
+        assert_eq!(image, [11, 12, 13, 14, 21, 22, 23, 24]);
+        assert_eq!(upload_footprints(&mut level, &copies[..1]), Err(2));
+    }
 }
 
 /// At the end of a place on this thread (`crate::streamed::placed`, with
@@ -2684,7 +3066,16 @@ const NOT_INDEXED: usize = 40;
 const CHECK_COMPARED: usize = 41;
 const CHECK_DIFFERENT: usize = 42;
 const CHECK_UNCOMPARED: usize = 43;
-const COUNTS: usize = 44;
+const EARLY_MADE: usize = 44;
+const EARLY_NOT_MADE: usize = 45;
+const EARLY_ALREADY: usize = 46;
+const EARLY_UNHELD: usize = 47;
+const EARLY_HELD_BACK: usize = 48;
+const EARLY_FULL: usize = 49;
+const EARLY_NO_THREAD: usize = 50;
+const EARLY_PANICKED: usize = 51;
+const EARLY_HELD_BYTES: usize = 52;
+const COUNTS: usize = 53;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -2754,6 +3145,35 @@ pub(crate) fn line(frames: f64) {
                 c[OUTSIDE_ARENA],
                 mb(OUTSIDE_BYTES),
                 c[NOTES_UNUSED],
+            );
+        }
+        let [waits, wait_ns, wait_most_ns] = crate::texevents::early_waits();
+        if (EARLY_MADE..=EARLY_HELD_BYTES).any(|i| c[i] > 0.0) || waits > 0 {
+            let u = crate::texevents::early_undrained();
+            tracing::debug!(
+                "mip handles' textures made early per frame: made {:.2}, the host had no memory for {:.2} (left to the \
+                 drain), made already {:.2}, held by nothing {:.2}; not made early: {} made early waiting for their \
+                 drain {:.2}, {} MB of them {:.2}, the queue full {:.2}, no thread {:.2}; panics {:.2}; made early and \
+                 not drained now {} ({:.1} MB), at most {} and {:.1} MB; drains that waited for one being made early \
+                 {:.3} ({waits} in all, {:.1} us each, at most {:.1} us)",
+                c[EARLY_MADE],
+                c[EARLY_NOT_MADE],
+                c[EARLY_ALREADY],
+                c[EARLY_UNHELD],
+                crate::texearly::EARLY_MOST,
+                c[EARLY_HELD_BACK],
+                crate::texearly::EARLY_BYTES_MOST >> 20,
+                c[EARLY_HELD_BYTES],
+                c[EARLY_FULL],
+                c[EARLY_NO_THREAD],
+                c[EARLY_PANICKED],
+                u.count,
+                u.bytes as f64 / 1048576.0,
+                u.count_most,
+                u.bytes_most as f64 / 1048576.0,
+                waits as f64 / frames,
+                wait_ns as f64 / 1e3 / waits.max(1) as f64,
+                wait_most_ns as f64 / 1e3,
             );
         }
         let (kept, kept_bytes, stored) = with_mips(|m| (m.store.kept.len(), m.store.kept_bytes, m.store.by_name.len()));

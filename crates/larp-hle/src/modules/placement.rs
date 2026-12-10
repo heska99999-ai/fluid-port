@@ -342,9 +342,77 @@ fn current_thread() -> *mut c_void {
 }
 
 /// Binds the calling thread, one that runs title code, where the title's
-/// threads run (the module's text). Called first by such a thread.
+/// threads run and sets the console's floating-point mode. Called first by such a thread.
 pub fn title_thread() {
+    console_float_mode();
     bind(current_thread(), Side::Title);
+}
+
+/// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
+#[cfg(target_arch = "x86_64")]
+const FTZ_DAZ: u32 = 0x8000 | 0x0040;
+
+/// Whether `LARP_DENORMALS` asks to flush subnormals on title threads: on by
+/// default; `0`, `off`, `false`, `no`, or `keep` turns it off.
+fn parse_flush_denormals(value: Option<&std::ffi::OsStr>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(
+            v.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no" | "keep"
+        )
+    })
+}
+
+/// Whether title threads get [`FTZ_DAZ`]: on unless disabled by `LARP_DENORMALS`.
+fn flush_denormals() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_flush_denormals(std::env::var_os("LARP_DENORMALS").as_deref());
+        tracing::info!(
+            flush = on,
+            "title threads: denormal floats flushed to zero as on the console (LARP_DENORMALS=0/off/keep turns it off)"
+        );
+        on
+    })
+}
+
+/// Sets MXCSR FTZ+DAZ (`0x8040`) on the calling thread.
+#[cfg(target_arch = "x86_64")]
+fn set_ftz_daz() {
+    let mut csr = 0u32;
+    // SAFETY: reads and writes this thread's SSE control word; only the
+    // two denormal bits change.
+    unsafe {
+        std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack));
+        csr |= FTZ_DAZ;
+        std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const csr, options(nostack));
+    }
+}
+
+/// Enables the console's denormal handling to avoid slow subnormal arithmetic
+/// in the title's mixer and the XMA decoder.
+pub(crate) fn console_float_mode() {
+    if !flush_denormals() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    set_ftz_daz();
+}
+
+/// A title thread's start routine and its parameter, for [`title_start`].
+struct Start {
+    start: extern "system" fn(*mut c_void) -> u32,
+    parameter: *mut c_void,
+}
+
+/// Where a title image's new thread starts: the console's floating point
+/// mode first, then the title's own start routine.
+extern "system" fn title_start(start: *mut c_void) -> u32 {
+    // SAFETY: made by `CreateThread` below with `Box::into_raw`, for this
+    // thread alone.
+    let Start { start, parameter } = *unsafe { Box::from_raw(start.cast::<Start>()) };
+    console_float_mode();
+    start(parameter)
 }
 
 /// [`title_thread`] for a thread of the layer's that does a frame's work
@@ -387,16 +455,27 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
-    if bound_to().is_none() {
-        return create(attributes, stack, start, parameter, flags, id);
-    }
-    let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
+    let (start, parameter, wrapped) = if !start.is_null() && flush_denormals() {
+        // SAFETY: the title passes a thread start routine with this signature.
+        let routine = unsafe { std::mem::transmute::<*const c_void, extern "system" fn(*mut c_void) -> u32>(start) };
+        let wrapped = Box::into_raw(Box::new(Start { start: routine, parameter }));
+        (title_start as *const c_void, wrapped.cast::<c_void>(), Some(wrapped))
+    } else {
+        (start, parameter, None)
+    };
+    let bind_before_start = bound_to().is_some();
+    let host_flags = if bind_before_start { flags | CREATE_SUSPENDED } else { flags };
+    let thread = create(attributes, stack, start, parameter, host_flags, id);
     if thread.is_null() {
-        return thread;
-    }
-    bind(thread, Side::Title);
-    if flags & CREATE_SUSPENDED == 0 {
-        host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
+        if let Some(wrapped) = wrapped {
+            // SAFETY: Windows did not create a thread to take ownership.
+            drop(unsafe { Box::from_raw(wrapped) });
+        }
+    } else if bind_before_start {
+        bind(thread, Side::Title);
+        if flags & CREATE_SUSPENDED == 0 {
+            host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
+        }
     }
     thread
 }
@@ -533,6 +612,29 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
 }
 
+/// Whether `LARP_PRIORITY_BOOST` keeps Windows wake priority boosts active
+/// when the title tries to disable them: on by default; `0`, `off`, `false`,
+/// `no`, or `allow` lets the title disable them.
+fn parse_keep_priority_boost(value: Option<&std::ffi::OsStr>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(
+            v.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no" | "allow"
+        )
+    })
+}
+
+/// Keeps Windows wake boosts active when the title tries to disable them.
+pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    let keep = *KEEP.get_or_init(|| parse_keep_priority_boost(std::env::var_os("LARP_PRIORITY_BOOST").as_deref()));
+    if keep && disable != 0 {
+        tracing::debug!("priority boost: kept Windows wake boosts enabled");
+        return 1;
+    }
+    host!("kernel32.dll", "SetProcessPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32)(process, disable)
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "placement",
@@ -542,14 +644,75 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
         ],
-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+        exports: vec![
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
+            hle_export!(CreateThread),
+            hle_export!(SetProcessPriorityBoost),
+        ],
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_PROCESSORS, Mode, largest_cache_mask, parse_mode};
+    use super::{
+        CONSOLE_PROCESSORS, Mode, largest_cache_mask, module, parse_flush_denormals,
+        parse_keep_priority_boost, parse_mode,
+    };
     use std::ffi::OsStr;
+
+    #[test]
+    fn denormals_switch_defaults_on_and_honors_kill_switches() {
+        let on = |v: &str| parse_flush_denormals(Some(OsStr::new(v)));
+        assert!(parse_flush_denormals(None), "unset defaults on");
+        for value in ["1", "on", "ON", "true", "yes", "", " ", "flush"] {
+            assert!(on(value), "{value:?} should keep FTZ+DAZ on");
+        }
+        for value in ["0", "off", "OFF", "false", "no", "keep", "KEEP", " 0\r", " off "] {
+            assert!(!on(value), "{value:?} should disable FTZ+DAZ");
+        }
+    }
+
+    #[test]
+    fn priority_boost_switch_defaults_on_and_honors_kill_switches() {
+        let keep = |v: &str| parse_keep_priority_boost(Some(OsStr::new(v)));
+        assert!(parse_keep_priority_boost(None), "unset defaults on");
+        for value in ["1", "on", "ON", "true", "yes", "", " "] {
+            assert!(keep(value), "{value:?} should preserve Windows wake boosts");
+        }
+        for value in ["0", "off", "OFF", "false", "no", "allow", "ALLOW", " 0 "] {
+            assert!(!keep(value), "{value:?} should let title disable wake boosts");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn set_ftz_daz_enables_mxcsr_bits_and_flushes_subnormals_on_thread() {
+        std::thread::spawn(|| {
+            super::set_ftz_daz();
+            let mut csr = 0u32;
+            // SAFETY: reads this thread's SSE control word.
+            unsafe {
+                std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack));
+            }
+            assert_eq!(csr & super::FTZ_DAZ, super::FTZ_DAZ);
+            // Subnormal input is treated as zero under DAZ+FTZ.
+            let tiny = std::hint::black_box(f32::from_bits(1));
+            let sum = std::hint::black_box(tiny) + std::hint::black_box(0.0f32);
+            assert_eq!(sum.to_bits(), 0);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn module_exports_priority_boost_and_thread_hooks() {
+        let names: Vec<&str> = module().exports.iter().map(|e| e.name).collect();
+        assert!(names.contains(&"SetThreadGroupAffinity"));
+        assert!(names.contains(&"SetThreadAffinityMask"));
+        assert!(names.contains(&"CreateThread"));
+        assert!(names.contains(&"SetProcessPriorityBoost"));
+    }
 
     #[test]
     fn cores_mode_reads_each_word_whatever_its_case() {

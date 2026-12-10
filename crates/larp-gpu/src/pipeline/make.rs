@@ -38,6 +38,8 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+mod meshwarm;
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
@@ -154,17 +156,33 @@ impl Pending {
             done.notify_all();
             return;
         }
-        let host = || match &self.base {
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
-            Some(base) => {
-                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
-                if let Some(p) = &made {
-                    tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
-                    #[cfg(feature = "diagnostics")]
-                    crate::draw::quad_variant_made(p.quad_stage);
+        let host = || {
+            let made = match &self.base {
+                None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+                Some(base) => {
+                    let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
+                    if let Some(p) = &made {
+                        tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
+                        #[cfg(feature = "diagnostics")]
+                        crate::draw::quad_variant_made(p.quad_stage);
+                    }
+                    made
                 }
-                made
+            };
+            if made.is_none()
+                && let Some(fault) = super::host::take_last_seh_fault()
+            {
+                let recorded = warm_bad_record(&self.key);
+                tracing::warn!(
+                    pipeline = %self.key,
+                    shaders = ?self.shaders,
+                    exception_code = format_args!("{:#010x}", fault.code),
+                    exception_addr = format_args!("{:#x}", fault.addr),
+                    recorded_warm_bad = recorded,
+                    "pipeline: caught hardware exception in driver PSO compiler (SEH); skipping pipeline and recording in warm-bad.txt"
+                );
             }
+            made
         };
         // A graphics pipeline nothing has asked for is made only for its
         // blob (released below), so not at all when its blob is there
@@ -189,9 +207,12 @@ impl Pending {
         // One the title created during its world's load (`LARP_KEEP_WORLD_LOAD`)
         // is made and kept too, as if a draw had asked for it, under the same
         // commit guard as the drawn ones and the quad mask variants.
+        // Neo (`LARP_NEO_PIPELINES_AHEAD`): one made ahead by `ahead`'s own
+        // threads is kept under the same commit guard.
+        let made_ahead = ahead::keeps(compute, DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
         let world = !compute
             && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
-        let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || world;
+        let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || world || made_ahead;
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
@@ -254,8 +275,11 @@ impl Pending {
             }
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             let prev = kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            if (keep_drawn || keep_quad || world) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
+            if (keep_drawn || keep_quad || world || made_ahead) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
                 refresh_drawn_commit_guard();
+            }
+            if let Some(p) = made.as_ref() {
+                meshwarm::maybe_warm(p, holding_input());
             }
             let _ = self.made.set(made);
         } else {
@@ -833,6 +857,12 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+/// Non-blocking peek: returns the host pipeline only if already compiled,
+/// without queuing, waiting, or advancing drop/quad tracking.
+pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    p.made.get().and_then(Option::as_ref)
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
@@ -847,6 +877,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         if !p.computes() {
             // The next start keeps it resident once made ([`drawn_before`]).
             super::created::note_drawn(&p.key);
+            ahead::first_ask(&p.key, p.made.get().is_some());
         }
     }
     if p.made.get().is_none() {
@@ -1208,7 +1239,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
-    let here = claim(p);
+    let here = !ahead::miss_to_worker(p) && claim(p);
     if here {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
@@ -1618,13 +1649,16 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
 }
 
-/// Hands `p` to the workers unless it is queued or made, or one of its
-/// shaders is skipped (`LARP_SKIP_PIPELINES`).
+/// Hands `p` to the workers unless it is queued or made, listed in
+/// `warm-bad.txt`, or one of its shaders is skipped (`LARP_SKIP_PIPELINES`).
 fn queue(p: &Arc<Pending>) {
     // One made and released already has its blob: its first draw makes it,
     // unless the title created it during its world's load: a blob on disk
     // is not a live pipeline, so that one is made and kept now.
     if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed)) {
+        return;
+    }
+    if warm_bad_contains(&p.key) {
         return;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
@@ -1646,10 +1680,10 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
     // The world's load (after the menu's hold, before the render phases):
-    // kept once made (`LARP_KEEP_WORLD_LOAD=1`, opt-in). Otherwise these
-    // are made and let go with nothing asking, and the world's first frames
-    // make them again at their draws (139 in the first second of one run, a
-    // 1.6 s frame).
+    // kept once made (`LARP_KEEP_WORLD_LOAD`, on by default; `0`/`off`
+    // disables). Otherwise these are made and let go with nothing asking, and
+    // the world's first frames make them again at their draws (139 in the first
+    // second of one run, a 1.6 s frame).
     if keep_world_load()
         && !p.computes()
         && in_world_load(
@@ -1723,9 +1757,12 @@ fn world_load_may_mark(marked: u64, commit_low: bool) -> bool {
 }
 
 /// Whether `LARP_KEEP_WORLD_LOAD` keeps the pipelines made for the world's
-/// load: opt-in, only when it is `1`.
+/// load: on by default (capped at `WORLD_LOAD_MAX` under the 4 GiB commit
+/// guard); `0`, `off`, `false`, or `no` disables it.
 fn parse_keep_world_load(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim() == "1")
+    !value.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
 }
 
 fn keep_world_load() -> bool {
@@ -1745,9 +1782,10 @@ static HOLD_ENDED_MS: AtomicU64 = AtomicU64::new(0);
 /// render phases are never built (a title left at its menu).
 const WORLD_LOAD_WINDOW_MS: u64 = 600_000;
 
-/// The menu's hold ended: opens the world-load window ([`in_world_load`]).
-/// The clock is read only with `LARP_KEEP_WORLD_LOAD=1`.
+/// The menu's hold ended: opens the world-load window ([`in_world_load`]) and
+/// starts Neo's pipelines-ahead threads if opted in (`LARP_NEO_PIPELINES_AHEAD=1`).
 fn note_hold_ended() {
+    ahead::hold_ended();
     if keep_world_load() {
         HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
     }
@@ -1787,14 +1825,18 @@ fn listed() {
         // passed over undescribed (`Pending::make`).
         super::manifest::load();
         let with_variant = super::created::quads();
-        let [mut queued, mut variants] = [0u64; 2];
+        let [mut queued, mut variants, mut skipped_bad] = [0u64; 3];
         // What is read here is also what the first save of the list needs
         // of the files (`super::created::seed`), so that the blobs' writer
         // does not read and key them again; only when both read whole.
         let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
             let p = shared(pending);
-            queue(&p);
-            queued += 1;
+            if warm_bad_contains(p.key()) {
+                skipped_bad += 1;
+            } else {
+                queue(&p);
+                queued += 1;
+            }
             // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
             // quad sample mask (the title's dithered fade-in), not only those
             // an earlier run's draw asked a variant of. An unseen variant is
@@ -1811,8 +1853,13 @@ fn listed() {
             if let Some(g) = p.graphics.as_deref()
                 && (with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()))
             {
-                queue(&shared(Pending::quad_of(&p)));
-                variants += 1;
+                let q = shared(Pending::quad_of(&p));
+                if warm_bad_contains(q.key()) {
+                    skipped_bad += 1;
+                } else {
+                    queue(&q);
+                    variants += 1;
+                }
             }
             p
         }));
@@ -1832,6 +1879,7 @@ fn listed() {
             listed = queued + without_shader,
             queued,
             quad_mask_variants = variants,
+            skipped_warm_bad = skipped_bad,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
@@ -2086,6 +2134,10 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
 /// Title pipelines created (with shaders): graphics and mesh, compute.
 static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// The frame a wait budget belongs to (none before the first wait) and what
+/// was waited of it, or is taken by a thread waiting now.
+type FrameSpent = (Option<u64>, Duration);
+
 /// Waits for `p` while frame `frame` has budget left ([`WAIT_BUDGET`]).
 ///
 /// The frame's budget is one for all threads together: a thread that
@@ -2095,20 +2147,32 @@ static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// with nothing counted yet and waited the whole half second, 2.5 s of
 /// waiting in every frame in which pipelines were being made (several runs:
 /// "2504 ms waiting for pipelines" in each such frame).
+///
+/// The budget is the newest frame's: a thread still recording an older
+/// frame when a newer one has begun gets nothing. Reset for it, the count
+/// went back to that older frame, the next thread on the newer frame reset
+/// it again, and each of them waited a whole budget (#4270, #4283).
 fn run_with_frame_budget(
-    spent_lock: &Mutex<(u64, Duration)>,
+    spent_lock: &Mutex<FrameSpent>,
     budget: Duration,
     frame: u64,
     f: impl FnOnce(Duration),
 ) {
     let left = {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.0 != frame {
-            *spent = (frame, Duration::ZERO);
+        match spent.0 {
+            Some(newest) if frame < newest => Duration::ZERO,
+            Some(newest) if frame == newest => {
+                let left = budget.saturating_sub(spent.1);
+                spent.1 += left;
+                left
+            }
+            // No frame yet, or a newer one: its budget begins, taken whole.
+            _ => {
+                *spent = (Some(frame), budget);
+                budget
+            }
         }
-        let left = budget.saturating_sub(spent.1);
-        spent.1 += left;
-        left
     };
     if left.is_zero() {
         return;
@@ -2121,7 +2185,7 @@ fn run_with_frame_budget(
     {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
         // A frame that began meanwhile has its own budget.
-        if spent.0 == frame {
+        if spent.0 == Some(frame) {
             spent.1 = spent.1.saturating_sub(left - waited);
         }
     }
@@ -2133,7 +2197,7 @@ fn wait(p: &Pending, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait in the frame's budget");
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
-    static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+    static SPENT: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
     run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, |left| {
         // (A graphics pipeline takes a driver well under the budget mostly;
         // one made here can take longer, and the frame's budget is spent then.)
@@ -2149,7 +2213,7 @@ fn wait(p: &Pending, frame: u64) {
 /// worker to finish `p`, never calling `make_here()` on the title thread.
 fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
     let _zone = larp_tracy::zone!("pipeline: budgeted worker wait");
-    static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+    static SPENT: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
     run_with_frame_budget(&SPENT, budget, frame, |left| {
         until_made(p, left);
     });
@@ -2497,7 +2561,9 @@ fn workers() -> bool {
                 builder = builder.stack_size(stack);
             }
             let spawned = builder.spawn(move || {
+                    meshwarm::set_worker_thread();
                     register_worker(i);
+                    disable_worker_power_throttling();
                     // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a
                     // worker past them has its own, which no waiter raises by.
                     let spare = (Mutex::new(()), AtomicU8::new(BOOST_NONE));
@@ -2505,7 +2571,15 @@ fn workers() -> bool {
                         (Some(lock), Some(mark)) => (lock, mark),
                         _ => (&spare.0, &spare.1),
                     };
-                    let mut raised: Option<bool> = None;
+                    let mut raised: Option<bool> = set_own_priority(
+                        lock,
+                        mark,
+                        None,
+                        raised_now(bulk_building(), raise_in_hold()),
+                        |normal| {
+                            set_own_thread_priority(normal);
+                        },
+                    );
                     loop {
                         let asked = Instant::now();
                         let Some(p) = next(i, steady, in_play) else {
@@ -2522,11 +2596,14 @@ fn workers() -> bool {
                         if boost_on_pop(lock, mark, &p, || set_own_thread_priority(true)) {
                             BOOSTS.fetch_add(1, Ordering::Relaxed);
                         }
-                        // Below the title's own threads (loading, recording),
-                        // but not while it is held at its menu, where it has
-                        // little to do ([`raise_in_hold`]); not over a raise
-                        // a waiter made meanwhile ([`set_own_priority`]).
-                        let want = raised_now(holding_input(), raise_in_hold());
+                        // Normal priority during bulk startup / loading builds
+                        // (`HOLD` or `AT_PHASES`, unless opted out via
+                        // `LARP_PIPELINE_HOLD_PRIORITY=below`) so Alt-Tabbing
+                        // never starves compilation; below-normal during
+                        // gameplay so stray compiles never preempt title render
+                        // or audio threads, without overwriting a waiter's
+                        // boost ([`set_own_priority`]).
+                        let want = raised_now(bulk_building(), raise_in_hold());
                         raised = set_own_priority(lock, mark, raised, want, |normal| {
                             set_own_thread_priority(normal);
                         });
@@ -2559,9 +2636,43 @@ fn workers() -> bool {
     })
 }
 
-/// Whether the workers run at normal priority while the title is held at
-/// its menu ([`holding_input`]), and below normal only from then on.
-/// `LARP_PIPELINE_HOLD_PRIORITY=normal|below`.
+/// Opts a pipeline compile worker out of Windows 11 EcoQoS thread power
+/// throttling so unfocused/Alt-Tabbed pipeline builds keep full CPU clocks.
+fn disable_worker_power_throttling() {
+    // SAFETY: plain call on our own thread; `state` outlives the call.
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
+            ThreadPowerThrottling,
+        };
+        let state = THREAD_POWER_THROTTLING_STATE {
+            Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        let _ = SetThreadInformation(
+            GetCurrentThread(),
+            ThreadPowerThrottling,
+            (&raw const state).cast(),
+            size_of_val(&state) as u32,
+        );
+    }
+}
+
+/// Whether bulk startup/loading pipeline compilation is active (menu hold or
+/// render-phase wait, before gameplay).
+fn bulk_building_phase(holding: bool, at_phases: bool) -> bool {
+    holding || at_phases
+}
+
+fn bulk_building() -> bool {
+    bulk_building_phase(holding_input(), AT_PHASES.load(Ordering::Relaxed))
+}
+
+/// Whether the workers run at normal priority during bulk startup/loading
+/// builds ([`bulk_building`]), and below normal during gameplay.
+/// `LARP_PIPELINE_HOLD_PRIORITY=normal|below` (defaults to `normal`).
 fn raise_in_hold() -> bool {
     static RAISE: OnceLock<bool> = OnceLock::new();
     *RAISE.get_or_init(|| parse_raise_in_hold(std::env::var("LARP_PIPELINE_HOLD_PRIORITY").ok().as_deref()))
@@ -2575,11 +2686,11 @@ fn parse_raise_in_hold(value: Option<&str>) -> bool {
     }
 }
 
-const RAISE_IN_HOLD_DEFAULT: bool = false;
+const RAISE_IN_HOLD_DEFAULT: bool = true;
 
 /// Whether a worker runs at normal priority for the pipeline it makes next.
-fn raised_now(holding: bool, raise_in_hold: bool) -> bool {
-    holding && raise_in_hold
+fn raised_now(bulk: bool, raise_in_hold: bool) -> bool {
+    bulk && raise_in_hold
 }
 
 /// Workers a waiting thread can raise ([`boost_maker`]); any past these
@@ -2930,6 +3041,98 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     None
 }
 
+/// Persistent list of pipeline keys whose D3D12 driver PSO compilation raised a
+/// hardware exception caught by the C SEH isolator (`d3d12ma/seh.c`). Stored in
+/// the pipeline cache directory (`super::blobs::dir()`) so background pre-warm
+/// skips crashing keys on subsequent launches instead of looping on CTDs.
+const WARM_BAD_FILE: &str = "warm-bad.txt";
+
+struct WarmBad {
+    keys: std::collections::HashSet<String>,
+    path: Option<std::path::PathBuf>,
+}
+
+impl WarmBad {
+    fn load(dir: Option<&std::path::Path>) -> Self {
+        let mut keys = std::collections::HashSet::new();
+        let path = dir.map(|d| d.join(WARM_BAD_FILE));
+        if let Some(p) = &path
+            && let Ok(text) = std::fs::read_to_string(p)
+        {
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                keys.insert(trimmed.to_ascii_lowercase());
+            }
+        }
+        Self { keys, path }
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.keys.contains(&trimmed.to_ascii_lowercase())
+    }
+
+    /// Adds `key` if not already present and appends it durably to `warm-bad.txt`.
+    /// Returns `true` if the key was newly added, `false` if empty or duplicate.
+    fn record(&mut self, key: &str) -> bool {
+        let normalized = key.trim().to_ascii_lowercase();
+        if normalized.is_empty() || !self.keys.insert(normalized.clone()) {
+            return false;
+        }
+        if let Some(path) = &self.path {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            match std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                Ok(mut file) => {
+                    use std::io::Write;
+                    if let Err(e) = writeln!(file, "{normalized}").and_then(|()| file.sync_data()) {
+                        tracing::warn!(error = %e, path = %path.display(), "pipelines: failed to write warm-bad.txt");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, path = %path.display(), "pipelines: failed to open warm-bad.txt");
+                }
+            }
+        }
+        true
+    }
+}
+
+fn warm_bad() -> &'static Mutex<WarmBad> {
+    static BAD: OnceLock<Mutex<WarmBad>> = OnceLock::new();
+    BAD.get_or_init(|| {
+        let loaded = WarmBad::load(super::blobs::dir().map(std::path::PathBuf::as_path));
+        if !loaded.keys.is_empty() {
+            tracing::info!(
+                count = loaded.keys.len(),
+                file = WARM_BAD_FILE,
+                "pipelines: loaded warm-bad.txt keys to skip during background pre-warm"
+            );
+        }
+        Mutex::new(loaded)
+    })
+}
+
+fn should_skip_prewarm_in(bad: &WarmBad, key: &str) -> bool {
+    bad.contains(key)
+}
+
+fn warm_bad_contains(key: &str) -> bool {
+    let bad = warm_bad().lock().unwrap_or_else(|e| e.into_inner());
+    should_skip_prewarm_in(&bad, key)
+}
+
+fn warm_bad_record(key: &str) -> bool {
+    warm_bad().lock().unwrap_or_else(|e| e.into_inner()).record(key)
+}
+
 /// `LARP_PRELOAD=1` (off unless set): the run only makes the pipelines the
 /// list of earlier runs names, then leaves before any input, once the
 /// list and the blobs are on disk; the next start finds them all and its
@@ -3009,14 +3212,16 @@ mod tests {
     }
 
     #[test]
-    fn keep_world_load_is_off_unless_one() {
-        assert!(!parse_keep_world_load(None));
+    fn keep_world_load_defaults_on_and_respects_disable_values() {
+        assert!(parse_keep_world_load(None));
+        assert!(parse_keep_world_load(Some("")));
         assert!(parse_keep_world_load(Some("1")));
         assert!(parse_keep_world_load(Some(" 1 ")));
-        assert!(!parse_keep_world_load(Some("")));
-        assert!(!parse_keep_world_load(Some("junk")));
-        assert!(!parse_keep_world_load(Some("0")));
-        assert!(!parse_keep_world_load(Some(" 0 ")));
+        assert!(parse_keep_world_load(Some("on")));
+        assert!(parse_keep_world_load(Some("junk")));
+        for off in ["0", " 0 ", "off", "OFF", "false", "False", "no", "NO"] {
+            assert!(!parse_keep_world_load(Some(off)), "{off:?} must disable LARP_KEEP_WORLD_LOAD");
+        }
     }
 
     #[test]
@@ -3581,6 +3786,11 @@ mod tests {
 
     #[test]
     fn workers_are_raised_only_while_the_title_is_held_and_only_if_asked() {
+        assert!(RAISE_IN_HOLD_DEFAULT);
+        assert!(bulk_building_phase(true, false));
+        assert!(bulk_building_phase(false, true));
+        assert!(bulk_building_phase(true, true));
+        assert!(!bulk_building_phase(false, false));
         assert!(raised_now(true, true));
         assert!(!raised_now(false, true));
         assert!(!raised_now(true, false));
@@ -3685,7 +3895,7 @@ mod tests {
         // A title thread making a pipeline itself does not stop at `left`:
         // the counter keeps the compile past the budget, which the clamped
         // value used for the give-back would drop.
-        static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+        static SPENT: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
         let before = BLOCKED_US.load(Ordering::Relaxed);
         run_with_frame_budget(&SPENT, Duration::from_millis(2), 42, |left| {
             assert!(left <= Duration::from_millis(2));
@@ -3693,6 +3903,51 @@ mod tests {
         });
         let added = BLOCKED_US.load(Ordering::Relaxed).saturating_sub(before);
         assert!(added >= 10_000, "only {added} us of a >=20 ms wait counted");
+    }
+
+    #[test]
+    fn a_thread_still_on_an_older_frame_takes_none_of_a_newer_frames_budget() {
+        let budget = Duration::from_millis(500);
+        let spent: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
+        // Frame 11 waits and uses nearly nothing: all but that is given back.
+        let mut ran = 0;
+        run_with_frame_budget(&spent, budget, 11, |left| {
+            assert_eq!(left, budget);
+            ran += 1;
+        });
+        let after_11 = *spent.lock().unwrap();
+        assert_eq!(after_11.0, Some(11));
+        assert!(after_11.1 < budget);
+        // A late thread of frame 10 gets no wait and leaves frame 11's
+        // count as it is (it used to reset it and wait a whole budget).
+        run_with_frame_budget(&spent, budget, 10, |_| ran += 1);
+        assert_eq!(ran, 1, "the older frame waited");
+        assert_eq!(*spent.lock().unwrap(), after_11);
+        // Frame 11 goes on with what it has left, not a fresh budget.
+        run_with_frame_budget(&spent, budget, 11, |left| {
+            assert_eq!(left, budget - after_11.1);
+            ran += 1;
+        });
+        assert_eq!(ran, 2);
+        // A newer frame begins with a whole budget.
+        run_with_frame_budget(&spent, budget, 12, |left| {
+            assert_eq!(left, budget);
+            ran += 1;
+        });
+        assert_eq!(ran, 3);
+        assert_eq!(spent.lock().unwrap().0, Some(12));
+    }
+
+    #[test]
+    fn a_frame_whose_budget_is_taken_gives_a_second_thread_nothing() {
+        let budget = Duration::from_millis(500);
+        let spent: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
+        // While one thread waits with the whole budget, another of the same
+        // frame finds none left and does not wait.
+        run_with_frame_budget(&spent, budget, 7, |left| {
+            assert_eq!(left, budget);
+            run_with_frame_budget(&spent, budget, 7, |_| panic!("a second budget in one frame"));
+        });
     }
 
     #[test]
@@ -4227,5 +4482,597 @@ mod leave_out_tests {
         assert_eq!(invalid, ["all", "not-a-hash", "0x", "1234"]);
         assert_eq!(parse_leave_out(None), (Vec::new(), Vec::new()));
         assert_eq!(parse_leave_out(Some(" , ")), (Vec::new(), Vec::new()));
+    }
+}
+
+#[cfg(test)]
+mod warm_bad_tests {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{WARM_BAD_FILE, WarmBad, should_skip_prewarm_in};
+
+    fn unique_temp_dir(label: &str) -> std::path::PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "larp-warm-bad-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir created");
+        dir
+    }
+
+    #[test]
+    fn warm_bad_loads_saves_dedups_and_skips_prewarm() {
+        let dir = unique_temp_dir("roundtrip");
+        let file = dir.join(WARM_BAD_FILE);
+
+        let mut bad = WarmBad::load(Some(&dir));
+        let key_a = "aabbccdd00112233445566778899aabb";
+        let key_b = "11223344556677889900aabbccddeeff";
+        let key_clean = "ffffffff000000001111111122222222";
+
+        assert!(!bad.contains(key_a));
+        assert!(!should_skip_prewarm_in(&bad, key_a));
+
+        // Recording persists and deduplicates (case- and whitespace-insensitive).
+        assert!(bad.record(key_a));
+        assert!(!bad.record(key_a));
+        assert!(!bad.record("  AABBCCDD00112233445566778899AABB  "));
+        assert!(!bad.record("   "));
+        assert!(bad.record(&format!("  {key_b}\n")));
+
+        let raw = std::fs::read_to_string(&file).expect("warm-bad.txt written");
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines, vec![key_a, key_b], "duplicates must not be appended to disk");
+
+        // Manual comments and blank lines in warm-bad.txt are ignored on reload.
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+            writeln!(f, "\n# driver crash comment\n  {key_a}  ").unwrap();
+        }
+
+        let reloaded = WarmBad::load(Some(&dir));
+        assert!(reloaded.contains(key_a));
+        assert!(reloaded.contains(key_b));
+        assert!(should_skip_prewarm_in(&reloaded, key_a));
+        assert!(should_skip_prewarm_in(&reloaded, key_b));
+        assert!(!should_skip_prewarm_in(&reloaded, key_clean));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// LarpCity Neo (`0001-pipelines-ahead.patch`): graphics pipelines made ahead
+/// of their first draw (`LARP_NEO_PIPELINES_AHEAD=1`, off by default), and
+/// in-play graphics misses offloaded to an idle worker
+/// (`LARP_NEO_PIPELINE_MISS_WORKER=1`, off by default). Strictly `Cache: NONE`:
+/// loads existing blobs through `Pending::make` and never alters shader cache
+/// keys, manifests, or host compilation.
+mod ahead {
+    use std::cell::Cell;
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    use super::{
+        BOOSTABLE, BOOSTED, BUSY, DRAWN_COMMIT_LOW, IN_WAIT, MAKING, Making, NOT_QUEUED,
+        PRIORITY_LOCKS, Pending, QUEUE, SHARED, WAITING, WORKERS, after_made, holding_input,
+        preload_asked, refresh_drawn_commit_guard, register_worker, set_own_priority,
+        set_own_thread_priority, total_ram_gib, worker_id,
+    };
+
+    fn asked_on(value: Option<&str>) -> bool {
+        value
+            .map(str::trim)
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on"))
+    }
+
+    fn parse_mib(value: Option<&str>) -> Option<u64> {
+        value?.trim().parse::<u64>().ok().map(|mb| mb.min(1 << 20))
+    }
+
+    fn opt_in(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+        *cell.get_or_init(|| {
+            let on = asked_on(std::env::var(var).ok().as_deref());
+            tracing::info!(on, "neo: {label} ({var}, off unless 1)");
+            on
+        })
+    }
+
+    /// Whether pipelines are made ahead: `LARP_NEO_PIPELINES_AHEAD=1`, and not
+    /// a preload run (which ends when its queue is empty).
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        static ASKED: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            opt_in(
+                &ASKED,
+                "LARP_NEO_PIPELINES_AHEAD",
+                "graphics pipelines made ahead of their first draw and kept",
+            ) && !preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref())
+        })
+    }
+
+    fn miss_switch() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        opt_in(
+            &ON,
+            "LARP_NEO_PIPELINE_MISS_WORKER",
+            "a graphics pipeline not made at its first draw in play is made by an idle worker, not by the title's thread",
+        )
+    }
+
+    /// Estimated memory per kept graphics pipeline (~128 KiB: 11.7 GB / 95,000).
+    const PER_PIPELINE: u64 = 128 << 10;
+    /// Maximum default memory budget regardless of installed RAM.
+    const MOST_DEFAULT_MIB: u64 = 4096;
+
+    /// Memory budget in MiB: explicit `LARP_NEO_PIPELINES_AHEAD_MB`, else
+    /// 64 MiB per GiB of installed RAM past 16 GiB (up to `MOST_DEFAULT_MIB`).
+    fn budget_mib_for(ram_gib: Option<u64>, asked: Option<u64>) -> u64 {
+        match (asked, ram_gib) {
+            (Some(mb), _) => mb,
+            (None, Some(gib)) => (gib.saturating_sub(16) * 64).min(MOST_DEFAULT_MIB),
+            (None, None) => 0,
+        }
+    }
+
+    fn cap_for(mib: u64) -> u64 {
+        (mib << 20) / PER_PIPELINE
+    }
+
+    fn cap() -> (u64, u64) {
+        static CAP: OnceLock<(u64, u64)> = OnceLock::new();
+        *CAP.get_or_init(|| {
+            let asked = parse_mib(std::env::var("LARP_NEO_PIPELINES_AHEAD_MB").ok().as_deref());
+            let ram_gib = total_ram_gib();
+            let mib = budget_mib_for(ram_gib, asked);
+            let cap = cap_for(mib);
+            tracing::info!(
+                budget_mb = mib,
+                pipelines_at_most = cap,
+                ram_gib = ?ram_gib,
+                named_by_the_launch = asked.is_some(),
+                "neo pipelines ahead: the memory they may take (LARP_NEO_PIPELINES_AHEAD_MB; 64 MB for each GiB of the PC's \
+                 memory past 16 otherwise)"
+            );
+            (mib, cap)
+        })
+    }
+
+    fn threads_for(value: Option<&str>) -> usize {
+        value.and_then(|v| v.trim().parse::<usize>().ok()).map_or(2, |n| n.clamp(1, 4))
+    }
+
+    thread_local! {
+        /// Whether this thread is one of this module's.
+        static AHEAD_THREAD: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Whether the pipeline this thread is making is kept once made
+    /// (`Pending::make`): one made by this module's threads, graphics only,
+    /// while Windows commit headroom holds.
+    pub(super) fn keeps(compute: bool, commit_low: bool) -> bool {
+        keeps_for(AHEAD_THREAD.get(), compute, commit_low)
+    }
+
+    fn keeps_for(ahead_thread: bool, compute: bool, commit_low: bool) -> bool {
+        ahead_thread && !compute && !commit_low
+    }
+
+    static MADE: AtomicU64 = AtomicU64::new(0);
+    static FIRST_ASKS: AtomicU64 = AtomicU64::new(0);
+    static HITS: AtomicU64 = AtomicU64::new(0);
+    static TO_WORKER: AtomicU64 = AtomicU64::new(0);
+    static SCANS: AtomicU64 = AtomicU64::new(0);
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    static MADE_KEYS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    static PRIVATE_AT_START: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn first_ask(key: &str, made: bool) {
+        if !STARTED.load(Ordering::Relaxed) || holding_input() {
+            return;
+        }
+        FIRST_ASKS.fetch_add(1, Ordering::Relaxed);
+        if made
+            && MADE_KEYS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|keys| keys.contains(key))
+        {
+            HITS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn miss_to_worker(p: &Pending) -> bool {
+        let to_worker = miss_to_worker_for(
+            miss_switch(),
+            p.computes(),
+            holding_input(),
+            BUSY.load(Ordering::Relaxed),
+            WORKERS.load(Ordering::Relaxed),
+        );
+        if to_worker {
+            TO_WORKER.fetch_add(1, Ordering::Relaxed);
+        }
+        to_worker
+    }
+
+    fn miss_to_worker_for(switch: bool, compute: bool, holding: bool, busy: u64, workers: u64) -> bool {
+        switch && !compute && !holding && busy < workers
+    }
+
+    pub(super) fn hold_ended() {
+        if !on() || STARTED.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let (mib, cap) = cap();
+        if cap == 0 {
+            tracing::info!(budget_mb = mib, "neo pipelines ahead: none made, the budget keeps none");
+            return;
+        }
+        PRIVATE_AT_START.store(private_bytes().unwrap_or(0), Ordering::Relaxed);
+        let threads = threads_for(std::env::var("LARP_NEO_PIPELINES_AHEAD_THREADS").ok().as_deref());
+        for n in 0..threads {
+            // Slots from the top of `BOOSTABLE` (60..63), disjoint from
+            // pipeline compile workers (0..31), so waiting threads can boost
+            // an ahead thread via `boost_maker`.
+            let slot = BOOSTABLE - 1 - n;
+            let spawned = std::thread::Builder::new()
+                .name(format!("larp-neo-ahead-{n}"))
+                .spawn(move || run(slot, n == 0));
+            if let Err(e) = spawned {
+                tracing::warn!(error = %e, "neo pipelines ahead: a thread was not started");
+            }
+        }
+        tracing::info!(threads, "neo pipelines ahead: started, below normal priority, after the menu's hold");
+    }
+
+    static LIST: Mutex<(Vec<Arc<Pending>>, Option<Instant>)> = Mutex::new((Vec::new(), None));
+    const SCAN_EVERY: Duration = Duration::from_secs(30);
+
+    fn next() -> Option<Arc<Pending>> {
+        let mut list = LIST.lock().unwrap_or_else(|e| e.into_inner());
+        if list.0.is_empty() && list.1.is_none_or(|at| at.elapsed() >= SCAN_EVERY) {
+            let left = cap().1.saturating_sub(MADE.load(Ordering::Relaxed));
+            list.0 = scan(left);
+            list.1 = Some(Instant::now());
+            SCANS.fetch_add(1, Ordering::Relaxed);
+        }
+        list.0.pop()
+    }
+
+    /// Priority tier: 0 shares a pixel shader with a resident pipeline, 1
+    /// shares another shader, 2 shares none.
+    fn tier(shares_pixel: bool, shares_any: bool) -> u8 {
+        match (shares_pixel, shares_any) {
+            (true, _) => 0,
+            (false, true) => 1,
+            (false, false) => 2,
+        }
+    }
+
+    fn scan(most: u64) -> Vec<Arc<Pending>> {
+        let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(all) = shared.as_ref() else { return Vec::new() };
+        let mut pixel: HashSet<&str> = HashSet::new();
+        let mut any: HashSet<&str> = HashSet::new();
+        for p in all.values() {
+            if !p.computes() && matches!(p.made.get(), Some(Some(_))) {
+                for s in &p.shaders {
+                    if s.stage == "pixel" {
+                        pixel.insert(s.hash.as_str());
+                    }
+                    any.insert(s.hash.as_str());
+                }
+            }
+        }
+        let mut found: Vec<(u8, &Arc<Pending>)> = all
+            .values()
+            .filter(|p| {
+                candidate(
+                    p.computes(),
+                    p.base.is_some(),
+                    p.made.get().is_some(),
+                    p.warmed.load(Ordering::Relaxed),
+                    p.asked.load(Ordering::Relaxed) != u64::MAX,
+                    p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED,
+                ) && !p.shaders.is_empty()
+                    && !super::warm_bad_contains(p.key())
+                    && super::super::skipped_shader(&p.shaders).is_none()
+            })
+            .map(|p| {
+                let shares = |set: &HashSet<&str>, stage: Option<&str>| {
+                    p.shaders
+                        .iter()
+                        .any(|s| stage.is_none_or(|st| s.stage == st) && set.contains(s.hash.as_str()))
+                };
+                (tier(shares(&pixel, Some("pixel")), shares(&any, None)), p)
+            })
+            .collect();
+        found.sort_by(|a, b| (a.0, a.1.key()).cmp(&(b.0, b.1.key())));
+        let by_tier = [0u8, 1, 2].map(|t| found.iter().filter(|c| c.0 == t).count());
+        found.truncate(usize::try_from(most).unwrap_or(usize::MAX));
+        tracing::info!(
+            taken = found.len(),
+            share_a_pixel_program_with_a_resident_one = by_tier[0],
+            share_another_program = by_tier[1],
+            share_none = by_tier[2],
+            resident_pixel_programs = pixel.len(),
+            "neo pipelines ahead: candidates (warmed and released graphics pipelines nothing asked for)"
+        );
+        found.into_iter().rev().map(|c| c.1.clone()).collect()
+    }
+
+    fn candidate(
+        compute: bool,
+        quad_variant: bool,
+        made: bool,
+        warmed: bool,
+        asked: bool,
+        not_queued: bool,
+    ) -> bool {
+        !compute && !quad_variant && !made && warmed && !asked && not_queued
+    }
+
+    fn take(p: &Pending, slot: usize) -> bool {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if p.made.get().is_some()
+            || p.asked.load(Ordering::Relaxed) != u64::MAX
+            || p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+        {
+            return false;
+        }
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        p.maker.store(worker_id(slot), Ordering::Release);
+        true
+    }
+
+    fn stands_back(holding: bool, title_threads_waiting: u64, queued: u64) -> bool {
+        holding || title_threads_waiting != 0 || queued != 0
+    }
+
+    fn run(slot: usize, reports: bool) {
+        AHEAD_THREAD.set(true);
+        super::meshwarm::set_worker_thread();
+        register_worker(slot);
+        set_own_thread_priority(false);
+        let (lock, mark) = (&PRIORITY_LOCKS[slot], &BOOSTED[slot]);
+        let mut raised = Some(false);
+        let mut said = Instant::now();
+        let mut said_made = u64::MAX;
+        let (budget_mib, cap) = cap();
+        loop {
+            if reports && said.elapsed() >= Duration::from_secs(30) && said_made != MADE.load(Ordering::Relaxed) {
+                said = Instant::now();
+                said_made = MADE.load(Ordering::Relaxed);
+                report("so far");
+            }
+            if MADE.load(Ordering::Relaxed) >= cap {
+                if reports {
+                    report("the budget is full");
+                }
+                return;
+            }
+            if GROWN_FULL.load(Ordering::Relaxed) {
+                if reports {
+                    report("the process grew by the budget");
+                }
+                return;
+            }
+            if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_secs(5));
+                refresh_drawn_commit_guard();
+                continue;
+            }
+            if stands_back(holding_input(), IN_WAIT.load(Ordering::Relaxed), WAITING.load(Ordering::Relaxed)) {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            let Some(p) = next() else {
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            };
+            if !take(&p, slot) {
+                continue;
+            }
+            raised = set_own_priority(lock, mark, raised, false, |normal| {
+                set_own_thread_priority(normal);
+            });
+            {
+                let _making = Making::new(&p.maker, worker_id(slot));
+                p.make();
+            }
+            raised = after_made(lock, mark, raised);
+            if matches!(p.made.get(), Some(Some(_))) {
+                MADE_KEYS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_or_insert_with(HashSet::new)
+                    .insert(p.key().to_owned());
+                let made = MADE.fetch_add(1, Ordering::Relaxed) + 1;
+                if made.is_multiple_of(CHECK_EVERY) {
+                    refresh_drawn_commit_guard();
+                    if grown_past(PRIVATE_AT_START.load(Ordering::Relaxed), private_bytes(), budget_mib) {
+                        GROWN_FULL.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+
+    const CHECK_EVERY: u64 = 64;
+    static GROWN_FULL: AtomicBool = AtomicBool::new(false);
+
+    fn grown_past(at_start: u64, now: Option<u64>, budget_mib: u64) -> bool {
+        at_start != 0 && now.is_some_and(|n| n.saturating_sub(at_start) >> 20 >= budget_mib)
+    }
+
+    fn private_bytes() -> Option<u64> {
+        use windows_sys::Win32::System::ProcessStatus::{
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let size = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        // SAFETY: plain data, zeroed, with its size set below.
+        let mut c: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+        c.cb = size;
+        // SAFETY: the buffer is a writable PROCESS_MEMORY_COUNTERS_EX of `size` bytes.
+        let ok = unsafe {
+            K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast::<PROCESS_MEMORY_COUNTERS>(), size)
+        };
+        (ok != 0).then_some(c.PrivateUsage as u64)
+    }
+
+    fn report(when: &str) {
+        let made = MADE.load(Ordering::Relaxed);
+        let (budget_mb, cap) = cap();
+        let then = PRIVATE_AT_START.load(Ordering::Relaxed);
+        tracing::info!(
+            when,
+            made_and_kept = made,
+            pipelines_at_most = cap,
+            budget_mb,
+            by_the_cap_figure_mb = (made * PER_PIPELINE) >> 20,
+            process_private_mb_at_start = then >> 20,
+            process_private_mb_now = private_bytes().unwrap_or(0) >> 20,
+            first_asks_in_play = FIRST_ASKS.load(Ordering::Relaxed),
+            of_them_made_ahead = HITS.load(Ordering::Relaxed),
+            misses_given_to_a_worker = TO_WORKER.load(Ordering::Relaxed),
+            scans = SCANS.load(Ordering::Relaxed),
+            commit_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+            "neo pipelines ahead"
+        );
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn opt_in_switch_and_mib_parsing() {
+            for v in ["1", " 1 ", "on", "ON", "On\r\n"] {
+                assert!(asked_on(Some(v)), "{v:?}");
+            }
+            assert!(!asked_on(None));
+            for v in ["", "0", "off", "yes", "true", "2", "auto"] {
+                assert!(!asked_on(Some(v)), "{v:?}");
+            }
+            assert_eq!(parse_mib(None), None);
+            assert_eq!(parse_mib(Some("")), None);
+            assert_eq!(parse_mib(Some("-1")), None);
+            assert_eq!(parse_mib(Some(" 512 ")), Some(512));
+            assert_eq!(parse_mib(Some("0")), Some(0));
+            assert_eq!(parse_mib(Some("99999999999")), Some(1 << 20));
+        }
+
+        #[test]
+        fn the_budget_follows_the_pcs_memory_and_a_named_one_wins() {
+            assert_eq!(budget_mib_for(Some(15), None), 0);
+            assert_eq!(budget_mib_for(Some(16), None), 0);
+            assert_eq!(budget_mib_for(Some(31), None), 960);
+            assert_eq!(budget_mib_for(Some(63), None), 3008);
+            assert_eq!(budget_mib_for(Some(255), None), MOST_DEFAULT_MIB);
+            assert_eq!(budget_mib_for(None, None), 0);
+            assert_eq!(budget_mib_for(Some(15), Some(600)), 600);
+            assert_eq!(budget_mib_for(Some(63), Some(0)), 0);
+        }
+
+        #[test]
+        fn five_thousand_kept_are_about_six_hundred_megabytes() {
+            assert_eq!(cap_for(0), 0);
+            assert_eq!(cap_for(625), 5000);
+            assert_eq!(cap_for(960), 7680);
+        }
+
+        #[test]
+        fn only_this_modules_threads_keep_and_only_graphics_under_the_commit_guard() {
+            assert!(keeps_for(true, false, false));
+            assert!(!keeps_for(false, false, false));
+            assert!(!keeps_for(true, true, false));
+            assert!(!keeps_for(true, false, true));
+            assert!(!keeps(false, false));
+        }
+
+        #[test]
+        fn a_candidate_is_a_released_graphics_pipeline_nothing_asked_for() {
+            assert!(candidate(false, false, false, true, false, true));
+            assert!(!candidate(true, false, false, true, false, true));
+            assert!(!candidate(false, true, false, true, false, true));
+            assert!(!candidate(false, false, true, true, false, true));
+            assert!(!candidate(false, false, false, false, false, true));
+            assert!(!candidate(false, false, false, true, true, true));
+            assert!(!candidate(false, false, false, true, false, false));
+        }
+
+        #[test]
+        fn candidates_that_share_a_pixel_program_come_first() {
+            assert!(tier(true, true) < tier(false, true));
+            assert!(tier(false, true) < tier(false, false));
+            assert_eq!(tier(true, false), 0);
+        }
+
+        #[test]
+        fn the_threads_stand_back_for_the_title() {
+            assert!(!stands_back(false, 0, 0));
+            assert!(stands_back(true, 0, 0));
+            assert!(stands_back(false, 1, 0));
+            assert!(stands_back(false, 0, 3));
+        }
+
+        #[test]
+        fn a_miss_goes_to_a_worker_only_in_play_with_one_idle() {
+            assert!(miss_to_worker_for(true, false, false, 0, 9));
+            assert!(!miss_to_worker_for(false, false, false, 0, 9));
+            assert!(!miss_to_worker_for(true, true, false, 0, 9));
+            assert!(!miss_to_worker_for(true, false, true, 0, 9));
+            assert!(!miss_to_worker_for(true, false, false, 9, 9));
+        }
+
+        #[test]
+        fn the_measured_growth_ends_the_making_too() {
+            let mib = |n: u64| n << 20;
+            assert!(!grown_past(mib(8083), Some(mib(8083 + 959)), 960));
+            assert!(grown_past(mib(8083), Some(mib(8083 + 960)), 960));
+            assert!(grown_past(mib(8083), Some(mib(9736)), 960));
+            assert!(!grown_past(mib(8083), Some(mib(7000)), 960));
+            assert!(!grown_past(mib(8083), None, 960));
+            assert!(!grown_past(0, Some(mib(9736)), 960));
+        }
+
+        #[test]
+        fn the_growth_stop_caps_the_memory_at_the_budget() {
+            let each = (1653u64 << 20) / 7680;
+            let (budget_mib, threads) = (960u64, 4u64);
+            let budget = budget_mib << 20;
+            let at_start = 8083u64 << 20;
+            let cap = cap_for(budget_mib);
+            let (mut made, mut stopped) = (0u64, false);
+            while made < cap && !stopped {
+                made += 1;
+                if made.is_multiple_of(CHECK_EVERY) {
+                    stopped = grown_past(at_start, Some(at_start + made * each), budget_mib);
+                }
+            }
+            assert!(stopped && made < cap);
+            let grown = made * each;
+            assert!(grown >= budget);
+            assert!(grown - budget < CHECK_EVERY * each * threads);
+            assert!(cap * each > budget * 17 / 10);
+        }
+
+        #[test]
+        fn two_threads_unless_named() {
+            assert_eq!(threads_for(None), 2);
+            assert_eq!(threads_for(Some("1")), 1);
+            assert_eq!(threads_for(Some(" 9 ")), 4);
+            assert_eq!(threads_for(Some("0")), 1);
+            assert_eq!(threads_for(Some("x")), 2);
+        }
     }
 }

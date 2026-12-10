@@ -170,17 +170,30 @@ enum Command {
     /// Bundle the latest logs and settings into a `.zip` with the Windows
     /// username stripped out for safe bug reports.
     ZipLogs,
-    /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
-    /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
+    /// Inspect or configure NVIDIA's driver profile for larp: shader heap
+    /// (`0x001ABC0F`), isolated DXCache directory (`0x00199FFF`), and shader
+    /// disk-cache size cap (`0x00AC8497`).
     #[cfg(windows)]
     NvProfile {
         /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
         #[arg(long, value_name = "MB")]
         mb: Option<u32>,
-        /// Remove the "Larp (shader heap)" profile (requires Administrator).
+        /// Isolate NVIDIA's DXCache (`0x00199FFF`) into `<cache_dir>/nv-dxcache` (requires Administrator).
+        #[arg(long, conflicts_with = "dxcache_dir")]
+        isolate_dxcache: bool,
+        /// Isolate NVIDIA's DXCache (`0x00199FFF`) into a specific local directory (requires Administrator).
+        #[arg(long, value_name = "DIR", conflicts_with = "isolate_dxcache")]
+        dxcache_dir: Option<PathBuf>,
+        /// Set per-profile NVIDIA shader disk-cache cap (`0x00AC8497`): 4096..=1048576 MiB or `unlimited` (requires Administrator).
+        #[arg(long, value_name = "MB|unlimited", value_parser = nvprofile::parse_dxcache_mb)]
+        dxcache_mb: Option<u32>,
+        /// Also apply settings to an existing non-LARP NVIDIA profile if an executable already belongs to one.
         #[arg(long)]
+        allow_existing_profile: bool,
+        /// Remove the "Larp (shader heap)" profile (requires Administrator).
+        #[arg(long, conflicts_with_all = ["mb", "isolate_dxcache", "dxcache_dir", "dxcache_mb", "allow_existing_profile", "exes"])]
         remove: bool,
-        /// Extra executable names to include alongside `larp.exe`.
+        /// Extra executables to check by name or full path; write options install by basename.
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
     },
@@ -261,18 +274,25 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
-            // First thing on the execute path, before anything that can load a
-            // DLL: `menu_choices` below queries NVIDIA's API, and `nvapi64.dll`
-            // pulls in a `winmm.dll` proxy beside larp.exe as its own
-            // dependency. A proxy or mod reads the process' name once, in its
+            // Save the real executable path, then apply the mod alias before
+            // querying the driver. Loading `nvapi64.dll` can pull in a
+            // `winmm.dll` proxy beside larp.exe as its own dependency.
+            // A proxy or mod reads the process' name once, in its
             // `DllMain`, so `LARP_HOST_NAME` (see `host_name::apply`) has to
             // be in place by then, or a patch gated on that name stays off.
+            #[cfg(windows)]
+            let own = nvprofile::own_path();
             let host = execute.then(host_name::apply);
+            #[cfg(windows)]
+            let read = nvprofile::startup_heap(own);
+            #[cfg(not(windows))]
+            let read: Option<(Option<u32>, bool)> = None;
+            larp_hle::settings::shader_heap_is(read.map(|(mb, _)| mb));
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if let Some(host) = host {
-                advisor::check();
+                advisor::check(read.and_then(|(mb, same_profile)| same_profile.then_some(mb)));
                 mods::load_all(host);
             }
             run::run(
@@ -289,17 +309,42 @@ fn main() -> Result<()> {
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
-        Command::NvProfile { mb, remove, exes } => {
-            let own = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
-            let names = nvprofile::exe_names(own.as_deref(), &exes);
+        Command::NvProfile {
+            mb,
+            isolate_dxcache,
+            dxcache_dir,
+            dxcache_mb,
+            allow_existing_profile,
+            remove,
+            exes,
+        } => {
             if remove {
                 nvprofile::remove()
-            } else if let Some(mb) = mb {
-                nvprofile::install(mb, &names)
+            } else if mb.is_some()
+                || isolate_dxcache
+                || dxcache_dir.is_some()
+                || dxcache_mb.is_some()
+                || allow_existing_profile
+            {
+                let dxcache_dir = if isolate_dxcache {
+                    Some(nvprofile::prepare_dxcache_dir(
+                        &nvprofile::default_dxcache_dir()?,
+                    )?)
+                } else if let Some(dir) = dxcache_dir {
+                    Some(nvprofile::prepare_dxcache_dir(&dir)?)
+                } else {
+                    None
+                };
+                let opts = nvprofile::InstallOptions {
+                    heap_mb: mb,
+                    dxcache_dir,
+                    dxcache_mb,
+                    allow_existing_profile,
+                };
+                let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
+                nvprofile::install(&opts, &names)
             } else {
-                nvprofile::status(&names)
+                nvprofile::status(&exes)
             }
         }
     }
@@ -337,6 +382,135 @@ mod tests {
             "1"
         ])
         .is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nv_profile_remove_rejects_install_and_executable_arguments() {
+        for extra in [
+            vec!["--mb", "1024"],
+            vec!["--isolate-dxcache"],
+            vec!["--dxcache-dir", r"C:\cache\nv"],
+            vec!["--dxcache-mb", "unlimited"],
+            vec!["--allow-existing-profile"],
+            vec!["--exe", "other.exe"],
+        ] {
+            let mut argv = vec!["larp", "nv-profile", "--remove"];
+            argv.extend(extra);
+            let parsed = Cli::try_parse_from(argv);
+            assert_eq!(
+                parsed.err().unwrap().kind(),
+                clap::error::ErrorKind::ArgumentConflict
+            );
+        }
+        assert!(Cli::try_parse_from(["larp", "nv-profile", "--remove"]).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nv_profile_dxcache_flags_validate_combinations_and_caps() {
+        let conflict = Cli::try_parse_from([
+            "larp",
+            "nv-profile",
+            "--isolate-dxcache",
+            "--dxcache-dir",
+            r"C:\cache\nv",
+        ]);
+        assert_eq!(
+            conflict.err().unwrap().kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
+
+        for bad_cap in ["0", "1024", "4095", "1048577"] {
+            let parsed = Cli::try_parse_from(["larp", "nv-profile", "--dxcache-mb", bad_cap]);
+            assert_eq!(
+                parsed.err().unwrap().kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "cap {bad_cap} should be rejected"
+            );
+        }
+
+        for ok_argv in [
+            vec!["larp", "nv-profile", "--isolate-dxcache"],
+            vec!["larp", "nv-profile", "--dxcache-dir", r"C:\cache\nv"],
+            vec!["larp", "nv-profile", "--dxcache-mb", "unlimited"],
+            vec!["larp", "nv-profile", "--dxcache-mb", "16384"],
+            vec![
+                "larp",
+                "nv-profile",
+                "--mb",
+                "2048",
+                "--isolate-dxcache",
+                "--dxcache-mb",
+                "unlimited",
+            ],
+            vec![
+                "larp",
+                "nv-profile",
+                "--isolate-dxcache",
+                "--allow-existing-profile",
+            ],
+            vec![
+                "larp",
+                "nv-profile",
+                "--mb",
+                "2048",
+                "--allow-existing-profile",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(ok_argv.clone()).is_ok(), "{ok_argv:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nv_profile_allow_existing_profile_flag_defaults_false_and_parses_opt_in() {
+        let default_cli = Cli::try_parse_from(["larp", "nv-profile", "--isolate-dxcache"]).unwrap();
+        match default_cli.command {
+            super::Command::NvProfile {
+                isolate_dxcache,
+                allow_existing_profile,
+                ..
+            } => {
+                assert!(isolate_dxcache);
+                assert!(!allow_existing_profile);
+            }
+            _ => panic!("expected NvProfile command"),
+        }
+
+        let opted_in = Cli::try_parse_from([
+            "larp",
+            "nv-profile",
+            "--mb",
+            "2048",
+            "--isolate-dxcache",
+            "--allow-existing-profile",
+        ])
+        .unwrap();
+        match opted_in.command {
+            super::Command::NvProfile {
+                mb,
+                isolate_dxcache,
+                allow_existing_profile,
+                ..
+            } => {
+                assert_eq!(mb, Some(2048));
+                assert!(isolate_dxcache);
+                assert!(allow_existing_profile);
+            }
+            _ => panic!("expected NvProfile command"),
+        }
+
+        let conflict = Cli::try_parse_from([
+            "larp",
+            "nv-profile",
+            "--remove",
+            "--allow-existing-profile",
+        ]);
+        assert_eq!(
+            conflict.err().unwrap().kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
     }
 }
 

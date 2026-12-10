@@ -90,7 +90,18 @@ impl ConvolutionState {
 
         let n = self.num_partitions;
         let head = self.ring_head;
-        let input_silent = input.iter().all(|&x| x == 0.0);
+        // A sample that is not finite is silence: once in the spectra ring
+        // it would turn every output sample to NaN for as many blocks as the
+        // response has partitions (#5132).
+        let mut clean = [0.0f32; BLOCK_SIZE];
+        let mut input_silent = true;
+        for (c, &s) in clean.iter_mut().zip(input) {
+            let v = if s.is_finite() { s } else { 0.0 };
+            *c = v;
+            if v != 0.0 {
+                input_silent = false;
+            }
+        }
 
         if input_silent {
             if self.ring_nonzero[head] {
@@ -105,7 +116,7 @@ impl ConvolutionState {
             }
         } else {
             let plan = fft_plan();
-            pack_zero_padded_input(input, &mut self.fft_buf, plan);
+            pack_zero_padded_input(&clean, &mut self.fft_buf, plan);
             fft1024::<false, true>(&mut self.fft_buf, plan);
             r2c_unpack(&self.fft_buf, &mut self.ring[head], plan);
             if !self.ring_nonzero[head] {
@@ -293,6 +304,46 @@ mod tests {
         only_sentinel[0] = f32::from_bits(IR_SENTINEL);
         let empty_desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &only_sentinel);
         assert!(ConvolutionState::from_desc(&empty_desc).is_none());
+    }
+
+    #[test]
+    fn non_finite_input_is_silence() {
+        let mut ir = vec![0.0f32; 2 * FFT_SIZE];
+        ir[2 * 4] = 1.0;
+        ir[FFT_SIZE + 2 * 7] = 0.5;
+        let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let mut dirty = ConvolutionState::from_desc(&desc).unwrap();
+        let mut clean = ConvolutionState::from_desc(&desc).unwrap();
+
+        let mut input = vec![0.0f32; BLOCK_SIZE];
+        input[0] = 1.0;
+        input[100] = 0.25;
+        let mut bad = input.clone();
+        bad[7] = f32::NAN;
+        bad[8] = f32::INFINITY;
+        bad[9] = f32::NEG_INFINITY;
+        let zeros = vec![0.0f32; BLOCK_SIZE];
+        let (mut a, mut b) = (vec![0.0f32; BLOCK_SIZE], vec![0.0f32; BLOCK_SIZE]);
+        // The block itself, then the blocks it stays in (the ring, for the
+        // second partition).
+        let blocks = [
+            (&bad, &input),
+            (&zeros, &zeros),
+            (&zeros, &zeros),
+            (&zeros, &zeros),
+        ];
+        for (block, (d, c)) in blocks.into_iter().enumerate() {
+            dirty.process(d, &mut a, [1.0, 1.0]);
+            clean.process(c, &mut b, [1.0, 1.0]);
+            assert!(a.iter().all(|s| s.is_finite()), "block {block}: not finite");
+            assert_eq!(a, b, "block {block}");
+        }
+
+        // An all-non-finite block also follows the silence fast path cleanly.
+        let all_bad = vec![f32::NAN; BLOCK_SIZE];
+        dirty.process(&all_bad, &mut a, [1.0, 1.0]);
+        assert!(a.iter().all(|&s| s == 0.0));
+        assert_eq!(dirty.nonzero_count, 0);
     }
 
     #[test]

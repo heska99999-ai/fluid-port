@@ -25,7 +25,8 @@
 //! Entries are written by one thread from a queue of at most 256 MiB of
 //! decoded bytes; a result that does not fit is not stored (counted). The
 //! store stops taking entries at `LARP_DSTORAGE_CACHE_GB` of data
-//! (256 by default).
+//! (256 by default), or sooner when storing more would leave its drive
+//! with less than [`KEEP_FREE`] free ([`Room`]).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -60,6 +61,12 @@ const RECORD_HEAD: usize = 4 + 4 + KEY;
 /// Decoded bytes waiting for the writer.
 const QUEUE_BYTES: u64 = 256 << 20;
 const DEFAULT_CAP_GB: u64 = 256;
+/// What the store leaves free on its drive: the rest of the cache, the
+/// logs and a page file on the same drive need room too, and a full drive
+/// fails far from the store (#5223).
+const KEEP_FREE: u64 = 10 << 30;
+/// Bytes stored between two looks at the drive's free space.
+const LOOK_EVERY: u64 = 256 << 20;
 /// Most entries the index holds in memory, whatever the data cap: an
 /// entry is a 48-byte key and a 24-byte place, plus the map's control
 /// byte, and this many fill 2^20 buckets at the map's 7/8 load, so the
@@ -75,6 +82,12 @@ const INDEX_CHUNK_RECORDS: usize = 910;
 
 const FILE_SHARE_READ: u32 = 1;
 const FILE_SHARE_WRITE: u32 = 2;
+/// Windows `ERROR_SHARING_VIOLATION` (`os error 32`): a just-exiting process
+/// may still be releasing its handles to `data.bin`/`index.bin` on a quick
+/// relaunch; retry briefly before disabling the decoded cache for the run.
+const ERROR_SHARING_VIOLATION: i32 = 32;
+const OPEN_SHARING_RETRIES: usize = 10;
+const OPEN_SHARING_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Not opened yet, being read, serving, or failed to open (nothing served
 /// or stored).
@@ -185,6 +198,36 @@ fn parse_cap_bytes(raw: Option<&str>) -> u64 {
         .saturating_mul(1 << 30)
 }
 
+/// Disables further writes and drops any queued entries under `store.queue`'s
+/// lock so no racing producer can push an entry after the queue is cleared.
+fn stop_writing_with(store: &Store, writing: &AtomicBool) {
+    let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
+    writing.store(false, Release);
+    queue.clear();
+}
+
+/// Marks store startup as failed, disables writes, and drains any entries
+/// queued while `STATE == LOADING` so their decoded buffers are not leaked
+/// for the rest of the process lifetime.
+fn fail_open_with(store: &Store, state: &AtomicU8, writing: &AtomicBool) {
+    state.store(FAILED, Release);
+    stop_writing_with(store, writing);
+}
+
+/// Enqueues `entry` if writing is still enabled under `store.queue`'s lock.
+/// Returns `false` (dropping `entry` immediately) once `stop_writing_with`
+/// has disabled writes.
+fn enqueue_entry(store: &Store, writing: &AtomicBool, entry: Entry) -> bool {
+    let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
+    if !writing.load(Acquire) {
+        return false;
+    }
+    queue.push_back(entry);
+    drop(queue);
+    store.wake.notify_one();
+    true
+}
+
 /// Keeps decoded results in `dir` (a folder of the cache) across runs. The
 /// store is read on a thread of its own; until it is, nothing is served.
 pub(crate) fn open(dir: PathBuf) {
@@ -204,13 +247,18 @@ pub(crate) fn open(dir: PathBuf) {
                     write(store, files);
                 }
                 Err(error) => {
-                    STATE.store(FAILED, Release);
+                    fail_open_with(store, &STATE, &WRITING);
                     tracing::warn!(dir = %dir.display(), %error, "dstorage store: cannot be opened; nothing is stored or served");
                 }
             }
         });
     if started.is_err() {
-        STATE.store(FAILED, Release);
+        if let Some(store) = STORE.get() {
+            fail_open_with(store, &STATE, &WRITING);
+        } else {
+            STATE.store(FAILED, Release);
+            WRITING.store(false, Release);
+        }
     }
 }
 
@@ -225,7 +273,6 @@ fn identity() -> [u8; 32] {
         hash.update(&(part.len() as u64).to_le_bytes());
         hash.update(part);
     }
-    hash.update(&super::bcpack_tables_digest());
     // the A/B switch changes what the decoder writes for BC7
     hash.update(&[u8::from(larp_formats::bcpack::old_bc7_reading())]);
     *hash.finalize().as_bytes()
@@ -237,6 +284,55 @@ struct Files {
     index: std::fs::File,
     data_end: u64,
     index_end: u64,
+}
+
+/// How far the data may grow and still leave [`KEEP_FREE`] on the drive,
+/// as of the last look at its free space; looked at again once
+/// [`LOOK_EVERY`] more is stored. A drive whose free space cannot be
+/// asked takes nothing more.
+struct Room {
+    /// Where the data may end.
+    limit: u64,
+    /// Where the data ends when the free space is looked at again.
+    look_at: u64,
+}
+
+impl Room {
+    /// Nothing looked at yet: the first entry looks.
+    fn new() -> Self {
+        Self { limit: 0, look_at: 0 }
+    }
+
+    /// Whether `len` more bytes after `end` leave the drive [`KEEP_FREE`],
+    /// with `free` asked when it is time to look.
+    fn allows(&mut self, end: u64, len: u64, free: impl FnOnce() -> Option<u64>) -> bool {
+        let after = end.saturating_add(len);
+        if after > self.look_at {
+            self.limit = free().map_or(end, |free| end.saturating_add(free.saturating_sub(KEEP_FREE)));
+            self.look_at = end.saturating_add(LOOK_EVERY);
+        }
+        after <= self.limit
+    }
+}
+
+/// Free bytes available to the caller on the drive holding `dir`, or `None`
+/// if the host cannot answer (so the store stops writing rather than filling
+/// an unknown volume).
+fn disk_free_bytes(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    let null = std::ptr::null_mut();
+    // SAFETY: `wide` is a NUL-terminated path and `&mut free` is a valid output pointer.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free,
+            null,
+            null,
+        )
+    };
+    (ok != 0).then_some(free)
 }
 
 fn read_all_at(file: &std::fs::File, mut out: &mut [u8], mut at: u64) -> std::io::Result<()> {
@@ -265,18 +361,63 @@ fn write_all_at(file: &std::fs::File, mut bytes: &[u8], mut at: u64) -> std::io:
     Ok(())
 }
 
+fn is_sharing_violation(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+}
+
+/// Retries `op` up to `max_retries` times (sleeping `delay` between attempts)
+/// when Windows reports `ERROR_SHARING_VIOLATION` (`os error 32`).
+fn open_with_sharing_retry<T>(
+    path: &Path,
+    max_retries: usize,
+    delay: std::time::Duration,
+    mut op: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let mut retries = 0usize;
+    loop {
+        match op() {
+            Ok(file) => {
+                if retries > 0 {
+                    tracing::info!(
+                        path = %path.display(),
+                        retries,
+                        "dstorage store: opened after sharing violation cleared"
+                    );
+                }
+                return Ok(file);
+            }
+            Err(err) if is_sharing_violation(&err) && retries < max_retries => {
+                retries += 1;
+                if retries == 1 {
+                    tracing::debug!(
+                        path = %path.display(),
+                        max_retries,
+                        delay_ms = delay.as_millis() as u64,
+                        "dstorage store: file busy (os error 32), retrying"
+                    );
+                }
+                std::thread::sleep(delay);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Opens the two files (emptied if another identity made them) and reads
 /// the index.
 fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     let open = |name: &str| {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            // A second process does not write the same store.
-            .share_mode(FILE_SHARE_READ)
-            .open(dir.join(name))
+        let path = dir.join(name);
+        open_with_sharing_retry(&path, OPEN_SHARING_RETRIES, OPEN_SHARING_RETRY_DELAY, || {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                // A second process does not write the same store.
+                .share_mode(FILE_SHARE_READ)
+                .open(&path)
+        })
     };
     let (data, index) = (open("data.bin")?, open("index.bin")?);
     let mut header = [0u8; HEADER as usize];
@@ -460,6 +601,8 @@ fn append_entry(
 /// any write error so late-enqueued entries do not overwrite or spam logs.
 fn write(store: &Store, mut files: Files) {
     let mut write_buf = Vec::new();
+    let mut room = Room::new();
+    let dir = store.data.parent().map(Path::to_path_buf).unwrap_or_default();
     loop {
         let entry = {
             let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -474,6 +617,19 @@ fn write(store: &Store, mut files: Files) {
                 }
             }
         };
+        let len = (RECORD_HEAD + entry.path.len() + entry.bytes.0.len()) as u64;
+        if !room.allows(files.data_end, len, || disk_free_bytes(&dir)) {
+            if !FULL.swap(true, Relaxed) {
+                tracing::warn!(
+                    dir = %dir.display(),
+                    gb = files.data_end >> 30,
+                    keep_free_gb = KEEP_FREE >> 30,
+                    "dstorage store: its drive is nearly full; nothing more is stored"
+                );
+            }
+            OVER_CAP.fetch_add(1, Relaxed);
+            continue;
+        }
         match append_entry(store, &mut files, &entry, &mut write_buf) {
             Ok(WriteOutcome::Stored) => {}
             Ok(WriteOutcome::Duplicate) => {
@@ -494,9 +650,7 @@ fn write(store: &Store, mut files: Files) {
             }
             Err(error) => {
                 tracing::warn!(%error, "dstorage store: a write failed; nothing more is stored in this run");
-                let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
-                WRITING.store(false, Release);
-                queue.clear();
+                stop_writing_with(store, &WRITING);
                 return;
             }
         }
@@ -786,13 +940,7 @@ impl Wanted<'_> {
             path: self.file.path.clone(),
             bytes,
         };
-        let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if !WRITING.load(Acquire) {
-            return;
-        }
-        queue.push_back(entry);
-        drop(queue);
-        store.wake.notify_one();
+        let _ = enqueue_entry(store, &WRITING, entry);
     }
 
     /// The check's result: the stored bytes against a decode of the same
@@ -861,6 +1009,43 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const GB: u64 = 1 << 30;
+
+    #[test]
+    fn the_store_leaves_its_drive_keep_free() {
+        // 12 GB free with 3 GB stored: 2 GB more may go, the rest stays free.
+        let mut room = Room::new();
+        assert!(room.allows(3 * GB, GB, || Some(12 * GB)));
+        assert!(room.allows(3 * GB + (64 << 20), 128 << 20, || unreachable!("looked again too soon")));
+        let mut room = Room::new();
+        assert!(!room.allows(3 * GB, 2 * GB + 1, || Some(12 * GB)));
+        // Already short of KEEP_FREE: nothing more.
+        let mut room = Room::new();
+        assert!(!room.allows(0, 1, || Some(KEEP_FREE - 1)));
+    }
+
+    #[test]
+    fn free_space_is_looked_at_again_after_look_every() {
+        let mut room = Room::new();
+        let mut looks = 0;
+        let mut free = |gb: u64| {
+            looks += 1;
+            Some(gb * GB)
+        };
+        assert!(room.allows(0, 1 << 20, || free(100)));
+        // Within LOOK_EVERY of the last look: the limit then still holds.
+        assert!(room.allows(LOOK_EVERY - (1 << 20), 1 << 20, || free(0)));
+        // Past it: the drive has filled up from elsewhere since.
+        assert!(!room.allows(LOOK_EVERY, 1 << 20, || free(KEEP_FREE / GB)));
+        assert_eq!(looks, 2);
+    }
+
+    #[test]
+    fn a_drive_whose_free_space_is_unknown_takes_nothing_more() {
+        let mut room = Room::new();
+        assert!(!room.allows(5 * GB, 1, || None));
+    }
 
     struct TempDir(PathBuf);
 
@@ -1224,6 +1409,73 @@ mod tests {
     }
 
     #[test]
+    fn open_with_sharing_retry_retries_only_os_error_32() {
+        let path = Path::new("data.bin");
+        let delay = std::time::Duration::ZERO;
+
+        // Transient os error 32 clears before max_retries: succeeds.
+        let mut calls = 0usize;
+        let ok = open_with_sharing_retry(path, 5, delay, || {
+            calls += 1;
+            if calls < 4 {
+                Err(std::io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION))
+            } else {
+                Ok(42usize)
+            }
+        })
+        .expect("must recover after transient sharing violation");
+        assert_eq!(ok, 42);
+        assert_eq!(calls, 4);
+
+        // Persistent os error 32 stops after 1 + max_retries attempts.
+        let mut calls = 0usize;
+        let err = open_with_sharing_retry::<()>(path, 3, delay, || {
+            calls += 1;
+            Err(std::io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION))
+        })
+        .expect_err("must fail after exhausting retries");
+        assert_eq!(err.raw_os_error(), Some(ERROR_SHARING_VIOLATION));
+        assert_eq!(calls, 4);
+
+        // Non-sharing errors return immediately without retrying.
+        let mut calls = 0usize;
+        let err = open_with_sharing_retry::<()>(path, 10, delay, || {
+            calls += 1;
+            Err(std::io::Error::from_raw_os_error(5))
+        })
+        .expect_err("non-32 error must not be retried");
+        assert_eq!(err.raw_os_error(), Some(5));
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn load_recovers_when_data_bin_sharing_lock_releases_briefly() {
+        let dir = TempDir::new("sharing-retry");
+        let data_path = dir.0.join("data.bin");
+        // Hold a write handle with FILE_SHARE_READ (as an exiting larp.exe does),
+        // then drop it on a background thread after 150 ms so `load` hits os error 32
+        // and recovers via `open_with_sharing_retry`.
+        let holder = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(FILE_SHARE_READ)
+            .open(&data_path)
+            .expect("open lock holder");
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            drop(holder);
+        });
+        let store = Store::new(&dir.0, 16 << 20);
+        let files = load(&store, &dir.0).expect("load must succeed once sharing violation clears");
+        releaser.join().unwrap();
+        assert_eq!(files.data_end, HEADER);
+        assert_eq!(files.index_end, HEADER);
+    }
+
+    #[test]
     #[ignore = "benchmark"]
     fn benchmark_read_and_write_throughput() {
         use std::time::Instant;
@@ -1391,5 +1643,62 @@ mod tests {
         );
         run_write_bench("4K", 1000, 4 << 10);
         run_write_bench("64K", 500, 64 << 10);
+    }
+
+    #[test]
+    fn failed_open_drains_queued_entries_and_rejects_late_puts() {
+        let dir = TempDir::new("failed-open");
+        let store = Store::new(&dir.0, 64 << 20);
+        let state = AtomicU8::new(LOADING);
+        let writing = AtomicBool::new(true);
+        let file = fake_file("G:\\data\\stream.rpf");
+
+        for i in 0..3u64 {
+            let entry = make_entry(&file, i * 0x1000, vec![0xAB; 4096]);
+            assert!(enqueue_entry(&store, &writing, entry));
+        }
+        assert_eq!(store.queue.lock().unwrap().len(), 3);
+
+        fail_open_with(&store, &state, &writing);
+        assert_eq!(state.load(Acquire), FAILED);
+        assert!(!writing.load(Acquire));
+        assert!(store.queue.lock().unwrap().is_empty());
+
+        // A worker that already passed `keep()` before open failed must not
+        // leave an orphaned entry behind in `store.queue`.
+        let late = make_entry(&file, 0x9000, vec![0xCD; 8192]);
+        assert!(!enqueue_entry(&store, &writing, late));
+        assert!(store.queue.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn concurrent_enqueue_and_fail_open_never_leaves_orphaned_entries() {
+        let dir = TempDir::new("failed-open-race");
+        let store = Store::new(&dir.0, 64 << 20);
+        let state = AtomicU8::new(LOADING);
+        let writing = AtomicBool::new(true);
+        let file = fake_file("G:\\data\\race.rpf");
+
+        std::thread::scope(|s| {
+            for t in 0..4u64 {
+                let store = &store;
+                let writing = &writing;
+                let file = &file;
+                s.spawn(move || {
+                    for i in 0..64u64 {
+                        let entry = make_entry(file, (t << 16) + i, vec![t as u8; 512]);
+                        let _ = enqueue_entry(store, writing, entry);
+                    }
+                });
+            }
+            s.spawn(|| {
+                std::thread::yield_now();
+                fail_open_with(&store, &state, &writing);
+            });
+        });
+
+        assert_eq!(state.load(Acquire), FAILED);
+        assert!(!writing.load(Acquire));
+        assert!(store.queue.lock().unwrap().is_empty());
     }
 }

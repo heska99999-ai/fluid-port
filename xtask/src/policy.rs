@@ -36,7 +36,16 @@ const ALLOWED_NAMES: &[&str] = &[
 ];
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
-const EXCEPTIONS: &[(&str, &str)] = &[];
+const EXCEPTIONS: &[(&str, &str)] = &[
+    (
+        "crates/larp-formats/src/bcpack-tables.bin",
+        "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
+    ),
+    (
+        "xsemu-runner/crates/victory-formats/src/bcpack-tables.bin",
+        "the same file, byte for byte: XSEmu accepts a custom runner only if it finds it at this path (docs/asset-policy.md)",
+    ),
+];
 
 /// Paths exempt from the hex-literal heuristic only (`longest_hex_literal_run`),
 /// with a reason: size, text, magic and encoded-run checks still apply. For

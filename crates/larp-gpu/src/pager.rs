@@ -88,8 +88,9 @@
 //! loudly ([`breach`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 /// The pager's page and a small page's slot.
 pub const PAGE: usize = 64 << 10;
@@ -99,6 +100,269 @@ const SLOT: usize = 4 << 10;
 const BIG: u64 = 61442;
 /// Orders of the buddy allocator: blocks of 1 to 2^MAX_ORDER pages.
 const MAX_ORDER: usize = 20;
+/// Default retained committed arena capacity when pages are freed (`[VODKA V3]`: 256 MiB).
+const DEFAULT_ARENA_KEEP: u64 = 256 << 20;
+/// Upper clamp for `LARP_ARENA_KEEP` in MiB (4 GiB).
+const MAX_ARENA_KEEP_MB: u64 = 4096;
+
+fn parse_pager_backoff(raw: Option<&str>) -> bool {
+    !raw.map(str::trim).is_some_and(|v| {
+        v == "0"
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no")
+    })
+}
+
+/// Whether consecutive stream-budget refusals yield on a `Condvar` instead of
+/// busy-spinning (`LARP_PAGER_BACKOFF`, default ON; `#3746`).
+fn pager_backoff_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_pager_backoff(std::env::var("LARP_PAGER_BACKOFF").ok().as_deref());
+        tracing::info!(on, "pager: stream-budget refusal Condvar backoff (LARP_PAGER_BACKOFF)");
+        on
+    })
+}
+
+/// Parses `LARP_ARENA_KEEP` (retained committed free arena bytes; `[VODKA V3]`).
+///
+/// Default is 256 MiB (`None` / empty / `on` / `true` / `yes`). `0` / `off` /
+/// `false` / `no` disables retention (immediate `VirtualFree(MEM_DECOMMIT)`).
+/// A positive integer specifies MiB (clamped to `4096` MiB).
+fn parse_arena_keep(raw: Option<&str>) -> u64 {
+    let Some(v) = raw.map(str::trim) else {
+        return DEFAULT_ARENA_KEEP;
+    };
+    if v.is_empty()
+        || v.eq_ignore_ascii_case("on")
+        || v.eq_ignore_ascii_case("true")
+        || v.eq_ignore_ascii_case("yes")
+    {
+        return DEFAULT_ARENA_KEEP;
+    }
+    if v == "0"
+        || v.eq_ignore_ascii_case("off")
+        || v.eq_ignore_ascii_case("false")
+        || v.eq_ignore_ascii_case("no")
+    {
+        return 0;
+    }
+    match v.parse::<u64>() {
+        Ok(0) => 0,
+        Ok(mb) => mb.min(MAX_ARENA_KEEP_MB) << 20,
+        Err(_) => DEFAULT_ARENA_KEEP,
+    }
+}
+
+/// Retained committed arena bytes (`LARP_ARENA_KEEP`, default 256 MiB; `[VODKA V3]`).
+fn arena_keep_bytes() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let bytes = parse_arena_keep(std::env::var("LARP_ARENA_KEEP").ok().as_deref());
+        tracing::info!(keep_mb = bytes >> 20, "pager: retained committed arena pool (LARP_ARENA_KEEP)");
+        bytes
+    })
+}
+
+/// `Condvar`-based refusal backoff (`#3746`): replaces busy-spinning when
+/// `alloc_map` repeatedly hits the stream budget, waking immediately on
+/// `free_map`.
+///
+/// Lock order: `epoch` is a strict leaf lock (never holds or acquires `Locked`
+/// or `STATE`). Callers snapshot `epoch` while holding `Locked`, drop `Locked`
+/// and `STATE`, and only then call [`Self::wait_after_refusal`].
+struct RefusalBackoff {
+    epoch: Mutex<u64>,
+    cv: Condvar,
+    streak: AtomicU32,
+}
+
+impl RefusalBackoff {
+    const fn new() -> Self {
+        Self {
+            epoch: Mutex::new(0),
+            cv: Condvar::new(),
+            streak: AtomicU32::new(0),
+        }
+    }
+
+    fn snapshot_epoch(&self) -> u64 {
+        *self.epoch.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn on_success(&self) {
+        self.streak.store(0, Relaxed);
+    }
+
+    fn notify_free(&self) {
+        self.streak.store(0, Relaxed);
+        let mut e = self.epoch.lock().unwrap_or_else(|err| err.into_inner());
+        *e = e.wrapping_add(1);
+        self.cv.notify_all();
+    }
+
+    /// Progressive backoff delay for consecutive refusal `streak` (1-indexed):
+    /// `None` on the first refusal (so single-threaded eviction runs immediately),
+    /// then `1 ms -> 2 ms -> 4 ms -> 8 ms`.
+    const fn delay_for_streak(streak: u32) -> Option<Duration> {
+        if streak <= 1 {
+            None
+        } else {
+            let shift = if streak - 2 > 3 { 3 } else { streak - 2 };
+            Some(Duration::from_millis(1u64 << shift))
+        }
+    }
+
+    /// Waits briefly after a refusal (MUST be called with `Locked` and `STATE`
+    /// already dropped) until `free_map` advances `epoch` or the progressive
+    /// timeout expires.
+    fn wait_after_refusal(&self, seen_epoch: u64, enabled: bool) {
+        let streak = self.streak.fetch_add(1, Relaxed).saturating_add(1);
+        if !enabled {
+            return;
+        }
+        let Some(timeout) = Self::delay_for_streak(streak) else {
+            return;
+        };
+        let e = self.epoch.lock().unwrap_or_else(|err| err.into_inner());
+        let _ = self.cv.wait_timeout_while(e, timeout, |cur| *cur == seen_epoch);
+    }
+}
+
+static REFUSAL_BACKOFF: RefusalBackoff = RefusalBackoff::new();
+
+/// Checked budget estimate for a resource map's chunk sizes (`#2434`): returns
+/// `None` if rounding or summing any chunk would overflow `u64`.
+fn estimate_map_bytes(sizes: impl Iterator<Item = u64>) -> Option<u64> {
+    let (mut slots, mut blocks) = (0u64, 0u64);
+    for s in sizes {
+        let rounded4k = s.checked_add(4095)?;
+        if rounded4k < 0x10000 {
+            slots = slots.checked_add(rounded4k & 0xF000)?;
+        } else {
+            let b = s.checked_add(0xFFFF)? & !0xFFFF;
+            blocks = blocks.checked_add(b)?;
+        }
+    }
+    let slot_pages = slots.checked_add(0xFFFF)? & !0xFFFF;
+    blocks.checked_add(slot_pages)
+}
+
+/// Tracks which 64 KiB arena pages are currently `MEM_COMMIT`, allowing up to
+/// `keep_cap_pages` freed pages to remain committed for zero-syscall reuse
+/// (`[VODKA V3]` `LARP_ARENA_KEEP`).
+struct ArenaPages {
+    bits: Vec<u64>,
+    total_pages: u32,
+    kept_free_pages: u32,
+    keep_cap_pages: u32,
+}
+
+impl ArenaPages {
+    fn new(total_pages: u32, keep_bytes: u64) -> Self {
+        let words = (total_pages as usize).div_ceil(64);
+        let keep_cap_pages = (keep_bytes / PAGE as u64).min(u64::from(total_pages)) as u32;
+        Self {
+            bits: vec![0u64; words],
+            total_pages,
+            kept_free_pages: 0,
+            keep_cap_pages,
+        }
+    }
+
+    #[inline]
+    fn is_committed(&self, page: u32) -> bool {
+        let idx = page as usize;
+        (self.bits[idx / 64] >> (idx % 64)) & 1 != 0
+    }
+
+    fn set_range(&mut self, page: u32, pages: u32, committed: bool) {
+        for p in page..page.saturating_add(pages).min(self.total_pages) {
+            let idx = p as usize;
+            let mask = 1u64 << (idx % 64);
+            if committed {
+                self.bits[idx / 64] |= mask;
+            } else {
+                self.bits[idx / 64] &= !mask;
+            }
+        }
+    }
+
+    /// Ensures all `pages` starting at `page` are committed, invoking
+    /// `do_commit(start, count)` only for contiguous uncommitted sub-runs.
+    /// Returns `true` when the entire range is committed and ready to hand out.
+    fn commit_range(
+        &mut self,
+        page: u32,
+        pages: u32,
+        mut do_commit: impl FnMut(u32, u32) -> bool,
+    ) -> bool {
+        if pages == 0 {
+            return true;
+        }
+        let end = page.saturating_add(pages).min(self.total_pages);
+        let mut cur = page;
+        while cur < end {
+            if self.is_committed(cur) {
+                cur += 1;
+                continue;
+            }
+            let run_start = cur;
+            while cur < end && !self.is_committed(cur) {
+                cur += 1;
+            }
+            let run_len = cur - run_start;
+            if !do_commit(run_start, run_len) {
+                return false;
+            }
+            self.set_range(run_start, run_len, true);
+            self.kept_free_pages += run_len;
+        }
+        let span = end - page;
+        self.kept_free_pages = self.kept_free_pages.saturating_sub(span);
+        true
+    }
+
+    /// Returns `pages` starting at `page` from handed-out to free: keeps pages
+    /// committed while `kept_free_pages < keep_cap_pages` and calls
+    /// `do_decommit(start, count)` for any excess pages.
+    fn release_range(
+        &mut self,
+        page: u32,
+        pages: u32,
+        mut do_decommit: impl FnMut(u32, u32) -> bool,
+    ) {
+        if pages == 0 {
+            return;
+        }
+        let end = page.saturating_add(pages).min(self.total_pages);
+        let mut cur = page;
+        while cur < end {
+            if !self.is_committed(cur) {
+                cur += 1;
+                continue;
+            }
+            let run_start = cur;
+            while cur < end && self.is_committed(cur) {
+                cur += 1;
+            }
+            let run_len = cur - run_start;
+            let room = self.keep_cap_pages.saturating_sub(self.kept_free_pages);
+            let keep = run_len.min(room);
+            self.kept_free_pages += keep;
+            let drop_len = run_len - keep;
+            if drop_len > 0 {
+                let drop_start = run_start + keep;
+                if do_decommit(drop_start, drop_len) {
+                    self.set_range(drop_start, drop_len, false);
+                } else {
+                    self.kept_free_pages += drop_len;
+                }
+            }
+        }
+    }
+}
 
 /// Where the title keeps what the allocator works with: offsets resolved to
 /// addresses in its image.
@@ -226,6 +490,49 @@ fn budget_from(from: u8) -> &'static str {
 /// multiple of 64 KiB, as the title counts its use (a small page is
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
+/// Maximum allocation size eligible for the small-allocation budget reserve
+/// (`256 KiB`: covers 64 KiB small pages, UI/map tiles, and 213 KiB phone
+/// gallery thumbnails while keeping large world textures/geometry strictly
+/// bounded by `g_mem_stream_pool_budget`; upstream `#4097`).
+const SMALL_RESERVE_MAX_ALLOC: u64 = 256 << 10;
+/// Protected headroom above a lowered `g_mem_stream_pool_budget` reserved
+/// exclusively for small allocations (`<= SMALL_RESERVE_MAX_ALLOC`), clamped
+/// to [`NATIVE_BUDGET`].
+const SMALL_RESERVE_BYTES: u64 = 128 << 20;
+/// The title's native `g_mem_stream_pool_budget` before [`lower_budget`]
+/// lowered it (`0` if never lowered or reserve disabled).
+static NATIVE_BUDGET: AtomicU64 = AtomicU64::new(0);
+
+fn small_reserve_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_STREAM_SMALL_RESERVE")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .is_none_or(|v| v != "0" && v != "off" && v != "false" && v != "no")
+    })
+}
+
+#[inline]
+fn small_reserve_native_ceiling(from: u8, own: u64, process_budget: u64) -> u64 {
+    if from == BUDGET_ASKED && process_budget > 0 { own } else { 0 }
+}
+
+#[inline]
+fn budget_limit_for(bytes: u64, budget: u64, native_budget: u64) -> u64 {
+    if bytes <= SMALL_RESERVE_MAX_ALLOC && native_budget > budget {
+        budget.saturating_add(SMALL_RESERVE_BYTES).min(native_budget)
+    } else {
+        budget
+    }
+}
+
+#[inline]
+fn allows_handout(used: u64, alloc_bytes: u64, charge_bytes: u64, budget: u64, native_budget: u64) -> bool {
+    let limit = budget_limit_for(alloc_bytes, budget, native_budget);
+    used.checked_add(charge_bytes).is_some_and(|sum| sum <= limit)
+}
+
 fn lower_budget() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
     let from = if asked != 0 { BUDGET_ASKED } else { BUDGET_AUTO };
@@ -262,16 +569,36 @@ fn lower_budget() {
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
+    let reserve_ceiling = if small_reserve_enabled() {
+        small_reserve_native_ceiling(from, own, process)
+    } else {
+        0
+    };
+    NATIVE_BUDGET.store(reserve_ceiling, Relaxed);
     BUDGET_FROM.store(from, Relaxed);
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
-    tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
-        own >> 20,
-        asked >> 20,
-        source,
-        mb(0),
-        mb(1)
-    );
+    if reserve_ceiling > asked {
+        let reserve_mb = budget_limit_for(SMALL_RESERVE_MAX_ALLOC, asked, reserve_ceiling).saturating_sub(asked) >> 20;
+        tracing::info!(
+            "streamed memory: the title's pool budget lowered from {} MB to {} MB (+{} MB reserve for <=256 KiB \
+             allocations, LARP_STREAM_SMALL_RESERVE, {}), its category budgets from {} MB to {} MB",
+            own >> 20,
+            asked >> 20,
+            reserve_mb,
+            source,
+            mb(0),
+            mb(1)
+        );
+    } else {
+        tracing::info!(
+            "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
+            own >> 20,
+            asked >> 20,
+            source,
+            mb(0),
+            mb(1)
+        );
+    }
 }
 
 /// The arena `[base, base + len)` was reserved (in place of
@@ -469,6 +796,8 @@ struct State {
     base: usize,
     pages: u32,
     buddy: Buddy,
+    /// Per-page `MEM_COMMIT` bitmap and kept-free pool (`[VODKA V3]` `LARP_ARENA_KEEP`).
+    committed_pages: ArenaPages,
     /// Live blocks by first page.
     blocks: BTreeMap<u32, Block>,
     /// Small pages by page, and per class (CPU 0, GPU 1) and longest free
@@ -515,6 +844,7 @@ impl State {
             base,
             pages,
             buddy: Buddy::new(pages),
+            committed_pages: ArenaPages::new(pages, arena_keep_bytes()),
             blocks: BTreeMap::new(),
             small: BTreeMap::new(),
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
@@ -566,24 +896,32 @@ impl State {
     /// The resting blocks whose reads are done go back to the free ones.
     fn settle(&mut self) {
         let base = self.base;
-        let (resting, buddy) = (&mut self.resting, &mut self.buddy);
+        let (resting, buddy, committed_pages) =
+            (&mut self.resting, &mut self.buddy, &mut self.committed_pages);
         settle_resting(
             resting,
             |page, order| Self::written_at(base, page, order),
             |page, order, committed| {
-                Self::decommit_at(base, page, committed);
+                committed_pages.release_range(page, committed, |p, n| Self::decommit_at(base, p, n));
                 buddy.give(page, order);
             },
         );
     }
 
-    /// Commits `pages` pages from `page`, which a hand-out takes from the
-    /// free ones (none of them committed); false if the host refused.
-    fn commit(&self, page: u32, pages: u32) -> bool {
+    /// Commits any uncommitted pages in `page..page + pages` (`[VODKA V3]`
+    /// reuses already-committed pages from the `LARP_ARENA_KEEP` pool with zero
+    /// syscalls); false if the host refused.
+    fn commit(&mut self, page: u32, pages: u32) -> bool {
+        let base = self.base;
+        self.committed_pages
+            .commit_range(page, pages, |p, n| Self::commit_at(base, p, n))
+    }
+
+    fn commit_at(base: usize, page: u32, pages: u32) -> bool {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages committed");
         let started = std::time::Instant::now();
-        let (at, len) = (self.address(page), pages as usize * PAGE);
+        let (at, len) = (base + page as usize * PAGE, pages as usize * PAGE);
         // SAFETY: inside the arena's reservation, which is ours.
         let done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
         add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
@@ -601,15 +939,16 @@ impl State {
         true
     }
 
-    /// The `pages` committed pages from `page`, of a block that goes back
-    /// to the free ones, go back to the system. Refused (said): they stay
-    /// committed and counted, a later hand-out's commit finds them so, and
-    /// the count of committed bytes runs high by them from then on.
-    fn decommit(&self, page: u32, pages: u32) {
-        Self::decommit_at(self.base, page, pages);
+    /// Releases `pages` committed pages from `page`, retaining up to
+    /// `LARP_ARENA_KEEP` free committed bytes for fast reuse and decommitting
+    /// any excess back to the OS.
+    fn decommit(&mut self, page: u32, pages: u32) {
+        let base = self.base;
+        self.committed_pages
+            .release_range(page, pages, |p, n| Self::decommit_at(base, p, n));
     }
 
-    fn decommit_at(base: usize, page: u32, pages: u32) {
+    fn decommit_at(base: usize, page: u32, pages: u32) -> bool {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages decommitted");
         let started = std::time::Instant::now();
@@ -625,10 +964,11 @@ impl State {
                 error = std::io::Error::last_os_error().to_string(),
                 "streamed memory: the host refused to decommit pages of the arena; they stay committed"
             );
-            return;
+            return false;
         }
         add(DECOMMITS, 1);
         COMMITTED.fetch_sub(len as u64, Relaxed);
+        true
     }
 
     /// A block that holds `bytes`, handed out as `kind`: it counts `bytes`
@@ -715,7 +1055,7 @@ impl State {
             }
         }
         let asked = u64::from(n) * SLOT as u64;
-        if t.used() == t.budget() {
+        if !allows_handout(t.used(), asked, PAGE as u64, t.budget(), NATIVE_BUDGET.load(Relaxed)) {
             refuse(REFUSED_BUDGET, asked);
             return None;
         }
@@ -826,21 +1166,19 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     // SAFETY: as above.
     let size = |i: usize| unsafe { chunk(map, i).add(2).read_unaligned() };
     // The title's estimate before any hand-out: blocks by their 64 KiB, the
-    // slots of the small chunks (4 KiB each, summed in 32 bits) by the 64
-    // KiB pages they would fill together.
-    let (mut slots, mut blocks) = (0u32, 0u64);
-    for i in 0..count {
-        let s = size(i);
-        if s.wrapping_add(4095) < 0x10000 {
-            slots = slots.wrapping_add((s.wrapping_add(4095) & 0xF000) as u32);
-        } else {
-            blocks = blocks.wrapping_add(round64k(s));
-        }
-    }
-    let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
-    if t.used().wrapping_add(total) > t.budget() {
+    // slots of the small chunks (4 KiB each) by the 64 KiB pages they would
+    // fill together, checked against overflow (`#2434`).
+    let Some(total) = estimate_map_bytes((0..count).map(size)) else {
+        t.starve();
+        refuse(REFUSED_BUDGET, u64::MAX);
+        return false;
+    };
+    if !allows_handout(t.used(), total, total, t.budget(), NATIVE_BUDGET.load(Relaxed)) {
+        let seen_epoch = REFUSAL_BACKOFF.snapshot_epoch();
         t.starve();
         refuse(REFUSED_BUDGET, total);
+        drop(t);
+        REFUSAL_BACKOFF.wait_after_refusal(seen_epoch, pager_backoff_enabled());
         return false;
     }
     let mut g = state();
@@ -877,6 +1215,10 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
             }
         }
         add(REFUSED_MAPS, 1);
+        let seen_epoch = REFUSAL_BACKOFF.snapshot_epoch();
+        drop(g);
+        drop(t);
+        REFUSAL_BACKOFF.wait_after_refusal(seen_epoch, pager_backoff_enabled());
         return false;
     }
     for i in 0..count {
@@ -890,6 +1232,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         }
     }
     t.peak();
+    REFUSAL_BACKOFF.on_success();
     // SAFETY: as above; the title's map takes its first chunk's address as
     // its base (whatever +24 holds when the map is empty).
     unsafe { map.add(8).cast::<u64>().write_unaligned(map.add(24).cast::<u64>().read_unaligned()) };
@@ -955,6 +1298,9 @@ pub unsafe fn free_map(map: *mut u8) {
             crate::texevents::unmapped(at, bytes as usize);
         }
     }
+    // Wake any thread backed off on a stream-budget refusal (`#3746`) before
+    // releasing `Locked` so no wake can be lost.
+    REFUSAL_BACKOFF.notify_free();
 }
 
 /// The trim of the chunk at `at`, `size` bytes, to its first `kept` slots
@@ -1421,5 +1767,121 @@ mod tests {
             r.note(t0 + REFUSALS_EVERY, Refused::default()),
             Some((refused(1, u64::MAX, 0, 0), Some(REFUSALS_EVERY)))
         );
+    }
+
+    #[test]
+    fn estimate_map_bytes_computes_slots_and_blocks_and_guards_overflow() {
+        assert_eq!(estimate_map_bytes([].into_iter()), Some(0));
+        // Small chunks sum into 4 KiB slots rounded up to 64 KiB pages.
+        assert_eq!(estimate_map_bytes([4096, 4096].into_iter()), Some(64 << 10));
+        assert_eq!(estimate_map_bytes([61440, 4096].into_iter()), Some(64 << 10));
+        assert_eq!(estimate_map_bytes([61440, 8192].into_iter()), Some(128 << 10));
+        // Large chunks round up to 64 KiB blocks.
+        assert_eq!(estimate_map_bytes([65536, 65537].into_iter()), Some(192 << 10));
+        // Overflowing chunk size or sum is rejected instead of wrapping.
+        assert_eq!(estimate_map_bytes([u64::MAX].into_iter()), None);
+        assert_eq!(estimate_map_bytes([u64::MAX - 0xFFFF, 65536].into_iter()), None);
+    }
+
+    #[test]
+    fn arena_keep_and_backoff_env_parsers_work() {
+        assert_eq!(parse_arena_keep(None), DEFAULT_ARENA_KEEP);
+        assert_eq!(parse_arena_keep(Some("")), DEFAULT_ARENA_KEEP);
+        assert_eq!(parse_arena_keep(Some("on")), DEFAULT_ARENA_KEEP);
+        assert_eq!(parse_arena_keep(Some("0")), 0);
+        assert_eq!(parse_arena_keep(Some("off")), 0);
+        assert_eq!(parse_arena_keep(Some("128")), 128 << 20);
+        assert_eq!(parse_arena_keep(Some("999999")), MAX_ARENA_KEEP_MB << 20);
+        assert_eq!(parse_arena_keep(Some("garbage")), DEFAULT_ARENA_KEEP);
+
+        assert!(parse_pager_backoff(None));
+        assert!(parse_pager_backoff(Some("1")));
+        assert!(!parse_pager_backoff(Some("0")));
+        assert!(!parse_pager_backoff(Some("off")));
+    }
+
+    #[test]
+    fn arena_pages_keeps_up_to_cap_reuses_without_commit_and_decommits_excess() {
+        // 16-page arena, keep cap = 4 pages (256 KiB).
+        let mut ap = ArenaPages::new(16, 4 * PAGE as u64);
+        let mut commits = Vec::new();
+        let mut decommits = Vec::new();
+
+        // Commit 6 pages -> 1 commit call.
+        assert!(ap.commit_range(0, 6, |p, n| {
+            commits.push((p, n));
+            true
+        }));
+        assert_eq!(commits, vec![(0, 6)]);
+        assert_eq!(ap.kept_free_pages, 0);
+
+        // Release all 6 pages -> first 4 kept committed, last 2 decommitted.
+        ap.release_range(0, 6, |p, n| {
+            decommits.push((p, n));
+            true
+        });
+        assert_eq!(decommits, vec![(4, 2)]);
+        assert_eq!(ap.kept_free_pages, 4);
+        assert!(ap.is_committed(0) && ap.is_committed(3));
+        assert!(!ap.is_committed(4) && !ap.is_committed(5));
+
+        // Re-commit pages 0..6 -> only uncommitted 4..6 hit `do_commit`!
+        commits.clear();
+        assert!(ap.commit_range(0, 6, |p, n| {
+            commits.push((p, n));
+            true
+        }));
+        assert_eq!(commits, vec![(4, 2)]);
+        assert_eq!(ap.kept_free_pages, 0);
+
+        // Cap = 0 -> immediate decommit of every released page.
+        let mut no_keep = ArenaPages::new(8, 0);
+        assert!(no_keep.commit_range(0, 3, |_, _| true));
+        let mut freed = Vec::new();
+        no_keep.release_range(0, 3, |p, n| {
+            freed.push((p, n));
+            true
+        });
+        assert_eq!(freed, vec![(0, 3)]);
+        assert_eq!(no_keep.kept_free_pages, 0);
+    }
+
+    #[test]
+    fn small_alloc_reserve_protects_small_handouts_without_raising_large_cap() {
+        const KIB: u64 = 1 << 10;
+        const MIB: u64 = 1 << 20;
+        let lowered = 4800 * MIB;
+        let native = 6236 * MIB;
+
+        assert_eq!(budget_limit_for(64 * KIB, lowered, native), (4800 + 128) * MIB);
+        assert_eq!(budget_limit_for(256 * KIB, lowered, native), (4800 + 128) * MIB);
+        assert_eq!(budget_limit_for(320 * KIB, lowered, native), lowered);
+        assert_eq!(budget_limit_for(4 * MIB, lowered, native), lowered);
+        assert_eq!(budget_limit_for(64 * KIB, native, 0), native);
+        assert_eq!(budget_limit_for(64 * KIB, (6236 - 32) * MIB, native), native);
+        assert_eq!(small_reserve_native_ceiling(BUDGET_ASKED, native, 10800 * MIB), native);
+        assert_eq!(small_reserve_native_ceiling(BUDGET_AUTO, native, 10800 * MIB), 0);
+        assert_eq!(small_reserve_native_ceiling(BUDGET_ASKED, native, 0), 0);
+        assert!(allows_handout(lowered, 64 * KIB, 64 * KIB, lowered, native));
+        assert!(!allows_handout(lowered, 512 * KIB, 512 * KIB, lowered, native));
+    }
+
+    #[test]
+    fn refusal_backoff_progressive_delays_and_immediate_wake_on_free() {
+        assert_eq!(RefusalBackoff::delay_for_streak(1), None);
+        assert_eq!(RefusalBackoff::delay_for_streak(2), Some(Duration::from_millis(1)));
+        assert_eq!(RefusalBackoff::delay_for_streak(3), Some(Duration::from_millis(2)));
+        assert_eq!(RefusalBackoff::delay_for_streak(4), Some(Duration::from_millis(4)));
+        assert_eq!(RefusalBackoff::delay_for_streak(5), Some(Duration::from_millis(8)));
+        assert_eq!(RefusalBackoff::delay_for_streak(99), Some(Duration::from_millis(8)));
+
+        let backoff = RefusalBackoff::new();
+        let e0 = backoff.snapshot_epoch();
+        // First refusal returns immediately without sleeping.
+        backoff.wait_after_refusal(e0, true);
+        // Simulate a concurrent free advancing `epoch` before wait begins -> returns immediately.
+        backoff.notify_free();
+        assert_ne!(backoff.snapshot_epoch(), e0);
+        backoff.wait_after_refusal(e0, true);
     }
 }

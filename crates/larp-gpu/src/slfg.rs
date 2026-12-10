@@ -48,6 +48,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -62,6 +63,9 @@ const VIEWPORT_FG: u32 = 0;
 /// `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE`: the state of rest of
 /// the input copies of `crate::dlssfg`.
 const INPUT_STATE: u32 = 0x40;
+/// `sl::kBufferTypeBackbuffer`: tagged with no resource, only to give the
+/// part of the back buffer frame generation runs on (its subrect, #5193).
+const BUFFER_BACKBUFFER: u32 = 53;
 
 macro_rules! once {
     ($level:ident, $($arg:tt)*) => {{
@@ -813,7 +817,6 @@ pub(crate) fn pcl_marker(frame: u64, kind: u32) -> i32 {
 
 // Frame generation at the present.
 
-#[derive(Default)]
 struct State {
     /// Frame generation on, and the frames generated to each it was asked.
     on: bool,
@@ -828,6 +831,118 @@ struct State {
     kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
     previous_sizes: Option<[[u32; 2]; 3]>,
+    /// Back-buffer size of the most recent present.
+    last_size: [u32; 2],
+    /// Window focus state tracked across presents so Alt-Tabbing never burns
+    /// stuck-recovery retries and regaining focus immediately re-arms DLSS-G.
+    was_focused: bool,
+    focused: bool,
+    focus_regained: bool,
+    /// Stuck-frame recovery state (30-fps map/pause screens).
+    stuck_presents: u32,
+    stuck_tries: u32,
+    last_stuck_retry: Option<Instant>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            on: false,
+            generated: 0,
+            native_most: 0,
+            most: 0,
+            stepped_down: false,
+            kept: Vec::new(),
+            previous_sizes: None,
+            last_size: [0, 0],
+            was_focused: true,
+            focused: true,
+            focus_regained: false,
+            stuck_presents: 0,
+            stuck_tries: 0,
+            last_stuck_retry: None,
+        }
+    }
+}
+
+const SL_STUCK_AFTER: u32 = 90;
+const SL_STUCK_TRIES: u32 = 3;
+const SL_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StuckAction {
+    None,
+    CycleOff,
+    RearmAfterCooldown,
+}
+
+/// Whether the foreground window belongs to our process.
+fn process_focused() -> bool {
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    // SAFETY: plain Win32 queries of foreground window and process id.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        pid == GetCurrentProcessId()
+    }
+}
+
+/// Effective frames-per-present reported to the F9 overlay: after Alt-Tab re-arm
+/// or under MFG Unlocker, `slDLSSGGetState` can report `status == 0` with
+/// `num_frames_actually_presented == 1` even while DLSS-G is actively generating.
+fn effective_shown_per_frame(presented: u32, status: u32, generated: u32, focused: bool) -> u32 {
+    if presented >= 2 {
+        presented
+    } else if status == 0 && focused && generated != 0 {
+        generated.saturating_add(1)
+    } else {
+        1
+    }
+}
+
+/// Advances the stuck-present detector for Streamline DLSS-G. Never burns
+/// retry attempts while unfocused (Alt-Tab) and automatically re-arms after
+/// `SL_RETRY_COOLDOWN` so leaving 30-fps map/pause screens recovers FG.
+fn update_stuck_recovery(
+    state: &mut State,
+    presented: u32,
+    now: Instant,
+) -> StuckAction {
+    if state.focus_regained || presented >= 2 {
+        state.stuck_presents = 0;
+        state.stuck_tries = 0;
+        state.last_stuck_retry = None;
+        return StuckAction::None;
+    }
+    if !state.focused {
+        state.stuck_presents = 0;
+        return StuckAction::None;
+    }
+    if state.stuck_tries < SL_STUCK_TRIES {
+        state.stuck_presents += 1;
+        if state.stuck_presents >= SL_STUCK_AFTER {
+            state.stuck_presents = 0;
+            state.stuck_tries += 1;
+            state.last_stuck_retry = Some(now);
+            return StuckAction::CycleOff;
+        }
+        return StuckAction::None;
+    }
+    if state
+        .last_stuck_retry
+        .is_some_and(|t| now.saturating_duration_since(t) >= SL_RETRY_COOLDOWN)
+    {
+        state.stuck_presents = 0;
+        state.stuck_tries = 0;
+        state.last_stuck_retry = Some(now);
+        return StuckAction::RearmAfterCooldown;
+    }
+    StuckAction::None
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -837,6 +952,25 @@ static TAGGED: AtomicU64 = AtomicU64::new(0);
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
+
+/// Where the picture is in a back buffer of `size`: the part `bars` (the
+/// window's aspect viewport) covers, or all of it where there are no bars.
+fn picture_in(bars: Option<D3D12_VIEWPORT>, size: [u32; 2]) -> abi::Extent {
+    bars.map_or(abi::Extent::sized(size), |v| picture_extent(&v))
+}
+
+/// The back buffer's pixels a viewport covers (the pixels whose centres
+/// are inside it), as Streamline's extent.
+fn picture_extent(v: &D3D12_VIEWPORT) -> abi::Extent {
+    let edge = |x: f32| (x - 0.5).ceil().max(0.0) as u32;
+    let (left, top) = (edge(v.TopLeftX), edge(v.TopLeftY));
+    abi::Extent {
+        top,
+        left,
+        width: edge(v.TopLeftX + v.Width).saturating_sub(left),
+        height: edge(v.TopLeftY + v.Height).saturating_sub(top),
+    }
+}
 
 /// Before the present of frame `frame` (its Reflex number) of a picture of
 /// `size` (the back buffer's): the frame's constants and tags, and frame
@@ -853,23 +987,29 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let state = state.get_or_insert_with(State::default);
     let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
     let previous_sizes = state.previous_sizes.take();
+    let focused = process_focused();
+    let focus_regained = focused && !state.was_focused;
+    state.was_focused = focused;
+    state.focused = focused;
+    state.focus_regained = focus_regained;
+    state.last_size = size;
     if frame == 0 {
         // Reflex is not active: no frame number, no markers, no generation.
         if wanted != 0 {
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
-        switch(functions, state, false, wanted, size);
+        switch(functions, state, false, wanted, size, false);
         return;
     }
     let Some(token) = frame_token(sl, index(frame)) else {
         once!(warn, frame, "Streamline: no frame token");
-        switch(functions, state, false, wanted, size);
+        switch(functions, state, false, wanted, size, false);
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
     let tagged = inputs.as_ref().is_some_and(|f| {
-        let constants = f.constants(previous_sizes != sizes);
+        let constants = f.constants(previous_sizes != sizes || focus_regained);
         // SAFETY: constants for this frame and viewport.
         let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
         if code != 0 {
@@ -878,9 +1018,15 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         }
         let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
         let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
+        // Where the picture is in the back buffer: all of it, or the middle
+        // with bars where the window's aspect differs (`planes::aspect_viewport`).
+        // Untold, DLSS-G lays the depth and vectors over the whole buffer, the
+        // bars included, so they miss the picture and moving edges get halos.
+        let picture = picture_in(crate::planes::aspect_viewport(size), size);
         let tags = [
             abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
             abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
+            abi::ResourceTag::new(std::ptr::null_mut(), BUFFER_BACKBUFFER, abi::VALID_UNTIL_PRESENT, picture),
         ];
         // SAFETY: tags of live textures of ours in their state of rest;
         // the lists that wrote them were submitted before this present.
@@ -901,13 +1047,14 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             depth_inverted = constants.depth_inverted,
             jitter = ?constants.jitter_offset,
             mvec_scale = ?constants.mvec_scale,
+            picture = ?picture,
             "Streamline: the first frame with depth and motion vectors tagged"
         );
         true
     });
     if !tagged && state.on {
         // A menu, load or rejected input invalidates the previous tags.
-        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
+        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, BUFFER_BACKBUFFER]
             .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
         // SAFETY: null tags.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
@@ -915,17 +1062,32 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
         state.kept.push(f.keep);
-        if state.kept.len() > 4 {
-            state.kept.remove(0);
+        let keep_limit = kept_limit(buffers());
+        while state.kept.len() > keep_limit {
+            let old = state.kept.remove(0);
+            crate::host::retire(old);
         }
     }
-    switch(functions, state, tagged, wanted, size);
+    let rearm = focus_regained && tagged && wanted != 0 && state.on;
+    switch(functions, state, tagged, wanted, size, rearm);
+    if rearm && state.on {
+        tracing::info!(
+            generated_each = state.generated,
+            "Streamline: window focus regained; re-armed DLSS-G"
+        );
+    }
     if tagged && state.on {
         state.previous_sizes = sizes;
     }
 }
 
-fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
+/// Keeps enough prior tagged input textures alive to cover the proxy
+/// swapchain depth plus two frames in flight (#4409).
+fn kept_limit(swapchain_buffers: u32) -> usize {
+    (swapchain_buffers as usize).saturating_add(2)
+}
+
+fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2], rearm: bool) {
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let on = on && wanted != 0;
@@ -950,7 +1112,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         }
     }
     let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
-    if on == state.on && generated == state.generated {
+    if !rearm && on == state.on && generated == state.generated {
         return;
     }
     if on {
@@ -967,6 +1129,9 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         // SAFETY: filled options for viewport 0, on the presenting thread.
         unsafe { set_options(&viewport, &options) }
     };
+    if rearm && on {
+        let _ = try_set(false, generated);
+    }
     let was_on = state.on;
     let code = try_set(on, generated);
     tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
@@ -1030,8 +1195,13 @@ pub(crate) fn after_present() {
     if !live() {
         return;
     }
-    let Some(get_state) = FUNCTIONS.get().and_then(|f| f.dlssg_get_state) else { return };
-    let on = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on);
+    let Some(functions) = FUNCTIONS.get() else { return };
+    let Some(get_state) = functions.dlssg_get_state else { return };
+    let (on, generated, focused, last_size) = {
+        let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(s) = guard.as_ref() else { return };
+        (s.on, s.generated, s.focused, s.last_size)
+    };
     if !on {
         return;
     }
@@ -1042,7 +1212,8 @@ pub(crate) fn after_present() {
     if code != 0 {
         return;
     }
-    FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
+    let shown = effective_shown_per_frame(state.num_frames_actually_presented, state.status, generated, focused);
+    FG_PER.store(shown, Relaxed);
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
     let before = FG_STATUS.swap(state.status, Relaxed);
     if state.status != before {
@@ -1050,6 +1221,33 @@ pub(crate) fn after_present() {
             status = format_args!("{:#x}", state.status),
             "Streamline: DLSS Frame Generation status changed (0 ok, 1 output too small, 2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 back buffer index not asked)"
         );
+    }
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = guard.as_mut() else { return };
+    if !s.on {
+        return;
+    }
+    match update_stuck_recovery(s, state.num_frames_actually_presented, Instant::now()) {
+        StuckAction::None => {}
+        StuckAction::CycleOff => {
+            let tries = s.stuck_tries;
+            switch(functions, s, false, 0, last_size, false);
+            tracing::warn!(
+                presents = SL_STUCK_AFTER,
+                tries,
+                status = format_args!("{:#x}", state.status),
+                "Streamline: DLSS-G showed one frame per present too long; switched off to re-enable on next frame"
+            );
+        }
+        StuckAction::RearmAfterCooldown => {
+            s.previous_sizes = None;
+            switch(functions, s, true, generated, last_size, true);
+            tracing::info!(
+                generated_each = generated,
+                status = format_args!("{:#x}", state.status),
+                "Streamline: cooldown elapsed after stuck retries; re-armed DLSS-G"
+            );
+        }
     }
 }
 
@@ -1156,5 +1354,101 @@ mod tests {
         let sl_variant = Path::new(r"c:/larp/bin/streamline/");
         assert_eq!(plugin_search_paths(sl, Some(sl_variant)).len(), 1);
         assert_eq!(plugin_search_paths(sl, None).len(), 1);
+    }
+
+    #[test]
+    fn kept_limit_scales_with_swapchain_buffers_and_saturates() {
+        assert_eq!(kept_limit(0), 2);
+        assert_eq!(kept_limit(2), 4);
+        assert_eq!(kept_limit(4), 6);
+        assert_eq!(kept_limit(u32::MAX), (u32::MAX as usize).saturating_add(2));
+    }
+
+    #[test]
+    fn a_barred_picture_is_its_part_of_the_back_buffer() {
+        // 2560x1440 shown on 3440x1440: 1905.1 wide, centred.
+        let w = 2560.0 * (2560.0 / 1440.0) / (3440.0 / 1440.0);
+        let v = D3D12_VIEWPORT {
+            TopLeftX: (2560.0 - w) / 2.0,
+            TopLeftY: 0.0,
+            Width: w,
+            Height: 1440.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let e = picture_extent(&v);
+        assert_eq!((e.top, e.height), (0, 1440));
+        assert!(e.width == 1905 || e.width == 1906, "{e:?}");
+        assert!(e.left.abs_diff(2560 - e.left - e.width) <= 1, "{e:?}");
+        // 2560x1440 shown on 1920x1200: 1296 high, 72 rows of bar above and below.
+        let v = D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 72.0,
+            Width: 2560.0,
+            Height: 1296.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        assert_eq!(picture_extent(&v), abi::Extent { top: 72, left: 0, width: 2560, height: 1296 });
+        // No bars (a matching aspect, or LARP_STRETCH=1): the whole buffer, not an empty extent.
+        assert_eq!(picture_in(None, [2560, 1440]), abi::Extent::sized([2560, 1440]));
+        assert_eq!(picture_in(Some(v), [2560, 1440]), picture_extent(&v));
+        // A viewport over all of it: the whole buffer too.
+        let whole = D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 2560.0,
+            Height: 1440.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        assert_eq!(picture_extent(&whole), abi::Extent::sized([2560, 1440]));
+    }
+
+    #[test]
+    fn effective_shown_falls_back_when_healthy_and_focused() {
+        assert_eq!(effective_shown_per_frame(3, 0, 2, true), 3);
+        assert_eq!(effective_shown_per_frame(1, 0, 2, true), 3);
+        assert_eq!(effective_shown_per_frame(1, 0, 2, false), 1);
+        assert_eq!(effective_shown_per_frame(1, 2, 2, true), 1);
+        assert_eq!(effective_shown_per_frame(1, 0, 0, true), 1);
+    }
+
+    #[test]
+    fn stuck_recovery_skips_unfocused_and_rearms_after_cooldown() {
+        let mut s = State::default();
+        let mut now = Instant::now();
+
+        // Unfocused presents never burn stuck counters.
+        s.focused = false;
+        for _ in 0..(SL_STUCK_AFTER + 10) {
+            assert_eq!(update_stuck_recovery(&mut s, 1, now), StuckAction::None);
+        }
+        assert_eq!(s.stuck_presents, 0);
+        assert_eq!(s.stuck_tries, 0);
+
+        // Focused stuck presents cycle off up to SL_STUCK_TRIES times.
+        s.focused = true;
+        for cycle in 1..=SL_STUCK_TRIES {
+            for _ in 1..SL_STUCK_AFTER {
+                assert_eq!(update_stuck_recovery(&mut s, 1, now), StuckAction::None);
+            }
+            assert_eq!(update_stuck_recovery(&mut s, 1, now), StuckAction::CycleOff);
+            assert_eq!(s.stuck_tries, cycle);
+        }
+
+        // Before cooldown elapses, stay quiet; once cooldown elapses, re-arm.
+        now += Duration::from_secs(5);
+        assert_eq!(update_stuck_recovery(&mut s, 1, now), StuckAction::None);
+        now += SL_RETRY_COOLDOWN;
+        assert_eq!(update_stuck_recovery(&mut s, 1, now), StuckAction::RearmAfterCooldown);
+        assert_eq!(s.stuck_tries, 0);
+        assert_eq!(s.stuck_presents, 0);
+
+        // Healthy generation clears everything.
+        s.stuck_presents = 10;
+        s.stuck_tries = 2;
+        assert_eq!(update_stuck_recovery(&mut s, 2, now), StuckAction::None);
+        assert_eq!((s.stuck_presents, s.stuck_tries), (0, 0));
     }
 }

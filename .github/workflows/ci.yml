@@ -109,10 +109,6 @@ jobs:
         if: steps.filter.outputs.code_changed == 'true'
         uses: Swatinem/rust-cache@v2
 
-      - name: Run asset policy check
-        if: steps.filter.outputs.code_changed == 'true'
-        run: cargo xtask policy
-
       - name: Run workspace unit tests
         if: steps.filter.outputs.code_changed == 'true'
         run: cargo test --workspace

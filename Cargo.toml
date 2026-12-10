@@ -40,9 +40,12 @@ memchr = "2.8.3"
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 # SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
+# Whole-buffer C libdeflate for DirectStorage zlib chunks (Apache-2.0, `cc`-built).
+# Pinned to 1.26.1 because libdeflate-sys 1.27.0 pulls in C11 `<stdatomic.h>` without `/std:c11` on MSVC.
+libdeflater = "=1.26.1"
 walkdir = "2.5.1"
-# Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
-opus-pure = "0.2.4"
+# C libopus static build (BSD-3-Clause, bundled CMake + AVX2/SSE4.1 SIMD).
+opusic-sys = "0.7.9"
 # The `larp` binary's global allocator (MIT; Microsoft's mimalloc, built
 # from C++ source with the host compiler, no malloc override).
 mimalloc = { version = "0.1.52", default-features = false }
@@ -71,8 +74,9 @@ opt-level = 2
 [profile.release]
 debug = "line-tables-only"
 # Across crates: every title call enters `larp-hle` and crosses into
-# `larp-gpu`, and without this nothing is inlined over that line.
-lto = "thin"
+# `larp-gpu`, and without full LTO cross-crate hot paths cannot inline freely.
+lto = "fat"
+codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p larp --features diagnostics`),

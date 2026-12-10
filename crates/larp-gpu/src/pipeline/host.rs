@@ -13,7 +13,7 @@ use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::PCSTR;
+use windows::core::{Interface, PCSTR};
 
 use super::{Shader, Translated};
 use crate::host::host;
@@ -596,6 +596,9 @@ pub(crate) struct HostPipeline {
     pub(crate) mesh: bool,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
+    /// Pre-cast `IUnknown` handles so `State::bind` skips COM `QueryInterface` per switch.
+    pub(crate) pso_unk: Option<windows::core::IUnknown>,
+    pub(crate) root_unk: Option<windows::core::IUnknown>,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
     /// The vertex buffer slots it reads (bit per slot).
@@ -667,6 +670,145 @@ fn with_rect_fallback<T>(
     }
 }
 
+/// Hardware exception captured by the native C SEH trampoline (`d3d12ma/seh.c`)
+/// during a D3D12 driver PSO compilation call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SehFault {
+    pub(super) code: u32,
+    pub(super) addr: usize,
+}
+
+thread_local! {
+    static LAST_SEH_FAULT: std::cell::Cell<Option<SehFault>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn take_last_seh_fault() -> Option<SehFault> {
+    LAST_SEH_FAULT.with(|f| f.replace(None))
+}
+
+fn clear_last_seh_fault() {
+    LAST_SEH_FAULT.with(|f| f.set(None));
+}
+
+fn record_seh_fault(fault: SehFault) {
+    LAST_SEH_FAULT.with(|f| f.set(Some(fault)));
+}
+
+/// Parses `LARP_PIPELINE_SEH`: enabled by default; `0`, `off`, `false`, or `no`
+/// (case-insensitive, trimmed) disables the C SEH driver crash isolator.
+fn parse_pipeline_seh(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+fn pipeline_seh_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_pipeline_seh(std::env::var("LARP_PIPELINE_SEH").ok().as_deref());
+        if !on {
+            tracing::info!("host pipeline: C SEH driver PSO crash isolator disabled (LARP_PIPELINE_SEH=0)");
+        }
+        on
+    })
+}
+
+#[cfg(windows)]
+unsafe extern "C" {
+    fn larp_seh_call(
+        func: unsafe extern "C" fn(*mut std::ffi::c_void),
+        ctx: *mut std::ffi::c_void,
+        exc_code: *mut u32,
+        exc_addr: *mut usize,
+    ) -> i32;
+    #[cfg(test)]
+    fn larp_seh_test_read(addr: *mut std::ffi::c_void);
+}
+
+/// Invokes `f` inside the native MSVC C SEH (`__try`/`__except`) trampoline.
+///
+/// # Safety
+/// `f` must not unwind a Rust panic across the C FFI boundary and must not hold
+/// Rust locks or heap-owning guards whose `Drop` is required for soundness if a
+/// hardware exception unwinds out of `f`.
+#[cfg(windows)]
+unsafe fn seh_invoke<T, F: FnOnce() -> T>(f: F) -> Result<T, SehFault> {
+    struct Ctx<T, F> {
+        f: Option<F>,
+        out: Option<T>,
+    }
+    unsafe extern "C" fn trampoline<T, F: FnOnce() -> T>(raw: *mut std::ffi::c_void) {
+        // SAFETY: `raw` points to the live stack `Ctx<T, F>` owned by `seh_invoke`.
+        let ctx = unsafe { &mut *raw.cast::<Ctx<T, F>>() };
+        if let Some(f) = ctx.f.take() {
+            ctx.out = Some(f());
+        }
+    }
+    let mut ctx = Ctx { f: Some(f), out: None };
+    let mut code = 0u32;
+    let mut addr = 0usize;
+    // SAFETY: `trampoline` matches `larp_seh_fn`; `ctx`, `code`, and `addr`
+    // are live stack locations for the duration of the call.
+    let caught = unsafe {
+        larp_seh_call(
+            trampoline::<T, F>,
+            std::ptr::from_mut(&mut ctx).cast(),
+            &mut code,
+            &mut addr,
+        )
+    };
+    if caught != 0 {
+        return Err(SehFault { code, addr });
+    }
+    Ok(ctx.out.expect("seh_invoke trampoline always writes output on normal return"))
+}
+
+/// Guards a raw D3D12 driver PSO creation call with the C SEH trampoline when
+/// `LARP_PIPELINE_SEH` is enabled. On a caught hardware exception, records the
+/// fault in thread-local storage for `pipeline::make` (`warm-bad.txt`), logs a
+/// warning, and returns `Err(E_FAIL)`.
+///
+/// # Safety
+/// Caller must uphold [`seh_invoke`] invariants for `create`.
+unsafe fn guarded_create_pso(
+    kind: &str,
+    name: &str,
+    create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    if !pipeline_seh_enabled() {
+        return create();
+    }
+    #[cfg(windows)]
+    {
+        // SAFETY: caller upholds `seh_invoke` invariants.
+        match unsafe { seh_invoke(create) } {
+            Ok(res) => res,
+            Err(fault) => {
+                record_seh_fault(fault);
+                tracing::warn!(
+                    kind,
+                    blob_name = name,
+                    exception_code = format_args!("{:#010x}", fault.code),
+                    exception_addr = format_args!("{:#x}", fault.addr),
+                    "host pipeline: caught hardware exception in D3D12 driver PSO compiler"
+                );
+                Err(windows::core::Error::new(
+                    windows::Win32::Foundation::E_FAIL,
+                    &format!(
+                        "D3D12 driver PSO compiler hardware exception {:#010x} at {:#x}",
+                        fault.code, fault.addr
+                    ),
+                ))
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (kind, name);
+        create()
+    }
+}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
@@ -710,6 +852,7 @@ impl HostPipeline {
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
+        clear_last_seh_fault();
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
         super::blobs::label(format!("{shaders:?}"));
@@ -954,14 +1097,21 @@ impl HostPipeline {
             let made = super::blobs::pipeline(
                 &name,
                 "compute",
-                // SAFETY: the description points at live data; the cached
-                // blob outlives the call.
-                |cached| unsafe {
-                    host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                |cached| {
+                    let desc = with_cached(&desc, cached, |d, c| d.CachedPSO = c);
+                    // SAFETY: the description points at live data; the cached
+                    // blob outlives the call; closure invokes only the raw COM
+                    // driver call.
+                    unsafe {
+                        guarded_create_pso("compute", &name, || host.device.CreateComputePipelineState(&*desc))
+                    }
                 },
             );
             let pso = match made {
-                Ok(pso) => pso,
+                Ok(pso) => {
+                    clear_last_seh_fault();
+                    pso
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     host.log_messages();
@@ -970,11 +1120,15 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
+            let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
                 pso,
                 root,
+                pso_unk,
+                root_unk,
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -1017,7 +1171,10 @@ impl HostPipeline {
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
             let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
-                Ok(pso) => pso,
+                Ok(pso) => {
+                    clear_last_seh_fault();
+                    pso
+                }
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
                 Err(e) => {
@@ -1028,11 +1185,15 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
+            let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
                 pso,
                 root,
+                pso_unk,
+                root_unk,
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -1105,10 +1266,14 @@ impl HostPipeline {
             super::blobs::pipeline(
                 name,
                 "graphics",
-                // SAFETY: the description points at live data; the cached
-                // blob outlives the call.
-                |cached| unsafe {
-                    host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
+                |cached| {
+                    let desc = with_cached(desc, cached, |d, c| d.CachedPSO = c);
+                    // SAFETY: the description points at live data; the cached
+                    // blob outlives the call; closure invokes only the raw COM
+                    // driver call.
+                    unsafe {
+                        guarded_create_pso("graphics", name, || host.device.CreateGraphicsPipelineState(&*desc))
+                    }
                 },
             )
         };
@@ -1131,6 +1296,7 @@ impl HostPipeline {
         );
         let pso = match made {
             Fallback::Made(pso, with_gs) => {
+                clear_last_seh_fault();
                 if !with_gs {
                     rect_gs = None;
                 }
@@ -1157,11 +1323,15 @@ impl HostPipeline {
             "host pipeline: graphics state"
         );
         let (inputs, input_ranges) = input_layout(g.elements());
+        let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
+        let root_unk = root.cast::<windows::core::IUnknown>().ok();
         Some(HostPipeline {
             compute: false,
             mesh: false,
             pso,
             root,
+            pso_unk,
+            root_unk,
             stages: bound,
             name: format!("{shaders:?}"),
             slots: g.slots(),
@@ -1261,8 +1431,9 @@ fn stream_pipeline<S>(
         name,
         kind,
         |cached| match cached {
-            // SAFETY: the stream holds whole subobjects pointing at live data.
-            None => unsafe { device.CreatePipelineState(&desc) },
+            // SAFETY: the stream holds whole subobjects pointing at live data;
+            // closure invokes only the raw COM driver call.
+            None => unsafe { guarded_create_pso(kind, name, || device.CreatePipelineState(&desc)) },
             Some(_) => {
                 let mut with = Cached {
                     // SAFETY: subobjects of plain data and borrowed
@@ -1275,7 +1446,7 @@ fn stream_pipeline<S>(
                     pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
                 };
                 // SAFETY: as above; the cached blob outlives the call.
-                unsafe { device.CreatePipelineState(&desc) }
+                unsafe { guarded_create_pso(kind, name, || device.CreatePipelineState(&desc)) }
             }
         },
     )
@@ -1744,5 +1915,62 @@ mod quad_mask_tests {
     fn the_default_state_does_not_take_the_quad_mask() {
         // Topology undefined and no depth format: not prewarmed.
         assert!(!GraphicsState::default().takes_quad_mask());
+    }
+}
+
+#[cfg(test)]
+mod seh_tests {
+    use super::*;
+
+    #[test]
+    fn pipeline_seh_env_defaults_on_and_honors_disable_values() {
+        assert!(parse_pipeline_seh(None));
+        assert!(parse_pipeline_seh(Some("")));
+        assert!(parse_pipeline_seh(Some("1")));
+        assert!(parse_pipeline_seh(Some(" 1 ")));
+        assert!(parse_pipeline_seh(Some("on")));
+        assert!(parse_pipeline_seh(Some("true")));
+        assert!(parse_pipeline_seh(Some("yes")));
+        assert!(!parse_pipeline_seh(Some("0")));
+        assert!(!parse_pipeline_seh(Some(" 0 ")));
+        assert!(!parse_pipeline_seh(Some("off")));
+        assert!(!parse_pipeline_seh(Some("OFF")));
+        assert!(!parse_pipeline_seh(Some("false")));
+        assert!(!parse_pipeline_seh(Some("NO")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn seh_trampoline_runs_normal_callback_and_returns_value() {
+        // SAFETY: pure arithmetic, no panics or locks.
+        let value = unsafe { seh_invoke(|| 40u32 + 2) };
+        assert_eq!(value, Ok(42));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn seh_trampoline_recovers_from_controlled_null_deref_av() {
+        const EXCEPTION_ACCESS_VIOLATION: u32 = 0xC000_0005;
+
+        let mut code = 0u32;
+        let mut addr = 0usize;
+        // SAFETY: `larp_seh_test_read(NULL)` triggers a controlled hardware
+        // access violation inside C, caught and unwound by `larp_seh_call`.
+        let caught = unsafe {
+            larp_seh_call(larp_seh_test_read, std::ptr::null_mut(), &mut code, &mut addr)
+        };
+        assert_eq!(caught, 1, "C SEH trampoline must catch NULL dereference AV");
+        assert_eq!(code, EXCEPTION_ACCESS_VIOLATION);
+        assert_ne!(addr, 0, "faulting instruction address must be captured");
+
+        // Also verify the generic `seh_invoke` wrapper and subsequent clean execution.
+        // SAFETY: `larp_seh_test_read` performs only a raw C read, no Rust Drop.
+        let fault = unsafe { seh_invoke(|| larp_seh_test_read(std::ptr::null_mut())) }
+            .expect_err("seh_invoke must surface hardware AV as Err(SehFault)");
+        assert_eq!(fault.code, EXCEPTION_ACCESS_VIOLATION);
+        assert_ne!(fault.addr, 0);
+
+        // SAFETY: pure arithmetic, verifying thread remains healthy post-recovery.
+        assert_eq!(unsafe { seh_invoke(|| 99u32) }, Ok(99));
     }
 }

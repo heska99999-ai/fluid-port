@@ -40,10 +40,10 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::{Acquire, AcqRel, Relaxed}};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, AcqRel, Relaxed, Release}};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -849,6 +849,108 @@ static FLUSH: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 static CREATED_DIRS: OnceLock<RwLock<HashSet<PathBuf>>> = OnceLock::new();
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Queue length at which writer threads are raised to normal priority, and
+/// the low-water mark at which they return below normal (Neo `0005`).
+const RAISE_AT: u64 = 1024;
+const LOWER_AT: u64 = 64;
+
+/// Exit flush timeout bounds for `LARP_NEO_BLOB_FLUSH_S` (default 90 s,
+/// matching Neo `0005`; release fallback when opted out is 2 s).
+const FLUSH_DEFAULT_S: u64 = 90;
+const FLUSH_LEAST_S: u64 = 2;
+const FLUSH_MOST_S: u64 = 600;
+
+/// Set when [`end`] starts draining so writers stay at normal priority until
+/// the last queued blob is persisted.
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// Whether this writer thread is currently at normal priority.
+    static WRITER_RAISED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn writer_keeps_up_switch(value: Option<&str>) -> bool {
+    !value.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+}
+
+fn writer_keeps_up() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = writer_keeps_up_switch(std::env::var("LARP_NEO_BLOB_WRITER").ok().as_deref());
+        if !on {
+            tracing::info!("pipeline blobs: writer priority boost and extended exit flush disabled (LARP_NEO_BLOB_WRITER=0)");
+        }
+        on
+    })
+}
+
+/// Whether a writer runs at normal priority given `queued` entries awaiting
+/// disk, its current `raised` state, and whether the process is `ending`.
+fn wants_normal(queued: u64, raised: bool, ending: bool) -> bool {
+    ending || queued >= RAISE_AT || (raised && queued > LOWER_AT)
+}
+
+/// Adjusts the calling writer thread's priority before each job so compile
+/// workers cannot starve blob writes during warm-up.
+fn writer_pace(queued: u64) {
+    if !writer_keeps_up() {
+        return;
+    }
+    let raised = WRITER_RAISED.get();
+    let want = wants_normal(queued, raised, ENDING.load(Acquire));
+    if want == raised {
+        return;
+    }
+    WRITER_RAISED.set(want);
+    // SAFETY: a plain call on the calling thread's own pseudo handle.
+    unsafe {
+        use windows::Win32::System::Threading::*;
+        let priority = if want { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
+        let _ = SetThreadPriority(GetCurrentThread(), priority);
+    }
+}
+
+/// Parses `LARP_NEO_BLOB_FLUSH_S` into a bounded timeout in seconds.
+fn flush_s(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(FLUSH_DEFAULT_S, |s| s.clamp(FLUSH_LEAST_S, FLUSH_MOST_S))
+}
+
+fn end_wait(queued: u64) -> Duration {
+    if !writer_keeps_up() {
+        return Duration::from_secs(FLUSH_LEAST_S);
+    }
+    ENDING.store(true, Release);
+    let limit = flush_s(std::env::var("LARP_NEO_BLOB_FLUSH_S").ok().as_deref());
+    if queued > 0 {
+        tracing::info!(
+            queued,
+            at_most_s = limit,
+            "pipeline blobs: writing compiled pipelines still queued for the next start (LARP_NEO_BLOB_FLUSH_S)"
+        );
+    }
+    Duration::from_secs(limit)
+}
+
+fn ended(left: u64, waited: Duration) {
+    if !writer_keeps_up() || !ENDING.load(Acquire) {
+        return;
+    }
+    if left > 0 {
+        tracing::warn!(
+            left,
+            waited_s = waited.as_secs(),
+            "pipeline blobs: exit wait ended with queued blobs unwritten; the next start compiles those again"
+        );
+    } else if waited >= Duration::from_millis(100) {
+        tracing::info!(
+            waited_ms = waited.as_millis() as u64,
+            "pipeline blobs: every queued blob written"
+        );
+    }
+}
+
 /// Number of background blob writer threads to run concurrently.
 fn writer_count(logical: usize) -> usize {
     (logical / 4).clamp(2, 4)
@@ -919,6 +1021,7 @@ fn send(job: Job) -> bool {
                         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                     }
                     for job in jobs {
+                        writer_pace(COUNTS.queue.load(Relaxed));
                         match job {
                             Job::Entry { dir, pending, name, blob, replace } => {
                                 write(&dir, &name, &blob, replace);
@@ -1032,11 +1135,14 @@ pub(crate) fn save_soon() {
     send(Job::Created);
 }
 
-/// At the end (`end_title`): waits up to 2 s for the
-/// writer's queue to be written, then says the counts.
+/// At the end (`end_title`): waits up to `LARP_NEO_BLOB_FLUSH_S` (default 90 s,
+/// or 2 s with `LARP_NEO_BLOB_WRITER=0`) for the writers' queue to drain, then
+/// logs the counts.
 pub(crate) fn end() {
+    let began = Instant::now();
+    let limit = end_wait(COUNTS.queue.load(Acquire));
     let (lock, done) = &FLUSH;
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = began + limit;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while COUNTS.queue.load(Acquire) > 0 {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1046,6 +1152,7 @@ pub(crate) fn end() {
         held = done.wait_timeout(held, remaining).unwrap_or_else(|e| e.into_inner()).0;
     }
     drop(held);
+    ended(COUNTS.queue.load(Acquire), began.elapsed());
     say("the end");
 }
 

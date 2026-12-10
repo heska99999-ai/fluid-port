@@ -51,17 +51,70 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
-/// A heap's size, and the largest buffer cut from one (larger ones are
-/// committed, as before).
-const HEAP: u64 = 128 << 20;
+/// Default heap size (Upload / ReadBack / Shared, and Card on > 12 GiB cards),
+/// compact Card heap size (<= 12 GiB cards), and the largest buffer cut from a
+/// heap (larger ones are committed, as before).
+const DEFAULT_HEAP: u64 = 128 << 20;
+const COMPACT_CARD_HEAP: u64 = 64 << 20;
+const CARD_HEAP_MIN_MB: u64 = 16;
+const CARD_HEAP_MAX_MB: u64 = 256;
 const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
+/// Cooldown before retrying `CreateHeap` after a transient OOM refusal (`#4620`).
+const REFUSED_COOLDOWN: Duration = Duration::from_secs(2);
+/// How long an empty spare `Kind::Card` heap may sit idle while VRAM exceeds
+/// target before `trim_idle_card_spare` releases it (`[VODKA V5]`).
+const IDLE_CARD_SPARE: Duration = Duration::from_secs(5);
+
+/// Resolves the `Kind::Card` pooled heap size from `LARP_CARD_HEAP_MB` and the
+/// effective VRAM budget (`#5100`). Defaults to 64 MiB on `<= 12 GiB` cards and
+/// 128 MiB above; explicit values are clamped to `16..=256 MiB`.
+fn resolve_card_heap_size(env: Option<&str>, budget: Option<u64>) -> u64 {
+    if let Some(mb) = env.and_then(|s| s.trim().parse::<u64>().ok()).filter(|&mb| mb > 0) {
+        return mb.clamp(CARD_HEAP_MIN_MB, CARD_HEAP_MAX_MB) << 20;
+    }
+    if budget.is_some_and(crate::cardmem::is_compact_budget) {
+        COMPACT_CARD_HEAP
+    } else {
+        DEFAULT_HEAP
+    }
+}
+
+/// Heap size in bytes for `kind` (`#5100` `LARP_CARD_HEAP_MB` for `Kind::Card`).
+fn heap_size_for(kind: Kind) -> u64 {
+    if kind != Kind::Card {
+        return DEFAULT_HEAP;
+    }
+    static ENV: std::sync::LazyLock<Option<u64>> = std::sync::LazyLock::new(|| {
+        std::env::var("LARP_CARD_HEAP_MB")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&mb| mb > 0)
+            .map(|mb| mb.clamp(CARD_HEAP_MIN_MB, CARD_HEAP_MAX_MB) << 20)
+    });
+    if let Some(size) = *ENV {
+        return size;
+    }
+    static BY_BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if let Some(&size) = BY_BUDGET.get() {
+        return size;
+    }
+    match crate::cardmem::figures() {
+        Some(f) => *BY_BUDGET.get_or_init(|| {
+            let size = resolve_card_heap_size(None, Some(f.budget));
+            tracing::info!(card_heap_mb = size >> 20, budget_mb = f.budget >> 20, "heaps: card pool heap size");
+            size
+        }),
+        None => DEFAULT_HEAP,
+    }
+}
 
 /// Where a buffer's memory is and how it is reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -87,33 +140,86 @@ impl Kind {
 
 struct Heap {
     heap: ID3D12Heap,
+    /// Total size of this heap in bytes (`DEFAULT_HEAP` or `LARP_CARD_HEAP_MB`).
+    size: u64,
     /// Free pieces: offset to length, none touching another.
     free: BTreeMap<u64, u64>,
     /// Their bytes.
     free_bytes: u64,
+    /// When this heap became completely empty as a kept spare (`[VODKA V5]`).
+    empty_since: Option<Instant>,
 }
 
 impl Heap {
     fn empty(&self) -> bool {
-        self.free_bytes == HEAP
+        self.free_bytes == self.size
     }
+}
+
+/// Transient OOM refusal state for a [`Pool`] (`#4620`): avoids permanently
+/// latching `refused = true` after a momentary VRAM spike.
+#[derive(Default)]
+struct RefusalState {
+    until: Option<Instant>,
+    said: bool,
+    pending_recovery: bool,
+}
+
+impl RefusalState {
+    const fn new() -> Self {
+        Self { until: None, said: false, pending_recovery: false }
+    }
+
+    fn is_active(&self, now: Instant) -> bool {
+        self.until.is_some_and(|u| now < u)
+    }
+
+    /// Records a `CreateHeap` refusal and returns `true` the first time so the
+    /// caller can emit a one-time warning.
+    fn note_refused(&mut self, now: Instant) -> bool {
+        self.until = Some(now + REFUSED_COOLDOWN);
+        self.pending_recovery = true;
+        let first = !self.said;
+        self.said = true;
+        first
+    }
+
+    /// Clears the cooldown early when a heap of this kind is freed.
+    fn clear_cooldown(&mut self) {
+        self.until = None;
+    }
+
+    /// Marks `CreateHeap` healthy again; returns `true` once after a prior
+    /// refusal so the caller can log recovery.
+    fn note_recovered(&mut self) -> bool {
+        self.until = None;
+        std::mem::replace(&mut self.pending_recovery, false)
+    }
+}
+
+/// Whether an empty spare card heap has been idle long enough under VRAM
+/// pressure to be released (`[VODKA V5]`).
+fn should_trim_idle(empty: bool, empty_since: Option<Instant>, now: Instant, over_target: bool) -> bool {
+    over_target
+        && empty
+        && empty_since.is_some_and(|since| now.saturating_duration_since(since) >= IDLE_CARD_SPARE)
 }
 
 #[derive(Default)]
 struct Pool {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap>>,
-    /// Said once: no more heaps of this kind can be made.
-    refused: bool,
+    /// Cooldown backoff after a transient `CreateHeap` OOM refusal (`#4620`).
+    refusal: RefusalState,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
 static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
+    Pool { heaps: Vec::new(), refusal: RefusalState::new() },
+    Pool { heaps: Vec::new(), refusal: RefusalState::new() },
+    Pool { heaps: Vec::new(), refusal: RefusalState::new() },
+    Pool { heaps: Vec::new(), refusal: RefusalState::new() },
 ]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
@@ -126,9 +232,10 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 
 /// A heap of `kind` made: the driver call, counted and noted; `None` (and the kind committed from
 /// then on) where the host refuses.
-fn create(device: &ID3D12Device, kind: Kind) -> Option<ID3D12Heap> {
+fn create(device: &ID3D12Device, kind: Kind) -> Option<(ID3D12Heap, u64)> {
+    let heap_size = heap_size_for(kind);
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: heap_size,
         Properties: match kind {
             Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -149,21 +256,24 @@ fn create(device: &ID3D12Device, kind: Kind) -> Option<ID3D12Heap> {
     let Some(heap) = made.ok().and(heap) else {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
-        if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+        if pool.refusal.note_refused(Instant::now()) {
+            tracing::warn!(
+                kind = kind as usize,
+                retry_secs = REFUSED_COOLDOWN.as_secs(),
+                "no heap for placed buffers: falling back to committed buffers temporarily and retrying after cooldown (said once)"
+            );
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::made::at("heap of placed buffers", heap_size);
+    crate::hostmem::heap_of_pieces(kind.place(), heap_size);
     crate::residency::set_heap(
         device,
         &heap,
         if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
-    Some(heap)
+    Some((heap, heap_size))
 }
 
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
@@ -202,20 +312,29 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
                 h.free.insert(at + len, n - len);
             }
             h.free_bytes -= len;
+            h.empty_since = None;
             return Some((h.heap.clone(), i, at));
         }
-        if pool.refused {
+        if pool.refusal.is_active(Instant::now()) {
             return None;
         }
     }
-    let heap = create(device, kind)?;
-    let mut free = BTreeMap::new();
-    if HEAP > len {
-        free.insert(len, HEAP - len);
+    let (heap, heap_size) = create(device, kind)?;
+    if len > heap_size {
+        crate::hostmem::heap_of_pieces_gone(kind.place(), heap_size);
+        drop(heap);
+        return None;
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
+    let mut free = BTreeMap::new();
+    if heap_size > len {
+        free.insert(len, heap_size - len);
+    }
+    let made = Heap { heap: heap.clone(), size: heap_size, free, free_bytes: heap_size - len, empty_since: None };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
+    if pool.refusal.note_recovered() {
+        tracing::info!(kind = kind as usize, "heaps: pooled heap creation recovered after transient refusal");
+    }
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
             pool.heaps[i] = Some(made);
@@ -233,10 +352,10 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
 /// starts (in the thread that makes it, before any scene).
 pub(crate) fn prereserve(device: &ID3D12Device) {
     for _ in 0..crate::perf_flags::upload_prereserve() {
-        let Some(heap) = create(device, Kind::Upload) else { return };
+        let Some((heap, heap_size)) = create(device, Kind::Upload) else { return };
         let mut free = BTreeMap::new();
-        free.insert(0, HEAP);
-        install(Heap { heap, free, free_bytes: HEAP });
+        free.insert(0, heap_size);
+        install(Heap { heap, size: heap_size, free, free_bytes: heap_size, empty_since: Some(Instant::now()) });
     }
 }
 
@@ -284,8 +403,16 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         // `LARP_UPLOAD_PRERESERVE`: the floor of upload heaps that live is not released.
         let floor = kind == Kind::Upload as usize
             && pool.heaps.iter().flatten().count() <= crate::perf_flags::upload_prereserve();
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() && !floor {
-            pool.heaps[heap].take()
+        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) {
+            if other_empty() && !floor {
+                pool.refusal.clear_cooldown();
+                pool.heaps[heap].take()
+            } else {
+                if let Some(h) = pool.heaps[heap].as_mut() {
+                    h.empty_since = Some(Instant::now());
+                }
+                None
+            }
         } else {
             None
         }
@@ -293,9 +420,79 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+        crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
+    }
+}
+
+/// Releases any empty spare `Kind::Card` heap that has sat idle for at least
+/// [`IDLE_CARD_SPARE`] while local VRAM usage exceeds the card target
+/// (`[VODKA V5]`), and trims any idle empty `ownedslab` heap.
+///
+/// Must be called outside [`POOLS`] (and outside `SPARSE`) so querying
+/// `cardmem::figures()` and dropping the `ID3D12Heap` never contend on locks.
+pub(crate) fn trim_idle_card_spare() -> usize {
+    let _ = crate::ownedslab::trim_idle();
+    let Some(figures) = crate::cardmem::figures() else {
+        return 0;
+    };
+    let over_target = figures.used > figures.target();
+    if !over_target {
+        return 0;
+    }
+    let now = Instant::now();
+    let released: Vec<Heap> = {
+        let mut pools = pools();
+        let pool = &mut pools[Kind::Card as usize];
+        let mut out = Vec::new();
+        for slot in &mut pool.heaps {
+            if slot
+                .as_ref()
+                .is_some_and(|h| should_trim_idle(h.empty(), h.empty_since, now, over_target))
+                && let Some(h) = slot.take()
+            {
+                out.push(h);
+            }
+        }
+        if !out.is_empty() {
+            pool.refusal.clear_cooldown();
+        }
+        out
+    };
+    let count = released.len();
+    let mut freed_bytes = 0u64;
+    for h in released {
+        freed_bytes += h.size;
+        crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Card, h.size);
+        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        drop(h);
+    }
+    if count > 0 {
+        tracing::debug!(
+            trimmed = count,
+            freed_mb = freed_bytes >> 20,
+            "heaps: trimmed idle card spare heap(s) under VRAM pressure"
+        );
+    }
+    count
+}
+
+/// Refreshes residency priority and synchronously repromotes all live
+/// `Kind::Card` heaps back into local VRAM after a transient WDDM pressure
+/// event (`#4684`).
+pub(crate) fn repromote_card_heaps(device: &ID3D12Device) {
+    let card_heaps: Vec<ID3D12Heap> = {
+        let pools = pools();
+        pools[Kind::Card as usize]
+            .heaps
+            .iter()
+            .flatten()
+            .map(|h| h.heap.clone())
+            .collect()
+    };
+    if crate::residency::repromote_heaps(device, &card_heaps, crate::residency::Priority::Critical) {
+        tracing::debug!(heaps = card_heaps.len(), "heaps: repromoted card buffer heaps to local VRAM after pressure");
     }
 }
 
@@ -375,7 +572,7 @@ pub(crate) fn buffer(
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
     let len = size.max(1).next_multiple_of(STEP);
-    if len > MOST {
+    if len > MOST.min(heap_size_for(kind)) {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
@@ -478,7 +675,7 @@ impl Drop for Tiles {
 /// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
 pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
-    if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
+    if len == 0 || !len.is_multiple_of(STEP) || len > MOST.min(heap_size_for(kind)) {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
@@ -497,4 +694,74 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::{
+        COMPACT_CARD_HEAP, DEFAULT_HEAP, IDLE_CARD_SPARE, REFUSED_COOLDOWN, RefusalState,
+        resolve_card_heap_size, should_trim_idle,
+    };
+
+    #[test]
+    fn refusal_backoff_retries_after_cooldown_and_recovers() {
+        let mut state = RefusalState::new();
+        let t0 = Instant::now();
+        assert!(!state.is_active(t0));
+
+        // First refusal warns once and blocks retries during cooldown.
+        assert!(state.note_refused(t0));
+        assert!(state.is_active(t0));
+        assert!(state.is_active(t0 + REFUSED_COOLDOWN - Duration::from_millis(1)));
+
+        // Cooldown expires -> retry allowed.
+        assert!(!state.is_active(t0 + REFUSED_COOLDOWN));
+
+        // Second refusal does not repeat warning.
+        assert!(!state.note_refused(t0 + REFUSED_COOLDOWN));
+        assert!(state.is_active(t0 + REFUSED_COOLDOWN + Duration::from_millis(500)));
+
+        // Freeing a heap clears cooldown immediately.
+        state.clear_cooldown();
+        assert!(!state.is_active(t0 + REFUSED_COOLDOWN + Duration::from_millis(500)));
+
+        // Successful CreateHeap logs recovery once.
+        assert!(state.note_recovered());
+        assert!(!state.note_recovered());
+    }
+
+    #[test]
+    fn idle_card_spare_trim_requires_empty_duration_and_vram_pressure() {
+        let t0 = Instant::now();
+        let ready = t0 + IDLE_CARD_SPARE;
+
+        assert!(!should_trim_idle(false, Some(t0), ready, true));
+        assert!(!should_trim_idle(true, None, ready, true));
+        assert!(!should_trim_idle(true, Some(t0), ready, false));
+        assert!(!should_trim_idle(true, Some(t0), ready - Duration::from_millis(1), true));
+        assert!(should_trim_idle(true, Some(t0), ready, true));
+    }
+
+    #[test]
+    fn card_heap_size_defaults_to_64mb_on_12gb_and_respects_env_clamp() {
+        let mb = |n: u64| n << 20;
+        // 8/10/12 GB VRAM budgets -> 64 MiB default card heap
+        assert_eq!(resolve_card_heap_size(None, Some(mb(7_100))), COMPACT_CARD_HEAP);
+        assert_eq!(resolve_card_heap_size(None, Some(mb(10_700))), COMPACT_CARD_HEAP);
+        assert_eq!(resolve_card_heap_size(None, Some(12 << 30)), COMPACT_CARD_HEAP);
+        // 16 GB+ or unknown -> 128 MiB default card heap
+        assert_eq!(resolve_card_heap_size(None, Some((12 << 30) + 1)), DEFAULT_HEAP);
+        assert_eq!(resolve_card_heap_size(None, Some(mb(14_800))), DEFAULT_HEAP);
+        assert_eq!(resolve_card_heap_size(None, None), DEFAULT_HEAP);
+        // Explicit LARP_CARD_HEAP_MB overrides budget and clamps to 16..=256 MiB
+        assert_eq!(resolve_card_heap_size(Some("32"), Some(mb(14_800))), mb(32));
+        assert_eq!(resolve_card_heap_size(Some(" 96 "), Some(mb(10_700))), mb(96));
+        assert_eq!(resolve_card_heap_size(Some("4"), Some(mb(10_700))), mb(16));
+        assert_eq!(resolve_card_heap_size(Some("512"), Some(mb(10_700))), mb(256));
+        // Invalid or zero falls back to budget default
+        assert_eq!(resolve_card_heap_size(Some("0"), Some(mb(10_700))), COMPACT_CARD_HEAP);
+        assert_eq!(resolve_card_heap_size(Some("bad"), Some(mb(14_800))), DEFAULT_HEAP);
+    }
 }

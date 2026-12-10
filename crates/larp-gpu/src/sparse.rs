@@ -182,6 +182,13 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
 /// Whether [`send`] has work: set under [`SPARSE`]'s lock, read without it.
 static PENDING: AtomicBool = AtomicBool::new(false);
 
+/// Last timestamp (in `host::now_us()` microseconds) when periodic VRAM heap
+/// maintenance (`trim_idle_card_spare` + `#4684` auto-repromotion) ran.
+static LAST_MAINT_US: AtomicU64 = AtomicU64::new(0);
+
+/// Interval between periodic VRAM heap maintenance checks (1 second).
+const MAINT_INTERVAL_US: u64 = 1_000_000;
+
 /// The device's tiled resources tier, asked once (-1: not yet).
 static TIER: AtomicI32 = AtomicI32::new(-1);
 
@@ -469,11 +476,42 @@ struct Op {
     heap: Option<(ID3D12Heap, u32)>,
 }
 
+/// Periodic 1 Hz VRAM maintenance driven from [`send`] (outside `SPARSE`,
+/// `POOLS`, and `poolheap::STATE` locks):
+/// - `[VODKA V5]`: trims idle empty `Kind::Card` spare heaps when VRAM exceeds
+///   the card target.
+/// - `#4684`: auto-repromotes demoted alias-pool and card-buffer heaps back to
+///   local VRAM once VRAM usage recovers with headroom after a pressure spike.
+fn maintain_card_heaps(host: &crate::host::Host) {
+    let now = crate::host::now_us();
+    let prev = LAST_MAINT_US.load(Ordering::Relaxed);
+    if now.saturating_sub(prev) < MAINT_INTERVAL_US {
+        return;
+    }
+    if LAST_MAINT_US
+        .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let Some(figures) = crate::cardmem::figures() else {
+        return;
+    };
+    if figures.used > figures.target() {
+        crate::heaps::trim_idle_card_spare();
+    }
+    if crate::residency::repromote_due(figures.used, figures.budget) {
+        crate::poolheap::repromote_heaps(&host.device);
+        crate::heaps::repromote_card_heaps(&host.device);
+    }
+}
+
 /// The buffers' queue operations, ahead of the lists of the submission being prepared
 /// (`Host::submit`, under the submission lock): every taken chunk mapped; every chunk idle for
 /// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
+    maintain_card_heaps(host);
     if !PENDING.load(Ordering::Acquire) {
         return;
     }

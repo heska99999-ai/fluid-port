@@ -48,7 +48,8 @@
 //! `LARP_STREAMED_FINAL_CHECK=1` checks the title's statement
 //! (`crate::finals`).
 
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering, fence};
 
 use crate::finals::{Class, Ended};
 
@@ -71,22 +72,83 @@ impl Windows {
     }
 }
 
+/// Seqlock-synchronized pager window tuple (`#5538`): writers serialize on
+/// `writer` and bracket payload stores with an odd/even sequence counter so
+/// lock-free readers (`windows` / `alias`) never observe a torn `(cpu, size, gpu)`
+/// combination.
+struct WindowSlot {
+    /// Even when quiescent, odd while a writer is updating the three words.
+    seq: AtomicUsize,
+    cpu: AtomicUsize,
+    size: AtomicUsize,
+    gpu: AtomicUsize,
+    writer: Mutex<()>,
+}
+
+impl WindowSlot {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicUsize::new(0),
+            cpu: AtomicUsize::new(0),
+            size: AtomicUsize::new(0),
+            gpu: AtomicUsize::new(0),
+            writer: Mutex::new(()),
+        }
+    }
+
+    fn load(&self) -> Option<Windows> {
+        loop {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let cpu = self.cpu.load(Ordering::Relaxed);
+            let size = self.size.load(Ordering::Relaxed);
+            let gpu = self.gpu.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Acquire);
+            if s1 == s2 {
+                return (size != 0).then_some(Windows { cpu, size, gpu });
+            }
+        }
+    }
+
+    /// Publishes `w` if it differs from the current tuple; returns `true` when
+    /// updated.
+    fn store(&self, w: Windows) -> bool {
+        let _guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if self.size.load(Ordering::Relaxed) == w.size
+            && self.cpu.load(Ordering::Relaxed) == w.cpu
+            && self.gpu.load(Ordering::Relaxed) == w.gpu
+        {
+            return false;
+        }
+        let seq = self.seq.load(Ordering::Relaxed);
+        // Mark write-in-progress (odd) before modifying payload words.
+        self.seq.store(seq.wrapping_add(1), Ordering::Release);
+        fence(Ordering::Release);
+        self.cpu.store(w.cpu, Ordering::Relaxed);
+        self.gpu.store(w.gpu, Ordering::Relaxed);
+        self.size.store(w.size, Ordering::Relaxed);
+        // Publish completed tuple (even) with Release ordering.
+        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+        true
+    }
+}
+
 /// The windows last told ([`placed`], [`released`]): our own writes into
 /// window A are found in the registry through them.
-static WINDOWS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+static WINDOWS: WindowSlot = WindowSlot::new();
 
 fn windows() -> Option<Windows> {
-    let w = Windows { cpu: WINDOWS[0].load(Relaxed), size: WINDOWS[1].load(Relaxed), gpu: WINDOWS[2].load(Relaxed) };
-    (w.size != 0).then_some(w)
+    WINDOWS.load()
 }
 
 fn note_windows(w: Windows) {
-    if WINDOWS[1].load(Relaxed) == w.size && WINDOWS[0].load(Relaxed) == w.cpu && WINDOWS[2].load(Relaxed) == w.gpu {
+    if !WINDOWS.store(w) {
         return;
     }
-    WINDOWS[0].store(w.cpu, Relaxed);
-    WINDOWS[2].store(w.gpu, Relaxed);
-    WINDOWS[1].store(w.size, Relaxed);
     tracing::debug!(
         cpu = format_args!("{:#x}", w.cpu),
         gpu = format_args!("{:#x}", w.gpu),
@@ -131,7 +193,7 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
     let _zone = larp_tracy::zone_fine!("streamed: chunks placed");
     note_windows(windows);
     #[cfg(feature = "diagnostics")]
-    TOLD[0].fetch_add(1, Relaxed);
+    TOLD[0].fetch_add(1, Ordering::Relaxed);
     let chunks: Vec<(usize, usize)> = chunks.iter().copied().filter(|&(title, size)| title != 0 && size != 0).collect();
     // In window A, where the title's memory is.
     let given = crate::mips::placed_pages(&chunks);
@@ -212,7 +274,7 @@ pub fn released(windows: Windows, title: usize, size: usize, how: Release) {
     crate::texevents::released(windows.bound(title), size.max(1));
     note_windows(windows);
     #[cfg(feature = "diagnostics")]
-    TOLD[1].fetch_add(1, Relaxed);
+    TOLD[1].fetch_add(1, Ordering::Relaxed);
     let start = windows.bound(title);
     crate::finals::end(
         start,
@@ -230,7 +292,7 @@ pub(crate) fn report(frames: f64) {
     use crate::finals::Reader;
     use crate::finals::counts::*;
     let c = take(Class::Streamed);
-    let told: [u64; 2] = std::array::from_fn(|i| TOLD[i].swap(0, Relaxed));
+    let told: [u64; 2] = std::array::from_fn(|i| TOLD[i].swap(0, Ordering::Relaxed));
     let per = |i: usize| c[i] as f64 / frames;
     let mb = |i: usize| c[i] as f64 / 1e6 / frames;
     let (now, now_bytes) = now(Class::Streamed);
@@ -291,5 +353,69 @@ pub(crate) fn report(frames: f64) {
             ever(Class::Streamed, EVER_CHANGED),
             ever(Class::Streamed, EVER_UNREADABLE),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn window_slot_never_exposes_torn_tuples_under_concurrent_updates() {
+        let slot = Arc::new(WindowSlot::new());
+        assert_eq!(slot.load(), None);
+
+        let initial = Windows { cpu: 0x1000_0000, size: 0x1000, gpu: 0x5000_0000 };
+        assert!(slot.store(initial));
+        assert!(!slot.store(initial), "unchanged tuple must be a no-op");
+        assert_eq!(slot.load(), Some(initial));
+
+        let done = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let slot = Arc::clone(&slot);
+            let done = Arc::clone(&done);
+            readers.push(std::thread::spawn(move || {
+                let mut reads = 0usize;
+                while !done.load(Ordering::Acquire) {
+                    if let Some(w) = slot.load() {
+                        assert_eq!(w.gpu, w.cpu + 0x4000_0000, "torn gpu vs cpu: {w:?}");
+                        assert_eq!(
+                            w.size,
+                            ((w.cpu >> 12) & 0xffff) + 0x1000,
+                            "torn size vs cpu: {w:?}"
+                        );
+                        reads += 1;
+                    }
+                }
+                reads
+            }));
+        }
+
+        let mut writers = Vec::new();
+        for tid in 0..2usize {
+            let slot = Arc::clone(&slot);
+            writers.push(std::thread::spawn(move || {
+                for step in 1..=25_000usize {
+                    let tag = (tid << 14) | (step & 0x3fff);
+                    let cpu = 0x1000_0000 + (tag << 12);
+                    let size = (tag & 0xffff) + 0x1000;
+                    let gpu = cpu + 0x4000_0000;
+                    slot.store(Windows { cpu, size, gpu });
+                }
+            }));
+        }
+
+        for w in writers {
+            w.join().unwrap();
+        }
+        done.store(true, Ordering::Release);
+        let total_reads: usize = readers.into_iter().map(|r| r.join().unwrap()).sum();
+        assert!(total_reads > 0);
+        let final_w = slot.load().expect("non-empty window");
+        assert_eq!(final_w.gpu, final_w.cpu + 0x4000_0000);
+        assert_eq!(final_w.size, ((final_w.cpu >> 12) & 0xffff) + 0x1000);
     }
 }

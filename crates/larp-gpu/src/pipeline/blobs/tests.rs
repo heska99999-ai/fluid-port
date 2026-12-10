@@ -680,3 +680,33 @@ fn failed_rename_removes_temp_file() {
         );
     }
 }
+
+#[test]
+fn writer_is_raised_for_a_long_queue_and_lowered_once_short() {
+    assert!(!wants_normal(0, false, false));
+    assert!(!wants_normal(RAISE_AT - 1, false, false), "below normal until the queue is long");
+    assert!(wants_normal(RAISE_AT, false, false));
+    assert!(wants_normal(LOWER_AT + 1, true, false), "stays raised down to the lower mark");
+    assert!(!wants_normal(LOWER_AT, true, false));
+    assert!(wants_normal(0, false, true), "normal to the last job at the end");
+}
+
+#[test]
+fn flush_limit_is_a_bounded_number_of_seconds() {
+    assert_eq!(flush_s(None), FLUSH_DEFAULT_S);
+    assert_eq!(flush_s(Some("")), FLUSH_DEFAULT_S);
+    assert_eq!(flush_s(Some("soon")), FLUSH_DEFAULT_S);
+    assert_eq!(flush_s(Some(" 30 ")), 30);
+    assert_eq!(flush_s(Some("0")), FLUSH_LEAST_S, "never under the release's own 2 s");
+    assert_eq!(flush_s(Some("99999")), FLUSH_MOST_S);
+}
+
+#[test]
+fn blob_writer_keeps_up_switch_defaults_on_and_respects_opt_out() {
+    assert!(writer_keeps_up_switch(None));
+    assert!(writer_keeps_up_switch(Some("")));
+    assert!(writer_keeps_up_switch(Some("1")));
+    assert!(!writer_keeps_up_switch(Some("0")));
+    assert!(!writer_keeps_up_switch(Some(" 0 ")));
+    assert!(!writer_keeps_up_switch(Some("OFF")));
+}

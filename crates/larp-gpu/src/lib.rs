@@ -74,7 +74,9 @@ mod copystat;
 pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
+mod drivercache;
 mod draw;
+pub(crate) mod heappass;
 mod perf_flags;
 mod stageprof;
 pub mod dxgi;
@@ -122,6 +124,7 @@ mod nullviews;
 #[cfg(feature = "diagnostics")]
 mod skinstat;
 pub mod signature;
+pub(crate) mod texearly;
 pub mod texevents;
 #[cfg(feature = "diagnostics")]
 mod pickwatch;

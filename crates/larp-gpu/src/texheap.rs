@@ -40,12 +40,22 @@
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Device, ID3D12Resource,
+};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
 use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
-    fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
+    fn larp_d3d12ma_create(
+        device: *mut c_void,
+        adapter: *mut c_void,
+        block: u64,
+        pack: i32,
+        rt_priority: u32,
+        uav_priority: u32,
+        heaps: *mut *mut c_void,
+    ) -> HRESULT;
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -59,14 +69,74 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_heap_of(texture: *mut c_void) -> u64;
+    fn larp_d3d12ma_heap_used(heaps: *mut c_void, heap: u64) -> u64;
+    fn larp_d3d12ma_repromote_rt_heaps(heaps: *mut c_void, device: *mut c_void) -> u32;
+    #[cfg(test)]
+    fn larp_d3d12ma_selftest_heap_table() -> i32;
 }
 
-/// The size of a heap of the pools': textures of up to this are cut from
-/// such heaps (the allocator's own default size for its heaps).
+/// Top-tier heap block sizes: 64 MiB on 16+ GB GPUs, 32 MiB compact mode on
+/// <= 12 GB GPUs under `LARP_TEXHEAP_PACK` (with size-segregated 8/16/32 MiB
+/// sub-pools and TLSF best-fit packing).
 pub(crate) const BLOCK: u64 = 64 << 20;
+const BLOCK_COMPACT: u64 = 32 << 20;
+
+/// Parses `LARP_TEXHEAP_PACK`. Default ON; `0`/`off`/`false`/`no` disables.
+fn parse_pack_on(value: Option<&str>) -> bool {
+    let Some(v) = value.map(str::trim) else {
+        return true;
+    };
+    !(v == "0"
+        || v.eq_ignore_ascii_case("off")
+        || v.eq_ignore_ascii_case("false")
+        || v.eq_ignore_ascii_case("no"))
+}
+
+fn pack_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_pack_on(std::env::var("LARP_TEXHEAP_PACK").ok().as_deref());
+        tracing::info!(
+            on,
+            "placed textures: size-segregated best-fit heap packing (LARP_TEXHEAP_PACK, default on; 0/off disables)"
+        );
+        on
+    })
+}
+
+/// Selects the top-tier heap block size: honors bounded `LARP_TEX_BLOCK_MB`
+/// (`8..=256` MiB), otherwise chooses 32 MiB when `pack && compact_budget`
+/// (<= 12 GB GPUs) and 64 MiB otherwise.
+fn select_block_size(override_mb: Option<&str>, pack: bool, compact_budget: bool) -> u64 {
+    if let Some(raw) = override_mb
+        && let Ok(mb) = raw.trim().parse::<u64>()
+        && (8..=256).contains(&mb)
+    {
+        return mb << 20;
+    }
+    if pack && compact_budget { BLOCK_COMPACT } else { BLOCK }
+}
+
+/// Selects WDDM residency priorities for D3D12MA RT/DS pool `[1]` (plus
+/// dedicated RT/DS heaps) and dedicated UAV texture heaps (`0` leaves WDDM
+/// default `NORMAL`).
+const fn texheap_priorities(residency_on: bool) -> (u32, u32) {
+    if residency_on {
+        (
+            crate::residency::Priority::Critical.raw().0 as u32,
+            crate::residency::Priority::Elevated.raw().0 as u32,
+        )
+    } else {
+        (0, 0)
+    }
+}
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
-struct Allocator(*mut c_void);
+struct Allocator {
+    raw: *mut c_void,
+    block: u64,
+}
 // SAFETY: D3D12 Memory Allocator's allocator is made for use from any
 // thread (its own locks).
 unsafe impl Send for Allocator {}
@@ -76,6 +146,16 @@ unsafe impl Sync for Allocator {}
 static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
+    if let Some(a) = ALLOCATOR.get() {
+        return a.as_ref();
+    }
+    // Query budget before entering `OnceLock::get_or_init` to avoid any re-entrancy
+    // through `cardmem::look() -> texheap::bytes()`.
+    let pack = pack_on();
+    let override_mb = std::env::var("LARP_TEX_BLOCK_MB").ok();
+    let compact = if pack { crate::cardmem::compact_texheap_budget(host) } else { false };
+    let block = select_block_size(override_mb.as_deref(), pack, compact);
+    let (rt_priority, uav_priority) = texheap_priorities(crate::residency::enabled());
     ALLOCATOR
         .get_or_init(|| {
             // SAFETY: plain queries and object creation; the allocator
@@ -85,17 +165,35 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
-                    Ok(Allocator(allocator))
+                    larp_d3d12ma_create(
+                        host.device.as_raw(),
+                        adapter.as_raw(),
+                        block,
+                        pack.into(),
+                        rt_priority,
+                        uav_priority,
+                        &mut allocator,
+                    )
+                    .ok()?;
+                    Ok(Allocator { raw: allocator, block })
                 })()
             };
             match made {
                 Ok(allocator) => {
-                    tracing::info!(
-                        "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
-                         layer's pools, a heap made while the card's budget allows",
-                        BLOCK >> 20
-                    );
+                    if pack {
+                        tracing::info!(
+                            "placed textures: host textures cut from D3D12 Memory Allocator's size-segregated \
+                             best-fit pools (top block {} MiB, compact={compact}), a heap made while the card's \
+                             budget allows",
+                            block >> 20
+                        );
+                    } else {
+                        tracing::info!(
+                            "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
+                             layer's pools, a heap made while the card's budget allows",
+                            block >> 20
+                        );
+                    }
                     Some(allocator)
                 }
                 Err(e) => {
@@ -120,12 +218,12 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
+    let grow = crate::cardmem::may_grow(allocator.block);
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
         larp_d3d12ma_texture(
-            allocator.0,
+            allocator.raw,
             host.device.as_raw(),
             desc,
             state.0,
@@ -172,8 +270,53 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
     let (mut heaps, mut taken) = (0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
-    unsafe { larp_d3d12ma_bytes(allocator.0, &mut heaps, &mut taken) };
+    unsafe { larp_d3d12ma_bytes(allocator.raw, &mut heaps, &mut taken) };
     Some([heaps, taken])
+}
+
+/// The active top-tier block size of the pools, or [`BLOCK`] before init.
+pub(crate) fn block_size() -> u64 {
+    ALLOCATOR.get().and_then(Option::as_ref).map_or(BLOCK, |a| a.block)
+}
+
+/// The D3D12MA heap identifier of `texture` (non-zero `ID3D12Heap*` address),
+/// or `None` if `texture` was not placed through this allocator.
+pub(crate) fn heap_of(texture: &ID3D12Resource) -> Option<u64> {
+    // SAFETY: `texture` is a live D3D12 resource pointer.
+    let id = unsafe { larp_d3d12ma_heap_of(texture.as_raw()) };
+    (id != 0).then_some(id)
+}
+
+/// Total live allocation bytes currently placed in `heap`, or `0` if the
+/// allocator is not initialized or `heap` has no tracked live allocations.
+pub(crate) fn heap_used(heap: u64) -> u64 {
+    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else {
+        return 0;
+    };
+    // SAFETY: the allocator is live for the run.
+    unsafe { larp_d3d12ma_heap_used(allocator.raw, heap) }
+}
+
+/// Refreshes WDDM residency priority and synchronously repromotes all live
+/// RT/DS D3D12MA heaps back into local VRAM after a transient pressure event
+/// (`#4684`). Returns the number of heaps repromoted.
+pub(crate) fn repromote_rt_heaps(device: &ID3D12Device) -> u32 {
+    if !crate::residency::repromote_enabled() {
+        return 0;
+    }
+    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else {
+        return 0;
+    };
+    // SAFETY: `allocator` and `device` are live; `shim.cpp` balances
+    // `MakeResident`/`Evict` and releases temporary `ID3D12Heap` COM refs.
+    let moved = unsafe { larp_d3d12ma_repromote_rt_heaps(allocator.raw, device.as_raw()) };
+    if moved > 0 {
+        tracing::debug!(
+            heaps = moved,
+            "placed textures: repromoted D3D12MA RT/DS heaps to local VRAM after pressure"
+        );
+    }
+    moved
 }
 
 /// The pools' heaps, their count and bytes, and the bytes of all the
@@ -184,8 +327,59 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
     let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe {
-        larp_d3d12ma_blocks(allocator.0, &mut count, &mut pooled);
-        larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
+        larp_d3d12ma_blocks(allocator.raw, &mut count, &mut pooled);
+        larp_d3d12ma_bytes(allocator.raw, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BLOCK, BLOCK_COMPACT, larp_d3d12ma_selftest_heap_table, parse_pack_on, select_block_size,
+        texheap_priorities,
+    };
+    use crate::residency::Priority;
+
+    #[test]
+    fn texheap_pack_defaults_on_and_parses_kill_switches() {
+        assert!(parse_pack_on(None));
+        assert!(parse_pack_on(Some("")));
+        assert!(parse_pack_on(Some("1")));
+        assert!(parse_pack_on(Some("on")));
+        assert!(parse_pack_on(Some("true")));
+        for off in ["0", " 0 ", "off", "OFF", "false", "FALSE", "no", "NO "] {
+            assert!(!parse_pack_on(Some(off)), "{off:?} must disable LARP_TEXHEAP_PACK");
+        }
+    }
+
+    #[test]
+    fn heap_block_size_uses_compact_on_tight_pack_and_bounds_override() {
+        assert_eq!(select_block_size(None, true, true), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, true, false), BLOCK);
+        assert_eq!(select_block_size(None, false, true), BLOCK);
+        assert_eq!(select_block_size(None, false, false), BLOCK);
+        assert_eq!(select_block_size(Some(" 8 "), false, false), 8 << 20);
+        assert_eq!(select_block_size(Some("32"), false, false), 32 << 20);
+        assert_eq!(select_block_size(Some("256"), true, true), 256 << 20);
+        assert_eq!(select_block_size(Some("7"), true, true), BLOCK_COMPACT);
+        assert_eq!(select_block_size(Some("257"), true, false), BLOCK);
+        assert_eq!(select_block_size(Some("invalid"), true, true), BLOCK_COMPACT);
+    }
+
+    #[test]
+    fn texheap_residency_priorities_follow_residency_flag() {
+        assert_eq!(
+            texheap_priorities(true),
+            (Priority::Critical.raw().0 as u32, Priority::Elevated.raw().0 as u32)
+        );
+        assert_eq!(texheap_priorities(false), (0, 0));
+    }
+
+    #[test]
+    fn d3d12ma_lock_free_heap_table_selftest() {
+        // SAFETY: pure CPU self-test on an isolated `HeapTable` (no D3D12 objects).
+        let rc = unsafe { larp_d3d12ma_selftest_heap_table() };
+        assert_eq!(rc, 0, "HeapTable C++ self-test failed with code {rc}");
+    }
 }

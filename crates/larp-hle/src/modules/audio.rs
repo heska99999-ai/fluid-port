@@ -20,7 +20,7 @@ use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
@@ -54,14 +54,64 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 // The APU heap.
 
-struct Block {
+/// Reference-counted host storage for one APU heap allocation.
+///
+/// Retained across active decoder/coprocessor accesses (`HeapSlice`) so a
+/// concurrent `ApuFree` unmaps the address immediately while deferring
+/// `dealloc` until in-flight readers/writers finish (`#5534`).
+struct Backing {
+    ptr: *mut u8,
     size: usize,
-    apu: u32,
     layout: Layout,
-    /// From the non-cached heap (`APU_ALLOC_NONCACHED`).
-    non_cached: bool,
     /// Held in the process's working set (`LARP_AUDIO_LOCK`).
     locked: bool,
+}
+
+// SAFETY: `Backing` owns its heap allocation and frees it only when the last
+// `Arc<Backing>` drops. Shared byte access mirrors Xbox console APU memory.
+unsafe impl Send for Backing {}
+unsafe impl Sync for Backing {}
+
+impl Drop for Backing {
+    fn drop(&mut self) {
+        if self.locked {
+            unlock_audio_pages(self.ptr, self.layout.size());
+        }
+        // SAFETY: allocated by `heap_alloc` with `self.layout`.
+        unsafe { std::alloc::dealloc(self.ptr, self.layout) };
+    }
+}
+
+/// Bounds-checked view into an APU heap block retaining its `Arc<Backing>`.
+struct HeapSlice {
+    _backing: Arc<Backing>,
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl HeapSlice {
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: `_backing` keeps the host allocation alive and `heap_slice`
+        // verified `offset + len <= backing.size`.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `_backing` keeps the host allocation alive and `heap_slice`
+        // verified `offset + len <= backing.size`.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+
+    fn as_mut_ptr(&self) -> *mut u8 {
+        self.ptr
+    }
+}
+
+struct Block {
+    apu: u32,
+    /// From the non-cached heap (`APU_ALLOC_NONCACHED`).
+    non_cached: bool,
+    backing: Arc<Backing>,
 }
 
 struct Heap {
@@ -173,8 +223,9 @@ fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u
         });
     }
     let locked = lock_audio_pages(ptr, layout.size());
+    let backing = Arc::new(Backing { ptr, size, layout, locked });
     heap.blocks
-        .insert(ptr as usize, Block { size, apu, layout, non_cached, locked });
+        .insert(ptr as usize, Block { apu, non_cached, backing });
     heap.by_apu.insert(apu, ptr as usize);
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
@@ -185,60 +236,42 @@ fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u
 }
 
 fn heap_free(ptr: *mut u8) {
-    let mut heap = lock(&HEAP);
-    let Some(block) = heap.blocks.remove(&(ptr as usize)) else {
-        return;
+    let block = {
+        let mut heap = lock(&HEAP);
+        let Some(block) = heap.blocks.remove(&(ptr as usize)) else {
+            return;
+        };
+        heap.by_apu.remove(&block.apu);
+        heap.give_back(block.apu, block.apu + block.backing.layout.size() as u32);
+        block
     };
-    heap.by_apu.remove(&block.apu);
-    heap.give_back(block.apu, block.apu + block.layout.size() as u32);
-    drop(heap);
-    if block.locked {
-        unlock_audio_pages(ptr, block.layout.size());
-    }
-    // SAFETY: allocated by `heap_alloc` with this layout.
-    unsafe { std::alloc::dealloc(ptr, block.layout) };
+    // Drop `block` (and its `Arc<Backing>`) outside `HEAP`. Any in-flight
+    // `HeapSlice` keeps the host bytes valid until it drops.
+    drop(block);
 }
 
 
-/// An opt-in `LARP_*` switch: set (`1`, `on`, `true`) means on; unset, `0`,
-/// `off` or `false` means off.
-fn env_switch_on(name: &str) -> bool {
-    match std::env::var(name) {
-        Ok(v) => {
-            let v = v.trim();
-            !v.is_empty()
-                && v != "0"
-                && !v.eq_ignore_ascii_case("off")
-                && !v.eq_ignore_ascii_case("false")
-        }
-        Err(_) => false,
-    }
-}
-
-/// Whether a `LARP_*` switch, given as the environment would return it, is on.
-#[cfg(test)]
-fn env_switch_on_value(var: Option<&str>) -> bool {
-    match var {
-        Some(v) => {
-            let v = v.trim();
-            !v.is_empty()
-                && v != "0"
-                && !v.eq_ignore_ascii_case("off")
-                && !v.eq_ignore_ascii_case("false")
-        }
-        None => false,
-    }
+/// Whether a default-on `LARP_*` switch, given as the environment would return
+/// it, is on: unset or anything other than `0`, `off`, `false`, or `no` means
+/// on.
+fn parse_default_on_switch(var: Option<&str>) -> bool {
+    !var.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
 }
 
 /// Whether APU heap blocks stay in the process's working set
-/// (`LARP_AUDIO_LOCK=1`: yes). The title's XMA input and rings live on this
-/// heap; when a long session has paged most of larp's committed memory out,
-/// a burst of new voices (a camera move) waits on those pages and the mixer
-/// misses its deadline, which is heard as crackle. Locking the heap keeps
-/// those pages resident. Off until asked; at most 1 GiB is locked.
+/// (`LARP_AUDIO_LOCK`, on by default; `0`/`off` disables). The title's XMA
+/// input and rings live on this heap; when a long session has paged most of
+/// larp's committed memory out, a burst of new voices (a camera move) waits on
+/// those pages and the mixer misses its deadline, which is heard as crackle.
+/// Locking the heap keeps those pages resident; at most 1 GiB is locked.
 fn audio_lock() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| env_switch_on("LARP_AUDIO_LOCK"))
+    *ON.get_or_init(|| parse_default_on_switch(std::env::var("LARP_AUDIO_LOCK").ok().as_deref()))
 }
 
 /// Locked APU heap bytes so far (`LARP_AUDIO_LOCK`).
@@ -262,20 +295,25 @@ fn lock_audio_pages(ptr: *mut u8, size: usize) -> bool {
         use windows_sys::Win32::System::Threading::{
             GetCurrentProcess, GetProcessWorkingSetSize, SetProcessWorkingSetSize,
         };
-        // Grow the working-set quota so VirtualLock can keep these pages.
-        let process = unsafe { GetCurrentProcess() };
-        let (mut min, mut max) = (0usize, 0usize);
-        // SAFETY: this process, and two outputs for its working-set quota.
-        let got = unsafe { GetProcessWorkingSetSize(process, &mut min, &mut max) } != 0;
-        if got {
-            let need = size.saturating_mul(2).max(64 << 20);
-            let min = min.saturating_add(need);
-            let max = max.max(min).saturating_add(need);
-            // SAFETY: this process; the sizes are the current quota plus the block.
-            unsafe { SetProcessWorkingSetSize(process, min, max) };
-        }
+        // Try locking directly first; only grow the working-set quota if
+        // Windows refuses so small allocations do not needlessly inflate min WS.
         // SAFETY: a heap block we just allocated, of `size` bytes.
-        let ok = unsafe { VirtualLock(ptr.cast(), size) } != 0;
+        let mut ok = unsafe { VirtualLock(ptr.cast(), size) } != 0;
+        if !ok {
+            let process = unsafe { GetCurrentProcess() };
+            let (mut min, mut max) = (0usize, 0usize);
+            // SAFETY: this process, and two outputs for its working-set quota.
+            let got = unsafe { GetProcessWorkingSetSize(process, &mut min, &mut max) } != 0;
+            if got {
+                let need = size.saturating_mul(2).max(64 << 20);
+                let min = min.saturating_add(need);
+                let max = max.max(min).saturating_add(need);
+                // SAFETY: this process; the sizes are the current quota plus the block.
+                unsafe { SetProcessWorkingSetSize(process, min, max) };
+            }
+            // SAFETY: a heap block we just allocated, of `size` bytes.
+            ok = unsafe { VirtualLock(ptr.cast(), size) } != 0;
+        }
         if ok {
             AUDIO_LOCKED.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
             if size >= 1 << 20 {
@@ -339,7 +377,7 @@ pub extern "system" fn ApuMapApuAddress(apu: u32) -> *mut c_void {
 fn heap_map(ptr: usize) -> u32 {
     let heap = lock(&HEAP);
     match heap.blocks.range(..=ptr).next_back() {
-        Some((&start, block)) if ptr < start + block.size.max(1) => {
+        Some((&start, block)) if ptr < start + block.backing.size.max(1) => {
             block.apu + (ptr - start) as u32
         }
         _ => 0,
@@ -351,7 +389,7 @@ fn heap_unmap(apu: u32) -> Option<*mut u8> {
     let heap = lock(&HEAP);
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let block = &heap.blocks[&host];
-    (apu < start.saturating_add(block.size.max(1) as u32))
+    (apu < start.saturating_add(block.backing.size.max(1) as u32))
         .then(|| (host + (apu - start) as usize) as *mut u8)
 }
 
@@ -360,15 +398,17 @@ fn heap_range_fits(size: usize, offset: usize, len: usize) -> bool {
 }
 
 /// `len` bytes of title memory at a device address, if one heap block holds
-/// them all.
-fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
+/// them all, retaining `Arc<Backing>` across the access (`#5534`).
+fn heap_slice(apu: u32, len: usize) -> Option<HeapSlice> {
     let heap = lock(&HEAP);
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
+    let block = &heap.blocks[&host];
     let offset = (apu - start) as usize;
-    heap_range_fits(heap.blocks[&host].size, offset, len)
-        // SAFETY: inside a live heap block, which the title and the audio
-        // hardware share like on the console.
-        .then(|| unsafe { std::slice::from_raw_parts_mut((host + offset) as *mut u8, len) })
+    heap_range_fits(block.backing.size, offset, len).then(|| HeapSlice {
+        _backing: Arc::clone(&block.backing),
+        ptr: block.backing.ptr.wrapping_add(offset),
+        len,
+    })
 }
 
 pub extern "system" fn ApuAlloc(
@@ -434,9 +474,11 @@ pub extern "system" fn ApuHeapGetState(state: *mut ApuHeapState, flags: u32) -> 
     let mut used = 0u64;
     for block in heap.blocks.values().filter(|b| b.non_cached == non_cached) {
         s.allocations += 1;
-        s.bytes_allocated = s.bytes_allocated.saturating_add(block.size as u32);
-        s.bytes_lost = s.bytes_lost.saturating_add((block.layout.size() - block.size) as u32);
-        used += block.layout.size() as u64;
+        s.bytes_allocated = s.bytes_allocated.saturating_add(block.backing.size as u32);
+        s.bytes_lost = s
+            .bytes_lost
+            .saturating_add((block.backing.layout.size() - block.backing.size) as u32);
+        used += block.backing.layout.size() as u64;
     }
     s.bytes_free = u64::from(heap.sizes[usize::from(non_cached)]).saturating_sub(used) as u32;
     s.largest_free_block = s.bytes_free;
@@ -552,7 +594,7 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
 // goes on from it, so the seam is not decoded from a cold state.
 //
 // The title sizes the buffer for the hardware's own state, which need not
-// hold our decoder's carry (half a frame per channel, about 1 KiB stereo):
+// hold our decoder's carry (half a frame per channel, 2 KiB stereo):
 // writing it all could run past the buffer into the title's memory, or not
 // fit the buffer's heap block and be lost. So the carry itself stays with
 // us, and the buffer holds only a small marker naming it
@@ -607,9 +649,10 @@ fn save_carry(context: ContextWords, decoder: &xma::Decoder) -> bool {
     if address == 0 {
         return false;
     }
-    let Some(out) = heap_bytes(address, CARRY_MARK_BYTES) else {
+    let Some(mut out_slice) = heap_slice(address, CARRY_MARK_BYTES) else {
         return false;
     };
+    let out = out_slice.as_mut_slice();
     let mut carries = lock(&CARRIES);
     // A marker already there names a carry nobody went on from: replaced.
     if let Some(old) = carry_mark(out, channels) {
@@ -636,7 +679,8 @@ fn resume_carry(context: ContextWords, channels: usize, rate: u32) -> Option<xma
     if address == 0 {
         return None;
     }
-    let bytes = heap_bytes(address, CARRY_MARK_BYTES)?;
+    let mut bytes_slice = heap_slice(address, CARRY_MARK_BYTES)?;
+    let bytes = bytes_slice.as_mut_slice();
     let key = carry_mark(bytes, channels)?;
     bytes[..4].fill(0);
     let carry = lock(&CARRIES).kept.remove(&key)?;
@@ -650,6 +694,8 @@ struct Voice {
     /// Persistent scratch buffers reused across decoded frames and flushes.
     scratch: Vec<i16>,
     frame_buf: Vec<u8>,
+    /// Within-packet frame index for O(1) sequential XMA reads (LarpCity `#3828`).
+    frame_cursor: xma::PacketCursor,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
@@ -859,6 +905,7 @@ impl Xma {
             pcm: VecDeque::with_capacity(xma::FRAME_SAMPLES * channels),
             scratch: Vec::with_capacity(xma::FRAME_SAMPLES * channels),
             frame_buf: Vec::with_capacity(xma::PACKET_BYTES),
+            frame_cursor: xma::PacketCursor::default(),
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             trace: Trace {
@@ -1008,13 +1055,20 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
     if voice.pcm.is_empty() || (voice.pcm.len() < SAMPLES_PER_BLOCK && !voice.ended) {
         return false;
     }
-    // Keep our out-of-range ring-offset fix. Only the decoder moves this
-    // write position; samples are ready before the ring lock is taken.
+    // Keep our out-of-range ring-offset fix and guard against u32 address wrap.
+    // Only the decoder moves this write position; samples are ready before the
+    // ring lock is taken.
     let write = decoding.field(0, 27, 5) % size;
-    let address = decoding.get(7) as usize + write as usize * BLOCK_BYTES;
-    let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
+    let Some(offset) = write.checked_mul(BLOCK_BYTES as u32) else {
         return false;
     };
+    let Some(address) = decoding.get(7).checked_add(offset) else {
+        return false;
+    };
+    let Some(mut out_slice) = heap_slice(address, BLOCK_BYTES) else {
+        return false;
+    };
+    let out = out_slice.as_mut_slice();
     let take = voice.pcm.len().min(SAMPLES_PER_BLOCK);
     let (s0, s1) = voice.pcm.as_slices();
     let n0 = take.min(s0.len());
@@ -1063,6 +1117,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
             return false;
         }
         voice.ended = false;
+        voice.frame_cursor = xma::PacketCursor::default();
         if context.field(2, 26, 5) == INPUT_INVALID {
             context.set_field(2, 26, 6, 0);
         }
@@ -1083,12 +1138,14 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
                 voice.pcm.extend(&voice.scratch);
             }
             voice.ended = true;
+            voice.frame_cursor = xma::PacketCursor::default();
             voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
             context.set_field(2, 26, 5, INPUT_INVALID);
             context.set_field(2, 31, 1, 1);
             return !voice.pcm.is_empty();
         }
         current = 1 - current;
+        voice.frame_cursor = xma::PacketCursor::default();
         context.set_field(4, 31, 1, current);
         context.set_field(2, 0, 26, 0);
     }
@@ -1096,16 +1153,23 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         0 => (context.get(5), context.field(0, 0, 12)),
         _ => (context.get(6), context.field(1, 0, 12)),
     };
-    let Some(data) = heap_bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
+    let Some(data_slice) = (packets as usize)
+        .checked_mul(xma::PACKET_BYTES)
+        .and_then(|len| heap_slice(address & !0x7ff, len))
+    else {
+        voice.frame_cursor = xma::PacketCursor::default();
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
+    let data = data_slice.as_slice();
     let mut at = context.field(2, 0, 26) as usize;
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
+        voice.frame_cursor = xma::PacketCursor::default();
     }
-    let Some(frame) = xma::read_frame_into(data, at, &mut voice.frame_buf) else {
+    let Some(frame) = xma::read_frame_into_with_cursor(data, at, &mut voice.frame_buf, &mut voice.frame_cursor) else {
         // This input is used up.
+        voice.frame_cursor = xma::PacketCursor::default();
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
@@ -1148,8 +1212,10 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         // The loop's own skip is of its first frame, decoded next: not of
         // this one, its last.
         voice.skip = context.field(1, 17, 3) as usize * xma::SUBFRAME_SAMPLES;
+        voice.frame_cursor = xma::PacketCursor::default();
     }
     if next == 0 {
+        voice.frame_cursor = xma::PacketCursor::default();
         context.set_field(0, 20 + current, 1, 0);
     }
     context.set_field(2, 0, 26, next as u32);
@@ -1171,13 +1237,16 @@ fn dump_input(index: u32, context: ContextWords) {
     }
     let dir = std::path::PathBuf::from(dir);
     let words: Vec<u8> = (0..16).flat_map(|w| context.get(w).to_le_bytes()).collect();
-    let input = heap_bytes(
+    let input = heap_slice(
         context.get(5) & !0x7ff,
         context.field(0, 0, 12) as usize * xma::PACKET_BYTES,
     );
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::write(dir.join(format!("{n:02}-{index}.ctx")), words);
-    let _ = std::fs::write(dir.join(format!("{n:02}-{index}.xma")), input.unwrap_or_default());
+    let _ = std::fs::write(
+        dir.join(format!("{n:02}-{index}.xma")),
+        input.as_ref().map_or(&[][..], HeapSlice::as_slice),
+    );
 }
 
 /// The ms of `LARP_VOICE_LOG=<ms>`, shared with the Opus decoder's log.
@@ -1267,16 +1336,71 @@ fn xma_worker_slots(spawned_ok: &[bool]) -> Vec<(usize, usize)> {
     out
 }
 
+/// Scheduling policy for the XMA decoder threads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum XmaThreadPriority {
+    /// MMCSS `"Pro Audio"` + `THREAD_PRIORITY_TIME_CRITICAL` (GIMZZY audio fix;
+    /// default unless `LARP_AUDIO_PRIORITY=0`/`off` or `LARP_XMA_PRIORITY` is set).
+    ProAudio,
+    /// Explicit Win32 thread priority (`-2..=2`, default fallback `1` = above normal).
+    Fixed(i32),
+}
+
+fn parse_xma_thread_priority(audio_priority: Option<&str>, xma_priority: Option<&str>) -> XmaThreadPriority {
+    if let Some(p) = xma_priority.and_then(|v| v.trim().parse::<i32>().ok()) {
+        return XmaThreadPriority::Fixed(p.clamp(-2, 2));
+    }
+    if parse_default_on_switch(audio_priority) {
+        XmaThreadPriority::ProAudio
+    } else {
+        XmaThreadPriority::Fixed(1)
+    }
+}
+
+/// Requests `THREAD_PRIORITY_TIME_CRITICAL` and Windows MMCSS `"Pro Audio"` for
+/// the calling XMA decoder thread so heavy GPU/recording bursts cannot starve
+/// XMA rings (bounded to the 2 sleeping XMA decoder threads; Windows MMCSS
+/// SystemResponsiveness still protects render threads).
+#[cfg(windows)]
+fn raise_for_audio(worker_id: usize) {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+    };
+
+    // SAFETY: the pseudo-handle refers to the calling thread.
+    let critical = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) != 0 };
+    let mmcss = crate::host::function("avrt.dll", "AvSetMmThreadCharacteristicsW").is_some_and(|address| {
+        const PRO_AUDIO: [u16; 10] = [
+            b'P' as u16, b'r' as u16, b'o' as u16, b' ' as u16, b'A' as u16,
+            b'u' as u16, b'd' as u16, b'i' as u16, b'o' as u16, 0,
+        ];
+        type SetCharacteristics = unsafe extern "system" fn(*const u16, *mut u32) -> *mut c_void;
+        // SAFETY: the resolved System32 export has this signature. The class
+        // name is NUL-terminated and the registration lasts for this thread.
+        unsafe {
+            let set: SetCharacteristics = std::mem::transmute(address);
+            let mut index = 0u32;
+            !set(PRO_AUDIO.as_ptr(), &mut index).is_null()
+        }
+    });
+    tracing::info!(
+        worker_id,
+        critical,
+        mmcss,
+        "XMA decoder thread priority (MMCSS Pro Audio, LARP_AUDIO_PRIORITY=0 to disable)"
+    );
+}
+
 fn wake_decoder() {
     static DECODERS: OnceLock<Vec<(usize, std::thread::Thread)>> = OnceLock::new();
     static ACTIVE_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
     static PARKED: [AtomicBool; XMA_WORKERS] = [const { AtomicBool::new(false) }; XMA_WORKERS];
     static DIRTY: [AtomicBool; XMA_WORKERS] = [const { AtomicBool::new(false) }; XMA_WORKERS];
     let threads = DECODERS.get_or_init(|| {
-        let priority = std::env::var("LARP_XMA_PRIORITY")
-            .ok()
-            .and_then(|v| v.trim().parse::<i32>().ok())
-            .map_or(1, |p| p.clamp(-2, 2));
+        let mode = parse_xma_thread_priority(
+            std::env::var("LARP_AUDIO_PRIORITY").ok().as_deref(),
+            std::env::var("LARP_XMA_PRIORITY").ok().as_deref(),
+        );
         let mut spawned: Vec<(usize, std::thread::Thread)> = Vec::with_capacity(XMA_WORKERS);
         for attempt in 0..XMA_WORKERS {
             let worker_id = spawned.len();
@@ -1284,10 +1408,14 @@ fn wake_decoder() {
                 .name(format!("larp XMA decoder {worker_id}"))
                 .spawn(move || {
                     #[cfg(windows)]
-                    if priority != 0 {
-                        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-                        // SAFETY: this thread's own priority.
-                        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                    match mode {
+                        XmaThreadPriority::ProAudio => raise_for_audio(worker_id),
+                        XmaThreadPriority::Fixed(priority) if priority != 0 => {
+                            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                            // SAFETY: this thread's own priority.
+                            unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                        }
+                        XmaThreadPriority::Fixed(_) => {}
                     }
                     let mut busy = Vec::new();
                     loop {
@@ -1320,9 +1448,9 @@ fn wake_decoder() {
             }
         }
         tracing::info!(
-            priority,
+            priority = ?mode,
             workers = spawned.len(),
-            "XMA decoder: threads (LARP_XMA_PRIORITY)"
+            "XMA decoder: threads (LARP_AUDIO_PRIORITY / LARP_XMA_PRIORITY)"
         );
         spawned
     });
@@ -1562,10 +1690,20 @@ extern "system" fn submit(
         state.post(COMMAND_COMPLETED, &done);
     }
     if notification != 0
-        && let Some(word) = heap_unmap(notification)
+        && let Some(word) = heap_slice(notification, size_of::<u32>())
     {
-        // SAFETY: a u32 in a heap block, which the title reads as volatile.
-        unsafe { word.cast::<u32>().write_volatile(1) };
+        let ptr = word.as_mut_ptr();
+        // SAFETY: `word` retains `Arc<Backing>` and guarantees 4 bytes fit
+        // within the heap block (`#5534`).
+        unsafe {
+            if ptr.cast::<u32>().is_aligned() {
+                ptr.cast::<u32>().write_volatile(1);
+            } else {
+                for (i, b) in 1u32.to_le_bytes().into_iter().enumerate() {
+                    ptr.add(i).write_volatile(b);
+                }
+            }
+        }
     }
     S_OK
 }
@@ -1642,15 +1780,28 @@ mod tests {
     }
 
     #[test]
-    fn audio_lock_is_off_until_asked() {
-        assert!(!env_switch_on_value(None));
-        assert!(!env_switch_on_value(Some("")));
-        assert!(!env_switch_on_value(Some("0")));
-        assert!(!env_switch_on_value(Some(" off ")));
-        assert!(!env_switch_on_value(Some("False")));
-        assert!(env_switch_on_value(Some("1")));
-        assert!(env_switch_on_value(Some("on")));
-        assert!(env_switch_on_value(Some("TRUE")));
+    fn audio_lock_defaults_on_and_respects_disable_values() {
+        assert!(parse_default_on_switch(None));
+        assert!(parse_default_on_switch(Some("")));
+        assert!(parse_default_on_switch(Some("1")));
+        assert!(parse_default_on_switch(Some("on")));
+        assert!(parse_default_on_switch(Some("TRUE")));
+        for off in ["0", " 0 ", " off ", "OFF", "False", "no", "NO"] {
+            assert!(!parse_default_on_switch(Some(off)), "{off:?} must disable");
+        }
+    }
+
+    #[test]
+    fn xma_thread_priority_defaults_to_pro_audio_and_respects_overrides() {
+        assert_eq!(parse_xma_thread_priority(None, None), XmaThreadPriority::ProAudio);
+        assert_eq!(parse_xma_thread_priority(Some("1"), None), XmaThreadPriority::ProAudio);
+        assert_eq!(parse_xma_thread_priority(Some("0"), None), XmaThreadPriority::Fixed(1));
+        assert_eq!(parse_xma_thread_priority(Some("off"), None), XmaThreadPriority::Fixed(1));
+        // Explicit LARP_XMA_PRIORITY always wins (clamped to -2..=2).
+        assert_eq!(parse_xma_thread_priority(None, Some("0")), XmaThreadPriority::Fixed(0));
+        assert_eq!(parse_xma_thread_priority(Some("1"), Some("2")), XmaThreadPriority::Fixed(2));
+        assert_eq!(parse_xma_thread_priority(None, Some("9")), XmaThreadPriority::Fixed(2));
+        assert_eq!(parse_xma_thread_priority(None, Some("-5")), XmaThreadPriority::Fixed(-2));
     }
 
     #[test]
@@ -1933,6 +2084,7 @@ mod tests {
             pcm: std::iter::repeat_n(0, blocks * SAMPLES_PER_BLOCK).collect(),
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            frame_cursor: xma::PacketCursor::default(),
             skip: 0,
             ended: true,
             trace: Trace {
@@ -2285,6 +2437,7 @@ mod tests {
             pcm: VecDeque::new(),
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            frame_cursor: xma::PacketCursor::default(),
             skip: 0,
             ended: false,
             trace: Trace {
@@ -2444,6 +2597,7 @@ mod tests {
             pcm: VecDeque::new(),
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            frame_cursor: xma::PacketCursor::default(),
             skip: 0,
             ended: false,
             trace: Trace {
@@ -2601,6 +2755,7 @@ mod tests {
             pcm,
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            frame_cursor: xma::PacketCursor::default(),
             skip: 0,
             ended: true,
             trace: Trace {
@@ -2622,6 +2777,73 @@ mod tests {
             assert_eq!(i16::from_le_bytes(*chunk), (i as i16 - 64) * 10);
         }
         ApuFree(output);
+    }
+
+    #[test]
+    fn heap_slice_retains_backing_across_concurrent_apu_free() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut ptr, mut apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut ptr, &mut apu, 0x100, 0x100, 1), S_OK);
+        let mut slice = heap_slice(apu, 0x100).expect("live APU block");
+        slice.as_mut_slice().fill(0xA5);
+
+        // Free the block while `slice` is still held: address unmaps at once,
+        // while `Backing` stays allocated until `slice` drops.
+        ApuFree(ptr);
+        assert_eq!(ApuMapVirtualAddress(ptr), 0);
+        assert!(heap_slice(apu, 0x100).is_none());
+        assert!(slice.as_slice().iter().all(|&b| b == 0xA5));
+        slice.as_mut_slice()[0] = 0x5A;
+        assert_eq!(slice.as_slice()[0], 0x5A);
+        drop(slice);
+    }
+
+    #[test]
+    fn notification_and_step_bounds_checks_reject_oob_and_address_wrap() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut ptr, mut apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut ptr, &mut apu, 8, 16, 1), S_OK);
+        // SAFETY: newly allocated 8-byte APU block.
+        unsafe { ptr.cast::<u8>().write_bytes(0xCC, 8) };
+
+        let mut acp = std::ptr::null_mut();
+        assert_eq!(AcpHalCreate(&mut acp), S_OK);
+        // SAFETY: just created.
+        let m = unsafe { (*acp).vtable };
+        assert_eq!((m.connect)(acp, 16, 16), S_OK);
+
+        // Notification at offset 6 leaves only 2 bytes (< 4): must be rejected.
+        assert_eq!((m.submit)(acp, 0, 0, 0, std::ptr::null(), apu + 6), S_OK);
+        // SAFETY: reading the 8-byte block.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), 8) };
+        assert!(bytes.iter().all(|&b| b == 0xCC), "OOB notification wrote bytes: {bytes:02x?}");
+
+        // Valid unaligned notification at offset 2 (fits in 2..6) writes 1 LE.
+        assert_eq!((m.submit)(acp, 0, 0, 0, std::ptr::null(), apu + 2), S_OK);
+        // SAFETY: reading the 8-byte block.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), 8) };
+        assert_eq!(&bytes[2..6], &1u32.to_le_bytes());
+        assert_eq!(&bytes[..2], &[0xCC, 0xCC]);
+        assert_eq!(&bytes[6..8], &[0xCC, 0xCC]);
+
+        // Valid aligned notification at offset 0 writes 1 LE.
+        assert_eq!((m.submit)(acp, 0, 0, 0, std::ptr::null(), apu), S_OK);
+        // SAFETY: reading the 8-byte block.
+        let first = unsafe { ptr.cast::<u32>().read_volatile() };
+        assert_eq!(first, 1);
+
+        // `step` with a wrapping output address near u32::MAX must return false.
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        context.set(0, 4 << 22 | 1 << 27); // size = 4, write = 1 (+256 bytes)
+        context.set(1, 1 << 31 | 3 << 27);
+        context.set(7, u32::MAX - 128);
+        let mut voice = queued_voice(1);
+        let ring = Mutex::new(Taken::default());
+        assert!(!step(context, &mut voice, &ring));
+
+        (m.release)(acp);
+        ApuFree(ptr);
     }
 }
 

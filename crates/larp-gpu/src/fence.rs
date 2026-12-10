@@ -4,7 +4,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -172,6 +172,65 @@ pub(crate) extern "system" fn create(
 fn set_event(event: usize) {
     // SAFETY: the title passed an event handle.
     unsafe { windows_sys::Win32::System::Threading::SetEvent(event as *mut c_void) };
+}
+
+type WakeAddress = unsafe extern "system" fn(*const c_void);
+type WaitAddress = unsafe extern "system" fn(*const c_void, *const c_void, usize, u32) -> i32;
+
+struct AddressWait {
+    wake: Option<WakeAddress>,
+    wait: Option<WaitAddress>,
+}
+
+fn address_wait() -> &'static AddressWait {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+
+    static API: OnceLock<AddressWait> = OnceLock::new();
+    API.get_or_init(|| {
+        let name = windows::core::w!("api-ms-win-core-synch-l1-2-0.dll");
+        // SAFETY: NUL-terminated library and procedure names. A loaded
+        // API set remains available for the life of the process.
+        unsafe {
+            let mut module = GetModuleHandleW(name.as_ptr());
+            if module.is_null() {
+                module = LoadLibraryW(name.as_ptr());
+            }
+            if module.is_null() {
+                return AddressWait { wake: None, wait: None };
+            }
+            type Procedure = unsafe extern "system" fn() -> isize;
+            AddressWait {
+                wake: GetProcAddress(module, c"WakeByAddressAll".as_ptr().cast())
+                    .map(|proc| std::mem::transmute::<Procedure, WakeAddress>(proc)),
+                wait: GetProcAddress(module, c"WaitOnAddress".as_ptr().cast())
+                    .map(|proc| std::mem::transmute::<Procedure, WaitAddress>(proc)),
+            }
+        }
+    })
+}
+
+pub(crate) fn wake_address(addr: *const c_void) {
+    if let Some(wake) = address_wait().wake {
+        // SAFETY: the live address is a key for waking blocked threads.
+        unsafe { wake(addr) };
+    }
+}
+
+/// Wait for a value change, or the timeout if address waits are unavailable.
+///
+/// # Safety
+///
+/// `addr` and `cmp` must be valid, readable, and properly aligned for `size`
+/// bytes for the full duration of the call, and `size` must be one of the
+/// widths accepted by `WaitOnAddress` (1, 2, 4, or 8 bytes).
+pub unsafe fn wait_on_address(addr: *const c_void, cmp: *const c_void, size: usize, timeout_ms: u32) -> bool {
+    if let Some(wait) = address_wait().wait {
+        // SAFETY: the caller passes live equally sized values.
+        unsafe { wait(addr, cmp, size, timeout_ms) != 0 }
+    } else {
+        std::thread::sleep(std::time::Duration::from_millis(u64::from(timeout_ms)));
+        false
+    }
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -368,6 +427,7 @@ pub(crate) fn set(this: This, value: u64) {
     }
     // Run post-signal hooks strictly after `with_signal_guard` and `waiters`
     // have both been released so no lock is acquired while pinned.
+    wake_address((&raw const fence.value).cast());
     fence.changed.notify_all();
     crate::framewaits::reached(this as usize, value);
     #[cfg(feature = "diagnostics")]
@@ -998,5 +1058,43 @@ mod tests {
         assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_TIMEOUT);
         assert_eq!(fence(f.0).rewind_seq.load(Ordering::Acquire) & 1, 0);
         unsafe { CloseHandle(event) };
+    }
+
+    #[test]
+    fn wait_on_address_wakes_promptly_when_fence_set_advances_value() {
+        let f = Arc::new(TestFence::new(0));
+        let addr = gpu_address(f.ptr()) as usize;
+        assert_ne!(addr, 0);
+        assert_eq!(addr & 7, 0);
+
+        // Already changed: returns immediately without waiting for the timeout.
+        let stale = 99u64;
+        let t0 = Instant::now();
+        // SAFETY: `addr` is the aligned live `AtomicU64` inside `f`, `stale` is local.
+        let immediate = unsafe {
+            wait_on_address(addr as *const c_void, (&raw const stale).cast(), 8, 500)
+        };
+        assert!(immediate);
+        assert!(t0.elapsed() < Duration::from_millis(200));
+
+        // Blocking wait wakes promptly when `set` advances `fence.value`.
+        let done = Arc::new(AtomicBool::new(false));
+        let done_w = Arc::clone(&done);
+        let f_w = Arc::clone(&f);
+        let waiter = std::thread::spawn(move || {
+            let addr = gpu_address(f_w.ptr()) as usize;
+            let expected = 0u64;
+            // SAFETY: `f_w` keeps the fence alive for the full wait.
+            let woke = unsafe {
+                wait_on_address(addr as *const c_void, (&raw const expected).cast(), 8, 2_000)
+            };
+            done_w.store(true, Ordering::Release);
+            woke
+        });
+
+        std::thread::sleep(Duration::from_millis(10));
+        set(f.ptr(), 1);
+        assert!(wait_until_true(&done, Duration::from_secs(2)));
+        assert!(waiter.join().unwrap());
     }
 }

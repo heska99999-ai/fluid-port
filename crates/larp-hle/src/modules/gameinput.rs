@@ -255,22 +255,98 @@ impl PadState {
 /// something since the start.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-struct PadActivity([AtomicU64; PADS]);
+/// Minimum interval between one-shot display-idle resets driven by gamepad
+/// input (30 seconds; Windows' minimum screen-off timeout is 60 seconds,
+/// `Androtim/MiniXS#563`).
+const DISPLAY_KEEPALIVE_INTERVAL_US: u64 = 30_000_000;
 
-impl PadActivity {
-    const fn new() -> Self { Self([const { AtomicU64::new(0) }; PADS]) }
+/// Throttles one-shot `SetThreadExecutionState(ES_DISPLAY_REQUIRED)` notifications
+/// so active gamepad sessions reset the Windows display-off timer without
+/// spamming syscalls at the 125 Hz poll rate or preventing sleep once idle.
+struct DisplayKeepalive {
+    /// `last_notified_us + 1`, or `0` if never notified.
+    last_plus_one: AtomicU64,
+}
 
-    fn observe(&self, slot: usize, pad: &PadState, now: u64) {
-        if pad.pressed() {
-            self.0[slot].store(now.saturating_add(300_000), Ordering::Relaxed);
+impl DisplayKeepalive {
+    const fn new() -> Self {
+        Self {
+            last_plus_one: AtomicU64::new(0),
         }
     }
 
-    fn gone(&self, slot: usize) { self.0[slot].store(0, Ordering::Relaxed); }
+    fn take_turn(&self, now_us: u64, interval_us: u64) -> bool {
+        let next = now_us.saturating_add(1);
+        loop {
+            let prev = self.last_plus_one.load(Ordering::Relaxed);
+            if prev != 0 && now_us.saturating_sub(prev - 1) < interval_us {
+                return false;
+            }
+            if self
+                .last_plus_one
+                .compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+}
+
+static DISPLAY_KEEPALIVE: DisplayKeepalive = DisplayKeepalive::new();
+
+#[cfg(all(windows, not(test)))]
+fn note_display_activity() {
+    use windows_sys::Win32::System::Power::{ES_DISPLAY_REQUIRED, SetThreadExecutionState};
+    // SAFETY: one-shot reset (without ES_CONTINUOUS), matching OS keyboard/mouse
+    // activity so long gamepad-only sessions do not trigger display sleep while
+    // still allowing normal sleep when the controller goes idle (MiniXS #563).
+    unsafe { SetThreadExecutionState(ES_DISPLAY_REQUIRED) };
+}
+
+#[cfg(not(all(windows, not(test))))]
+fn note_display_activity() {}
+
+struct PadActivity {
+    until: [AtomicU64; PADS],
+}
+
+impl PadActivity {
+    const fn new() -> Self {
+        Self {
+            until: [const { AtomicU64::new(0) }; PADS],
+        }
+    }
+
+    fn observe(&self, slot: usize, pad: &PadState, now: u64) {
+        self.observe_with(slot, pad, now, &DISPLAY_KEEPALIVE, note_display_activity);
+    }
+
+    fn observe_with(
+        &self,
+        slot: usize,
+        pad: &PadState,
+        now: u64,
+        keepalive: &DisplayKeepalive,
+        on_display_activity: impl FnOnce(),
+    ) {
+        if pad.pressed() {
+            self.until[slot].store(now.saturating_add(300_000), Ordering::Relaxed);
+            if keepalive.take_turn(now, DISPLAY_KEEPALIVE_INTERVAL_US) {
+                on_display_activity();
+            }
+        }
+    }
+
+    fn gone(&self, slot: usize) {
+        self.until[slot].store(0, Ordering::Relaxed);
+    }
 
     fn maps_keys(&self, mode: mouse::ControlsMode, ever_used: bool, now: u64) -> bool {
         match mode {
-            mouse::ControlsMode::Auto => !self.0.iter().any(|until| now < until.load(Ordering::Relaxed)),
+            mouse::ControlsMode::Auto => {
+                !self.until.iter().any(|until| now < until.load(Ordering::Relaxed))
+            }
             mouse::ControlsMode::Mnk => true,
             // Preserve the legacy keyboard stand-in in pad mode.
             mouse::ControlsMode::Pad => !ever_used,
@@ -305,6 +381,37 @@ fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_ano
     activity.gone(1);
     assert!(activity.maps_keys(Auto, true, 610_001));
     assert!(!activity.maps_keys(Pad, true, 610_001));
+}
+
+#[cfg(test)]
+#[test]
+fn gamepad_activity_resets_display_timeout_throttled_and_ignores_idle_drift() {
+    let activity = PadActivity::new();
+    let keepalive = DisplayKeepalive::new();
+    let mut resets = 0u32;
+
+    // Minor stick drift below the 0.25 deadzone must not reset the display timer.
+    let drift = PadState { left_x: 0.20, right_y: -0.24, ..Default::default() };
+    activity.observe_with(0, &drift, 0, &keepalive, || resets += 1);
+    assert_eq!(resets, 0);
+
+    // First real gamepad press resets immediately (even at t = 0).
+    let pressed = PadState { buttons: A, ..Default::default() };
+    activity.observe_with(0, &pressed, 0, &keepalive, || resets += 1);
+    assert_eq!(resets, 1);
+
+    // Subsequent presses within the 30 s window are throttled.
+    activity.observe_with(0, &pressed, 1_000_000, &keepalive, || resets += 1);
+    activity.observe_with(1, &pressed, DISPLAY_KEEPALIVE_INTERVAL_US - 1, &keepalive, || resets += 1);
+    assert_eq!(resets, 1);
+
+    // Once the 30 s interval elapses, active gamepad input resets again.
+    activity.observe_with(0, &pressed, DISPLAY_KEEPALIVE_INTERVAL_US, &keepalive, || resets += 1);
+    assert_eq!(resets, 2);
+
+    // Going idle afterwards produces no further resets.
+    activity.observe_with(0, &PadState::default(), DISPLAY_KEEPALIVE_INTERVAL_US * 3, &keepalive, || resets += 1);
+    assert_eq!(resets, 2);
 }
 /// Per host slot: the times the host's state for it changed (its packet
 /// number), since the last report.
