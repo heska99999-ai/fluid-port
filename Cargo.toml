@@ -43,7 +43,7 @@ zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 # Whole-buffer C libdeflate for DirectStorage zlib chunks (Apache-2.0, `cc`-built).
 # Pinned to 1.26.1 because libdeflate-sys 1.27.0 pulls in C11 `<stdatomic.h>` without `/std:c11` on MSVC.
 libdeflater = "=1.26.1"
-walkdir = "2.5.1"
+walkdir = "3.0.0"
 # C libopus static build (BSD-3-Clause, bundled CMake + AVX2/SSE4.1 SIMD).
 opusic-sys = "0.7.9"
 # The `larp` binary's global allocator (MIT; Microsoft's mimalloc, built
