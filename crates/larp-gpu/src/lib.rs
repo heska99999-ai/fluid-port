@@ -16,12 +16,14 @@
 //! `present` (swap chain).
 
 mod submitzones;
+mod submitahead;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
 mod askwhy;
 mod texheap;
+mod workers;
 mod barriers;
 mod byteviews;
 mod pix;
@@ -40,6 +42,7 @@ pub mod pager;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
+mod detile_gpu;
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
@@ -51,6 +54,7 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+pub mod rr;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
 pub mod mfg;

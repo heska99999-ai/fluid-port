@@ -1,11 +1,86 @@
 //! Partitioned overlap-save frequency-domain convolution for mono 1024-sample
 //! `chad.dll` reverb streams.
 
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use super::fft::{
     CFFT_HALF, FFT_SIZE, HALF_BINS, IFFT_SCALE, Spectrum, bit_reverse_swap, c2r_pack, fft_plan,
     fft1024, pack_zero_padded_input, r2c_unpack,
 };
 use super::{BLOCK_SIZE, CONVOLUTION, StreamDesc};
+
+#[cfg(target_arch = "x86_64")]
+unsafe extern "C" {
+    fn larp_c_dsp_sanitize_and_check_silent(input: *const f32, clean: *mut f32) -> i32;
+    fn larp_c_dsp_fft1024(
+        re: *mut f32,
+        im: *mut f32,
+        tw_re: *const f32,
+        tw_im: *const f32,
+        inverse: i32,
+        skip_stage0: i32,
+    );
+    fn larp_c_dsp_r2c_unpack(
+        src_re: *const f32,
+        src_im: *const f32,
+        dst_re: *mut f32,
+        dst_im: *mut f32,
+        r2c_re: *const f32,
+        r2c_im: *const f32,
+    );
+    fn larp_c_dsp_c2r_pack(re: *mut f32, im: *mut f32, r2c_re: *const f32, r2c_im: *const f32);
+    fn larp_c_dsp_cmul_set(
+        dst_re: *mut f32,
+        dst_im: *mut f32,
+        x_re: *const f32,
+        x_im: *const f32,
+        h_re: *const f32,
+        h_im: *const f32,
+    );
+    fn larp_c_dsp_cmul_acc(
+        dst_re: *mut f32,
+        dst_im: *mut f32,
+        x_re: *const f32,
+        x_im: *const f32,
+        h_re: *const f32,
+        h_im: *const f32,
+    );
+}
+
+/// Whether the native C + AVX2/FMA audio DSP kernels (`c_dsp/dsp_avx2.c`) are
+/// enabled (`LARP_C_DSP=0` disables for A/B; default ON when AVX2+FMA present).
+#[inline]
+fn c_dsp_enabled() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static ENABLED: AtomicU8 = AtomicU8::new(u8::MAX);
+        let cached = ENABLED.load(Ordering::Relaxed);
+        if cached != u8::MAX {
+            return cached != 0;
+        }
+        let env_on = !matches!(
+            std::env::var("LARP_C_DSP")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("0" | "false" | "off" | "no")
+        );
+        let on = env_on
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma");
+        ENABLED.store(u8::from(on), Ordering::Relaxed);
+        if on {
+            tracing::info!("perf: native C/AVX2 audio DSP FFT & convolution (LARP_C_DSP=0 to disable)");
+        }
+        on
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
 
 const IR_SENTINEL: u32 = 0xFFFF_ACE1;
 
@@ -93,15 +168,27 @@ impl ConvolutionState {
         // A sample that is not finite is silence: once in the spectra ring
         // it would turn every output sample to NaN for as many blocks as the
         // response has partitions (#5132).
+        let use_c_dsp = c_dsp_enabled();
         let mut clean = [0.0f32; BLOCK_SIZE];
-        let mut input_silent = true;
-        for (c, &s) in clean.iter_mut().zip(input) {
-            let v = if s.is_finite() { s } else { 0.0 };
-            *c = v;
-            if v != 0.0 {
-                input_silent = false;
+        let input_silent = if use_c_dsp {
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: `input` and `clean` both hold `BLOCK_SIZE` (1024) f32 samples; AVX2 checked.
+            unsafe {
+                larp_c_dsp_sanitize_and_check_silent(input.as_ptr(), clean.as_mut_ptr()) != 0
             }
-        }
+            #[cfg(not(target_arch = "x86_64"))]
+            unreachable!()
+        } else {
+            let mut silent = true;
+            for (c, &s) in clean.iter_mut().zip(input) {
+                let v = if s.is_finite() { s } else { 0.0 };
+                *c = v;
+                if v != 0.0 {
+                    silent = false;
+                }
+            }
+            silent
+        };
 
         if input_silent {
             if self.ring_nonzero[head] {
@@ -117,8 +204,31 @@ impl ConvolutionState {
         } else {
             let plan = fft_plan();
             pack_zero_padded_input(&clean, &mut self.fft_buf, plan);
-            fft1024::<false, true>(&mut self.fft_buf, plan);
-            r2c_unpack(&self.fft_buf, &mut self.ring[head], plan);
+            if use_c_dsp {
+                #[cfg(target_arch = "x86_64")]
+                // SAFETY: `Spectrum` is `#[repr(C, align(32))]` with 1024-bin SoA arrays; AVX2 checked.
+                unsafe {
+                    larp_c_dsp_fft1024(
+                        self.fft_buf.re.as_mut_ptr(),
+                        self.fft_buf.im.as_mut_ptr(),
+                        plan.fwd_twiddles.re.as_ptr(),
+                        plan.fwd_twiddles.im.as_ptr(),
+                        0,
+                        1,
+                    );
+                    larp_c_dsp_r2c_unpack(
+                        self.fft_buf.re.as_ptr(),
+                        self.fft_buf.im.as_ptr(),
+                        self.ring[head].re.as_mut_ptr(),
+                        self.ring[head].im.as_mut_ptr(),
+                        plan.r2c_re.as_ptr(),
+                        plan.r2c_im.as_ptr(),
+                    );
+                }
+            } else {
+                fft1024::<false, true>(&mut self.fft_buf, plan);
+                r2c_unpack(&self.fft_buf, &mut self.ring[head], plan);
+            }
             if !self.ring_nonzero[head] {
                 self.ring_nonzero[head] = true;
                 self.nonzero_count += 1;
@@ -145,9 +255,31 @@ impl ConvolutionState {
         self.ring_head = ring_next(head, n);
 
         let plan = fft_plan();
-        c2r_pack(&mut self.fft_buf, plan);
-        bit_reverse_swap(&mut self.fft_buf, plan);
-        fft1024::<true, false>(&mut self.fft_buf, plan);
+        if use_c_dsp {
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: `Spectrum` is `#[repr(C, align(32))]` with 1024-bin SoA arrays; AVX2 checked.
+            unsafe {
+                larp_c_dsp_c2r_pack(
+                    self.fft_buf.re.as_mut_ptr(),
+                    self.fft_buf.im.as_mut_ptr(),
+                    plan.r2c_re.as_ptr(),
+                    plan.r2c_im.as_ptr(),
+                );
+                bit_reverse_swap(&mut self.fft_buf, plan);
+                larp_c_dsp_fft1024(
+                    self.fft_buf.re.as_mut_ptr(),
+                    self.fft_buf.im.as_mut_ptr(),
+                    plan.inv_twiddles.re.as_ptr(),
+                    plan.inv_twiddles.im.as_ptr(),
+                    1,
+                    0,
+                );
+            }
+        } else {
+            c2r_pack(&mut self.fft_buf, plan);
+            bit_reverse_swap(&mut self.fft_buf, plan);
+            fft1024::<true, false>(&mut self.fft_buf, plan);
+        }
 
         let gain_start = gains[0];
         let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
@@ -165,6 +297,21 @@ impl ConvolutionState {
 #[inline]
 fn cmul_set(dst: &mut Spectrum, x: &Spectrum, h: &Spectrum) {
     #[cfg(target_arch = "x86_64")]
+    if c_dsp_enabled() {
+        // SAFETY: `Spectrum` is `#[repr(C, align(32))]` with 1024 bins; AVX2+FMA checked.
+        unsafe {
+            larp_c_dsp_cmul_set(
+                dst.re.as_mut_ptr(),
+                dst.im.as_mut_ptr(),
+                x.re.as_ptr(),
+                x.im.as_ptr(),
+                h.re.as_ptr(),
+                h.im.as_ptr(),
+            );
+        }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
         // SAFETY: AVX2+FMA checked above; Spectrum is align(32) with HALF_BINS = 1024 (128x8).
         unsafe { cmul_set_avx2(dst, x, h) };
@@ -175,6 +322,21 @@ fn cmul_set(dst: &mut Spectrum, x: &Spectrum, h: &Spectrum) {
 
 #[inline]
 fn cmul_acc(dst: &mut Spectrum, x: &Spectrum, h: &Spectrum) {
+    #[cfg(target_arch = "x86_64")]
+    if c_dsp_enabled() {
+        // SAFETY: `Spectrum` is `#[repr(C, align(32))]` with 1024 bins; AVX2+FMA checked.
+        unsafe {
+            larp_c_dsp_cmul_acc(
+                dst.re.as_mut_ptr(),
+                dst.im.as_mut_ptr(),
+                x.re.as_ptr(),
+                x.im.as_ptr(),
+                h.re.as_ptr(),
+                h.im.as_ptr(),
+            );
+        }
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
         // SAFETY: AVX2+FMA checked above; Spectrum is align(32) with HALF_BINS = 1024 (128x8).
@@ -947,5 +1109,95 @@ mod tests {
                 ref_med / scalar_med
             );
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn c_dsp_avx2_matches_scalar_reference_bit_for_bit() {
+        if !c_dsp_enabled() {
+            return;
+        }
+        let plan = fft_plan();
+        // 1. sanitize_and_check_silent: NaN, +Inf, -Inf, -0.0, finite
+        let mut raw = [0.0f32; BLOCK_SIZE];
+        raw[0] = -0.0;
+        raw[7] = f32::NAN;
+        raw[513] = f32::INFINITY;
+        raw[1023] = f32::NEG_INFINITY;
+        let mut clean = [1.0f32; BLOCK_SIZE];
+        let silent = unsafe { larp_c_dsp_sanitize_and_check_silent(raw.as_ptr(), clean.as_mut_ptr()) };
+        assert_eq!(silent, 1);
+        assert!(clean.iter().all(|&v| v == 0.0));
+
+        raw[333] = 0.25;
+        let silent2 = unsafe { larp_c_dsp_sanitize_and_check_silent(raw.as_ptr(), clean.as_mut_ptr()) };
+        assert_eq!(silent2, 0);
+        assert_eq!(clean[333], 0.25);
+        assert_eq!(clean[7], 0.0);
+
+        // 2. fft1024 forward (skip_stage0=true) + r2c_unpack + c2r_pack + fft1024 inverse
+        let samples: [f32; BLOCK_SIZE] = std::array::from_fn(|i| ((i * 29 + 5) as f32 * 0.017).sin());
+        let mut buf_c = Box::new(Spectrum::ZERO);
+        let mut buf_rs = Box::new(Spectrum::ZERO);
+        pack_zero_padded_input(&samples, &mut buf_c, plan);
+        pack_zero_padded_input(&samples, &mut buf_rs, plan);
+
+        fft1024::<false, true>(&mut buf_rs, plan);
+        unsafe {
+            larp_c_dsp_fft1024(
+                buf_c.re.as_mut_ptr(),
+                buf_c.im.as_mut_ptr(),
+                plan.fwd_twiddles.re.as_ptr(),
+                plan.fwd_twiddles.im.as_ptr(),
+                0,
+                1,
+            );
+        }
+        assert_eq!(buf_c.re, buf_rs.re, "fwd fft1024 re mismatch");
+        assert_eq!(buf_c.im, buf_rs.im, "fwd fft1024 im mismatch");
+
+        let mut unp_c = Box::new(Spectrum::ZERO);
+        let mut unp_rs = Box::new(Spectrum::ZERO);
+        r2c_unpack(&buf_rs, &mut unp_rs, plan);
+        unsafe {
+            larp_c_dsp_r2c_unpack(
+                buf_c.re.as_ptr(),
+                buf_c.im.as_ptr(),
+                unp_c.re.as_mut_ptr(),
+                unp_c.im.as_mut_ptr(),
+                plan.r2c_re.as_ptr(),
+                plan.r2c_im.as_ptr(),
+            );
+        }
+        assert_eq!(unp_c.re, unp_rs.re, "r2c_unpack re mismatch");
+        assert_eq!(unp_c.im, unp_rs.im, "r2c_unpack im mismatch");
+
+        c2r_pack(&mut unp_rs, plan);
+        unsafe {
+            larp_c_dsp_c2r_pack(
+                unp_c.re.as_mut_ptr(),
+                unp_c.im.as_mut_ptr(),
+                plan.r2c_re.as_ptr(),
+                plan.r2c_im.as_ptr(),
+            );
+        }
+        assert_eq!(unp_c.re, unp_rs.re, "c2r_pack re mismatch");
+        assert_eq!(unp_c.im, unp_rs.im, "c2r_pack im mismatch");
+
+        bit_reverse_swap(&mut unp_rs, plan);
+        bit_reverse_swap(&mut unp_c, plan);
+        fft1024::<true, false>(&mut unp_rs, plan);
+        unsafe {
+            larp_c_dsp_fft1024(
+                unp_c.re.as_mut_ptr(),
+                unp_c.im.as_mut_ptr(),
+                plan.inv_twiddles.re.as_ptr(),
+                plan.inv_twiddles.im.as_ptr(),
+                1,
+                0,
+            );
+        }
+        assert_eq!(unp_c.re, unp_rs.re, "inv fft1024 re mismatch");
+        assert_eq!(unp_c.im, unp_rs.im, "inv fft1024 im mismatch");
     }
 }

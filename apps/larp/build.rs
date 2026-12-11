@@ -111,7 +111,19 @@ fn compile(
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
-    command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt_flag, "-Qstrip_reflect", "-Qstrip_debug"]);
+    command.args([
+        "-nologo",
+        "-T",
+        profile,
+        "-E",
+        "main",
+        "-HV",
+        "2021",
+        "-enable-16bit-types",
+        opt_flag,
+        "-Qstrip_reflect",
+        "-Qstrip_debug",
+    ]);
     if let Some(size) = heap_size {
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.

@@ -36,6 +36,8 @@
 //!   stays there. Not by the view's kind alone: a program can hold a
 //!   writable view of memory its read-only views lie in (one of the whole
 //!   graphics heap, where its constants are).
+//! - [`HOIST`] is not a pass of this module: after them, `bitcode::hoist`
+//!   moves a grouped mesh program's common work out of its pass loop.
 //!
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -68,10 +70,16 @@ pub const FIXED: u32 = 64;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
+/// After the passes over the module, in a mesh program run in passes of a
+/// smaller host group (`lower.rs`, `mesh_group_of`): the work every thread of
+/// the group does alike moves out of the pass loop (`bitcode::hoist`; not in a
+/// program that writes memory, and no wave operation whose result depends on
+/// the lanes that run it).
+pub const HOIST: u32 = 128;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
 /// Every pass.
-pub const ALL: u32 = MODULE | FIRST;
+pub const ALL: u32 = MODULE | FIRST | HOIST;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").

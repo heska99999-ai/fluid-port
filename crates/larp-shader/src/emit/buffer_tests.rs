@@ -178,6 +178,11 @@ mod gpu {
         [0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1), (soffset as u32) << 25]
     }
 
+    /// VOP2 `op vdst, src0, vsrc1` (`src0`: 0..105 = SGPR, 256..511 = VGPR).
+    const fn vop2(op: u8, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
+        (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
     /// A one-thread console compute program: 4 dwords of root constants in
     /// `s0..s3` (copied to `v1..v4`), the descriptor of a raw buffer from a
     /// table (user data `s4`) in `s[8:11]`; runs `body`, then stores `v0` to
@@ -746,6 +751,64 @@ mod gpu {
         }
     }
 
+    /// f32 bit patterns for the f16 narrowing tests: a sweep over all of them, and per sign
+    /// and exponent the mantissas at each bit edge (ties, the denormal and overflow edges).
+    fn f16_cases() -> Vec<u32> {
+        let mut xs: Vec<u32> = (0..=u32::MAX).step_by(65_521).collect();
+        for sign in [0, 0x8000_0000] {
+            for e in 0..=255u32 {
+                for j in 0..23 {
+                    for m in [1u32 << j, (1 << j) - 1, (1 << j) | 1, 3 << j, 0x7F_FFFF >> j, 0x7F_FFFF ^ (1 << j)] {
+                        xs.push(sign | e << 23 | (m & 0x7F_FFFF));
+                    }
+                }
+            }
+        }
+        xs
+    }
+
+    /// `LARP_F16_SHORT`: the short f16 narrowing (the default) gives the bits of the long
+    /// form (`LARP_F16_SHORT=0`) on the hardware and WARP, for every class of f32 and both
+    /// roundings: toward zero (`v_cvt_pkrtz_f16_f32`, two inputs a case) and to nearest even
+    /// (`v_cvt_f16_f32` under MODE's default).
+    #[test]
+    fn f16_short_form_matches_the_long_form() {
+        let xs = f16_cases();
+        let pairs: Vec<[u32; 4]> = xs.chunks(2).map(|p| [p[0], *p.get(1).unwrap_or(&0), 0, 0]).collect();
+        let singles: Vec<[u32; 4]> = xs.iter().map(|&x| [x, 0, 0, 0]).collect();
+        let prev_native_f16 = lower::TEST_HOST_NATIVE_F16.replace(Some(false));
+        // v_cvt_pkrtz_f16_f32 v0, v1, v2; v_cvt_f16_f32 v0, v1
+        for (what, body, cases) in [
+            ("toward zero", vop2(0x2F, 0, vgpr(1), 2), &pairs),
+            ("to nearest even", vop1(0x0A, 0, vgpr(1)), &singles),
+        ] {
+            let was = lower::TEST_F16_SHORT.replace(Some(false));
+            let long = build_valu_cs(&[body]);
+            lower::TEST_F16_SHORT.set(Some(true));
+            let short = build_valu_cs(&[body]);
+            lower::TEST_F16_SHORT.set(was);
+            assert_ne!(long.dxil, short.dxil, "{what}: the switch changes nothing");
+            let mut want = std::collections::HashMap::new();
+            run_cases(&long, cases, |backend, case, got| {
+                want.insert((backend.to_owned(), case), got);
+            });
+            let (mut bad, mut mismatches, mut checked) = (Vec::new(), 0usize, 0usize);
+            run_cases(&short, cases, |backend, case, got| {
+                let w = want[&(backend.to_owned(), case)];
+                checked += 1;
+                if got != w {
+                    mismatches += 1;
+                }
+                if got != w && bad.len() < 40 {
+                    bad.push(format!("{backend}: {:#010x} {:#010x}: short {got:#010x}, long {w:#010x}", case[0], case[1]));
+                }
+            });
+            assert_eq!(mismatches, 0, "{what}: {mismatches} mismatches:\n{}", bad.join("\n"));
+            eprintln!("{what}: {} cases, {checked} results compared", cases.len());
+        }
+        lower::TEST_HOST_NATIVE_F16.set(prev_native_f16);
+    }
+
     /// d16 data through a typed view the program picks from the view heap,
     /// as the face network keeps its tensors (`R16G16B16A16_UINT`): stored
     /// (`buffer_store_format_d16_xyzw` at element 0 of the unordered view at
@@ -801,6 +864,39 @@ mod gpu {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    mod lds_meet_all_tests {
+        /// Restores the previous `LARP_LDS_MEET_ALL` test override on drop.
+        struct ResetMeetAll(Option<bool>);
+        impl Drop for ResetMeetAll {
+            fn drop(&mut self) {
+                crate::emit::lower::set_test_lds_meet_all(self.0);
+            }
+        }
+
+        /// The test seam drives `lds_meet_all_enabled`, so translation tests can force the flag
+        /// on or off without touching the process environment (its `OnceLock` reads the env once).
+        #[test]
+        fn test_seam_overrides_enabled() {
+            let prev = crate::emit::lower::set_test_lds_meet_all(Some(true));
+            let _guard = ResetMeetAll(prev);
+            assert!(crate::emit::lower::lds_meet_all_enabled());
+            crate::emit::lower::set_test_lds_meet_all(Some(false));
+            assert!(!crate::emit::lower::lds_meet_all_enabled());
+        }
+
+        /// `LARP_LDS_MEET_ALL` changes translation output, so it must be in `SWITCHES`: that is
+        /// what folds it into the shader-cache key (`shader_cache::build`) and the pipeline
+        /// manifest (`translation_settings`). Without it, a warm cache serves DXIL translated
+        /// under the other setting and toggling the flag does nothing until caches are cleared.
+        #[test]
+        fn in_switches_so_cache_key_covers_it() {
+            assert!(
+                crate::SWITCHES.contains(&"LARP_LDS_MEET_ALL"),
+                "LARP_LDS_MEET_ALL must stay in SWITCHES or a warm cache serves stale DXIL when it is toggled",
+            );
+        }
     }
 
     const VCC_LO: u32 = 106;
@@ -980,6 +1076,17 @@ mod gpu {
     /// `v0` through `s[12:15]`. It exports nothing. Translated as `emit` does, and validated
     /// where `dxil.dll` is. The heap handles it made.
     fn mesh_handles_of(body: &[u32]) -> Vec<(bool, bool)> {
+        let shader = mesh_emit(body, 32);
+        assert_eq!(super::super::WIDENED.get(), 0, "a mesh program is not widened");
+        let _ = shader;
+        let handles = super::super::shader::HEAP_HANDLES.with(|h| h.take());
+        assert!(!handles.is_empty(), "no heap handle made");
+        handles
+    }
+
+    /// The mesh program of [`mesh_handles_of`] with a console group of `threads`, translated
+    /// as `emit` does and validated where `dxil.dll` is.
+    fn mesh_emit(body: &[u32], threads: u32) -> HostShader {
         let mut words = vec![s_mov_b32(9, 0x80)];
         words.extend_from_slice(&s_load_dwordx4(12, 8));
         // v_mbcnt_lo_u32_b32 v0, -1, 0
@@ -1012,7 +1119,7 @@ mod gpu {
             io: StageIo::Ms(crate::native::MeshIo {
                 outputs: Vec::new(),
                 clip_cntl: 0,
-                threads: 32,
+                threads,
                 max_vertices: 3,
                 max_primitives: 1,
                 topology: 2,
@@ -1029,14 +1136,88 @@ mod gpu {
         super::super::WIDENED.set(0);
         let shader = super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
         assert_eq!(shader.stage, HwStage::Ms);
-        assert_eq!(super::super::WIDENED.get(), 0, "a mesh program is not widened");
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
             v.validate(&mut copy).expect("DXIL validation failed");
         }
-        let handles = super::super::shader::HEAP_HANDLES.with(|h| h.take());
-        assert!(!handles.is_empty(), "no heap handle made");
-        handles
+        shader
+    }
+
+    /// The host group a mesh program is declared with (PSV0).
+    fn declared_threads(dxil: &[u8]) -> Option<u32> {
+        let c = crate::dxbc::Container::parse(dxil).expect("container");
+        let psv = c.part(crate::dxbc::FourCC::PSV0).expect("PSV0").data;
+        crate::dxbc::u32_at(psv, 4 + 36).ok()
+    }
+
+    /// Mesh programs in passes (`lower::mesh_group_of`): on an NVIDIA host of 32-lane waves,
+    /// [`mesh_emit`] with a console group of 128 is declared with 32 threads by default, each
+    /// running 4 passes, and validates; `LARP_MESH_GROUP=0` gives the form with 128 threads. A
+    /// console group of 32 keeps its form. On a host of 64-lane waves, and on a host of 32-lane
+    /// waves that is not NVIDIA's, the default is the form of `LARP_MESH_GROUP=0`, byte for byte.
+    #[test]
+    fn a_mesh_group_of_128_runs_in_passes_of_32_host_threads() {
+        let was = (
+            lower::TEST_HOST_WAVE32.replace(Some(true)),
+            lower::TEST_MESH_GROUP.replace(None),
+            lower::TEST_HOST_NVIDIA.replace(Some(true)),
+        );
+        let grouped = mesh_emit(&[], 128).dxil;
+        assert_eq!(declared_threads(&grouped), Some(32));
+        let plain32 = mesh_emit(&[], 32).dxil;
+        lower::TEST_MESH_GROUP.set(Some(false));
+        let off = mesh_emit(&[], 128).dxil;
+        assert_eq!(declared_threads(&off), Some(128));
+        assert_ne!(grouped, off);
+        // a console group of 32: not more threads than the host group
+        assert_eq!(mesh_emit(&[], 32).dxil, plain32);
+        // a host of 64-lane waves: as with the switch off
+        lower::TEST_HOST_WAVE32.set(Some(false));
+        let wide_off = mesh_emit(&[], 128).dxil;
+        lower::TEST_MESH_GROUP.set(None);
+        let wide = mesh_emit(&[], 128).dxil;
+        assert_eq!(wide, wide_off);
+        assert_eq!(declared_threads(&wide), Some(128));
+        // a host of 32-lane waves that is not NVIDIA's: as with the switch off
+        lower::TEST_HOST_WAVE32.set(Some(true));
+        lower::TEST_HOST_NVIDIA.set(Some(false));
+        let other = mesh_emit(&[], 128).dxil;
+        lower::TEST_MESH_GROUP.set(Some(false));
+        assert_eq!(mesh_emit(&[], 128).dxil, other);
+        assert_eq!(declared_threads(&other), Some(128));
+        lower::TEST_HOST_WAVE32.set(was.0);
+        lower::TEST_MESH_GROUP.set(was.1);
+        lower::TEST_HOST_NVIDIA.set(was.2);
+    }
+
+    /// The hoist (`LARP_SHADER_OPT` bit 128, `bitcode::hoist`) leaves a program that writes
+    /// memory as it is: [`mesh_emit`] (console group 128 on an NVIDIA host of 32-lane waves, in
+    /// passes) stores to a buffer, and its translation is byte for byte the same with the bit
+    /// and without; a program not in passes is the same with it or without too. (What it moves
+    /// in a program that writes nothing: `bitcode::hoist`'s tests.)
+    #[test]
+    fn hoisting_leaves_a_program_that_writes_memory_and_one_not_in_passes_as_they_are() {
+        use super::super::TEST_SHADER_OPT;
+        use super::super::bitcode::opt::{ALL, HOIST};
+        let was = (
+            lower::TEST_HOST_WAVE32.replace(Some(true)),
+            lower::TEST_MESH_GROUP.replace(None),
+            lower::TEST_HOST_NVIDIA.replace(Some(true)),
+            TEST_SHADER_OPT.replace(Some(ALL)),
+        );
+        let with_bit = mesh_emit(&[], 128).dxil;
+        assert_eq!(declared_threads(&with_bit), Some(32));
+        TEST_SHADER_OPT.set(Some(ALL & !HOIST));
+        assert_eq!(mesh_emit(&[], 128).dxil, with_bit, "a program that stores was hoisted");
+        // not in passes: the bit does nothing
+        lower::TEST_MESH_GROUP.set(Some(false));
+        let plain = mesh_emit(&[], 128).dxil;
+        TEST_SHADER_OPT.set(Some(ALL));
+        assert_eq!(mesh_emit(&[], 128).dxil, plain);
+        lower::TEST_HOST_WAVE32.set(was.0);
+        lower::TEST_MESH_GROUP.set(was.1);
+        lower::TEST_HOST_NVIDIA.set(was.2);
+        TEST_SHADER_OPT.set(was.3);
     }
 
     /// A console mesh program of `threads` lanes (waves of 64 lanes with `wave64`) that

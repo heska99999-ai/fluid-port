@@ -2448,6 +2448,36 @@ pub(crate) fn host_copy_made(this: This) -> Option<std::sync::Arc<HostTexture>> 
     hosted_ref(this, false).map(|(host, _)| host.clone())
 }
 
+/// Keeps a title texture referenced until dropped.
+pub(crate) struct Held(This);
+
+// SAFETY: `This` is a synchronized refcounted title resource address.
+unsafe impl Send for Held {}
+
+impl Held {
+    pub(crate) fn get(&self) -> This {
+        self.0
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        resource_release(self.0);
+    }
+}
+
+/// Pins a live title texture at `address` if it is still registered in the
+/// texture table.
+pub(crate) fn held_texture(address: usize) -> Option<Held> {
+    if address == 0 {
+        return None;
+    }
+    let all = textures();
+    let this = address as This;
+    // SAFETY: a registered texture cannot finish dropping while this table is locked.
+    (all.contains(&address) && unsafe { crate::object::add_ref_alive(this) }).then(|| Held(this))
+}
+
 /// Whether `this` is one of our resources (a pointer the title hands back).
 pub(crate) fn is_resource(this: This) -> bool {
     // SAFETY: the caller's pointer is an object of ours or null.
@@ -2630,23 +2660,52 @@ fn host_texture(
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
         let mut texture: Option<ID3D12Resource> = None;
-        if let Some((pool_heap, offset)) = &in_pool {
-            let _zone = larp_tracy::zone!("host texture: CreatePlacedResource2");
-            // SAFETY: as the committed creation below, in a live heap at
-            // an offset of its layout's.
-            let made = unsafe {
-                device.CreatePlacedResource2(
-                    pool_heap,
-                    *offset,
-                    &desc1,
-                    D3D12_BARRIER_LAYOUT(state as i32),
-                    clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
-                    (!formats.is_empty()).then_some(formats.as_slice()),
-                    &mut texture,
-                )
+        if let Some(place) = &in_pool {
+            let offset = match place {
+                crate::poolheap::Where::Placed(_, offset) => *offset,
+                crate::poolheap::Where::Tiled(..) => 0,
+            };
+            let made = match place {
+                crate::poolheap::Where::Placed(pool_heap, offset) => {
+                    let _zone = larp_tracy::zone!("host texture: CreatePlacedResource2");
+                    // SAFETY: as the committed creation below, in a live heap at
+                    // an offset of its layout's.
+                    unsafe {
+                        device.CreatePlacedResource2(
+                            pool_heap,
+                            *offset,
+                            &desc1,
+                            D3D12_BARRIER_LAYOUT(state as i32),
+                            clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                            (!formats.is_empty()).then_some(formats.as_slice()),
+                            &mut texture,
+                        )
+                    }
+                }
+                crate::poolheap::Where::Tiled(..) => {
+                    let _zone = larp_tracy::zone!("host texture: CreateReservedResource2");
+                    let reserved = crate::poolheap::reserved_desc(&plain);
+                    // SAFETY: as the committed creation below, a texture
+                    // in 64 KiB tiles; its tiles are mapped before any list
+                    // that uses it runs (`crate::poolheap::map`).
+                    unsafe {
+                        device.CreateReservedResource2(
+                            &reserved,
+                            D3D12_BARRIER_LAYOUT(state as i32),
+                            clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                            None::<&ID3D12ProtectedResourceSession>,
+                            (!formats.is_empty()).then_some(formats.as_slice()),
+                            &mut texture,
+                        )
+                    }
+                }
+            };
+            let held = |t: &ID3D12Resource| match place {
+                crate::poolheap::Where::Placed(pool_heap, _) => crate::poolheap::hold(t, pool_heap),
+                crate::poolheap::Where::Tiled(pool_heap, tiles) => crate::poolheap::map(t, pool_heap, tiles),
             };
             match (made, texture.take()) {
-                (Ok(()), Some(t)) if crate::poolheap::hold(&t, pool_heap) => {
+                (Ok(()), Some(t)) if held(&t) => {
                     pooled.set(true);
                     return Ok(Some(t));
                 }

@@ -143,7 +143,7 @@ fn avx2_flag() -> u32 {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn install() {
+fn install() -> bool {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_IN_PAGE_ERROR, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
@@ -170,23 +170,148 @@ fn install() {
             EXCEPTION_CONTINUE_EXECUTION
         }
     }
-    static ONCE: std::sync::Once = std::sync::Once::new();
+    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // SAFETY: the handler reads the exception and moves only a thread that
     // faulted inside our copy instruction range to that routine's failure return.
-    ONCE.call_once(|| unsafe {
-        AddVectoredExceptionHandler(1, Some(on_fault));
-    });
+    *INSTALLED.get_or_init(|| unsafe { !AddVectoredExceptionHandler(1, Some(on_fault)).is_null() })
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+unsafe extern "C" {
+    fn larp_c_copy_wc_nt(dst: *mut u8, src: *const u8, len: usize);
+    fn larp_c_first_diff(a: *const u8, b: *const u8, len: usize) -> usize;
+    fn larp_c_last_diff(a: *const u8, b: *const u8, len: usize) -> usize;
+    fn larp_c_decode_table_run(src: *const u32, dst: *mut u32, n: usize, class_bits: u32) -> u32;
+    fn larp_c_bufobj_dirty_spans(
+        prev: *const u8,
+        cur: *const u8,
+        len: usize,
+        out_pairs: *mut usize,
+        out_cap: usize,
+    ) -> usize;
+    fn larp_c_met_in_slice(
+        triples: *const u64,
+        n: usize,
+        stamp: u64,
+        start: u64,
+        end: u64,
+    ) -> i32;
+}
+
+/// Whether the native C + AVX2 hot-path kernels (`d3d12ma/simd_hot.c`) are
+/// enabled (`LARP_C_SIMD=0` disables for A/B; default ON when AVX2 is present).
+#[inline]
+pub(crate) fn c_simd_enabled() -> bool {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        static ENABLED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+        let cached = ENABLED.load(std::sync::atomic::Ordering::Relaxed);
+        if cached != u8::MAX {
+            return cached != 0;
+        }
+        let env_on = !matches!(
+            std::env::var("LARP_C_SIMD")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("0" | "false" | "off" | "no")
+        );
+        let on = env_on && avx2_flag() != 0;
+        ENABLED.store(u8::from(on), std::sync::atomic::Ordering::Relaxed);
+        if on {
+            tracing::info!("perf: native C/AVX2 GPU hot paths (LARP_C_SIMD=0 to disable)");
+        }
+        on
+    }
+    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
+/// Native C/AVX2 forward byte-difference scan (`None` if identical).
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[inline]
+pub(crate) fn c_first_diff(a: &[u8], b: &[u8]) -> Option<usize> {
+    let len = a.len().min(b.len());
+    // SAFETY: both slices have at least `len` valid bytes and AVX2 was checked.
+    let idx = unsafe { larp_c_first_diff(a.as_ptr(), b.as_ptr(), len) };
+    (idx < len).then_some(idx)
+}
+
+/// Native C/AVX2 reverse byte-difference scan (`None` if identical).
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[inline]
+pub(crate) fn c_last_diff(a: &[u8], b: &[u8]) -> Option<usize> {
+    let len = a.len().min(b.len());
+    // SAFETY: both slices have at least `len` valid bytes and AVX2 was checked.
+    let idx = unsafe { larp_c_last_diff(a.as_ptr(), b.as_ptr(), len) };
+    (idx < len).then_some(idx)
+}
+
+/// Native C/AVX2 8-wide descriptor-table run decoder; returns max decoded index.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[inline]
+pub(crate) unsafe fn c_decode_table_run(src: *const u32, dst: *mut u32, n: usize, class_bits: u32) -> u32 {
+    // SAFETY: caller guarantees `src` is readable for `n` u32s and `dst` is writable for `n` u32s.
+    unsafe { larp_c_decode_table_run(src, dst, n, class_bits) }
+}
+
+/// Native C/AVX2 256-byte block dirty-span scanner with prefetch; returns
+/// `true` if spans fit in stack scratch and were appended into `out`.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[inline]
+pub(crate) fn c_bufobj_dirty_spans(prev: &[u8], cur: &[u8], out: &mut Vec<(usize, usize)>) -> bool {
+    const STACK_CAP: usize = 128;
+    let mut pairs = [0usize; STACK_CAP * 2];
+    let len = prev.len().min(cur.len());
+    // SAFETY: `prev` and `cur` are valid for `len` bytes; `pairs` holds `STACK_CAP` pairs.
+    let count = unsafe { larp_c_bufobj_dirty_spans(prev.as_ptr(), cur.as_ptr(), len, pairs.as_mut_ptr(), STACK_CAP) };
+    if count == usize::MAX {
+        return false;
+    }
+    out.reserve(count);
+    for i in 0..count {
+        out.push((pairs[2 * i], pairs[2 * i + 1]));
+    }
+    true
+}
+
+/// Native C/AVX2 backward interval-overlap scan over monotonic `(seq, start, end)`
+/// triples: returns `1` on match, `2` if stopped at `seq <= stamp`, `0` otherwise.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[inline]
+pub(crate) fn c_met_in_slice(slice: &[(u64, u64, u64)], stamp: u64, start: u64, end: u64) -> i32 {
+    const {
+        assert!(std::mem::size_of::<(u64, u64, u64)>() == 24);
+        assert!(std::mem::offset_of!((u64, u64, u64), 0) == 0);
+        assert!(std::mem::offset_of!((u64, u64, u64), 1) == 8);
+        assert!(std::mem::offset_of!((u64, u64, u64), 2) == 16);
+    }
+    // SAFETY: compile-time layout assertions above guarantee contiguous `[seq, start, end]` u64 triples.
+    unsafe { larp_c_met_in_slice(slice.as_ptr().cast::<u64>(), slice.len(), stamp, start, end) }
 }
 
 /// Fast sequential copy from readable RAM (`src`) into write-combined staging
-/// memory (`dst`), using unrolled 128 B / 32 B AVX2 `vmovdqu` stores when
-/// available so WC write-combining buffers fill cleanly.
+/// memory (`dst`), using native C/AVX2 non-temporal streaming stores
+/// (`_mm256_stream_si256` + `_mm_sfence` for `>= 4 KiB`) when `LARP_C_SIMD` is
+/// active, falling back to Rust AVX2 `vmovdqu` or slice copy.
 #[inline]
 pub(crate) fn copy_wc(src: &[u8], dst: &mut [u8]) {
     debug_assert_eq!(src.len(), dst.len());
     let len = src.len().min(dst.len());
     if len == 0 {
         return;
+    }
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        if len >= 128 && c_simd_enabled() {
+            // SAFETY: AVX2 checked by `c_simd_enabled()`; `src`/`dst` valid for `len` bytes.
+            unsafe { larp_c_copy_wc_nt(dst.as_mut_ptr(), src.as_ptr(), len) };
+            return;
+        }
     }
     #[cfg(target_arch = "x86_64")]
     {
@@ -387,14 +512,17 @@ pub(crate) fn steps_line(frames: f64) {
 /// runtime's views when its card buffer was made, and reserved for the
 /// run), or for one that may be gone, where a failed read is the answer
 /// (a piece's system copy in the streaming allocator's arena, read by the
-/// rectangle expansion at submission: `crate::draw`). False if a page
+/// rectangle expansion or packed-index scan). BVH/RT also reads the
+/// main image's registered data sections. False if a page
 /// faulted (the vectored handler's backstop; part of `dst` may be
 /// written): the caller then reads through the kernel or gives up. `dst`
 /// is mapped writable memory of ours of `len` bytes.
 pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        install();
+        if !install() {
+            return false;
+        }
         // SAFETY: `dst` is the caller's mapped writable memory of `len`
         // bytes; a fault reading the source goes to the failure return.
         unsafe { larp_read_in_place(dst, src, len, avx2_flag()) == 0 }
@@ -433,7 +561,9 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
 pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        install();
+        if !install() {
+            return false;
+        }
         // A heap the title committed at its reservation: no view of the
         // runtime's, so nothing there is remapped or guarded and neither is
         // asked.
@@ -562,5 +692,80 @@ mod tests {
         unsafe {
             let _ = VirtualFree(base, 0, MEM_RELEASE);
         }
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[test]
+    fn c_simd_hot_kernels_match_scalar_bit_for_bit() {
+        use super::{c_bufobj_dirty_spans, c_decode_table_run, c_first_diff, c_last_diff, c_simd_enabled, copy_wc};
+        if !c_simd_enabled() {
+            return;
+        }
+        // 1. copy_wc_nt across small, medium, NT-threshold, unaligned src/dst, and 64 KiB.
+        for &len in &[0usize, 1, 31, 32, 127, 128, 129, 255, 4095, 4096, 4097, 8199, 65536] {
+            for &dst_off in &[0usize, 1, 13, 31] {
+                let src: Vec<u8> = (0..len + 17).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+                let mut dst = vec![0xAAu8; len + dst_off + 16];
+                copy_wc(&src[3..3 + len], &mut dst[dst_off..dst_off + len]);
+                assert_eq!(&dst[dst_off..dst_off + len], &src[3..3 + len], "copy_wc mismatch len={len} off={dst_off}");
+                assert!(dst[..dst_off].iter().all(|&b| b == 0xAA));
+                assert!(dst[dst_off + len..].iter().all(|&b| b == 0xAA));
+            }
+        }
+
+        // 2. first_diff & last_diff across edge lengths and every single-byte position.
+        for &len in &[0usize, 1, 31, 32, 33, 127, 128, 129, 256, 300] {
+            let a: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(37) ^ 0x5A) as u8).collect();
+            let mut b = a.clone();
+            assert_eq!(c_first_diff(&a, &b), None);
+            assert_eq!(c_last_diff(&a, &b), None);
+            for pos in 0..len {
+                b[pos] ^= 0x01;
+                assert_eq!(c_first_diff(&a, &b), Some(pos), "first_diff len={len} pos={pos}");
+                assert_eq!(c_last_diff(&a, &b), Some(pos), "last_diff len={len} pos={pos}");
+                b[pos] ^= 0x01;
+            }
+            if len >= 2 {
+                b[0] ^= 0x80;
+                b[len - 1] ^= 0x40;
+                assert_eq!(c_first_diff(&a, &b), Some(0));
+                assert_eq!(c_last_diff(&a, &b), Some(len - 1));
+            }
+        }
+
+        // 3. decode_table_run across 0..73 entries.
+        for n in [0usize, 1, 7, 8, 9, 15, 16, 23, 64, 73] {
+            let words: Vec<u32> = (0..n)
+                .map(|i| (((i * 19 + 3) as u32 & 0x3FF) << 16) | 0xBEEF)
+                .collect();
+            let class_bits = 2u32 << 16;
+            let mut out = vec![0u32; n];
+            let max_c = unsafe { c_decode_table_run(words.as_ptr(), out.as_mut_ptr(), n, class_bits) };
+            let mut expected = Vec::with_capacity(n);
+            let mut max_ref = 0u32;
+            for &w in &words {
+                let idx = (w >> 16) & 0x3FF;
+                max_ref = max_ref.max(idx);
+                expected.push(idx | class_bits);
+            }
+            assert_eq!(max_c, max_ref, "decode_table_run max mismatch n={n}");
+            assert_eq!(out, expected, "decode_table_run out mismatch n={n}");
+        }
+
+        // 4. bufobj_dirty_spans matches scalar across sparse, coalesced, and tail diffs.
+        let len = 4096 + 77;
+        let prev = vec![0x11u8; len];
+        let mut cur = prev.clone();
+        let mut got = Vec::new();
+        assert!(c_bufobj_dirty_spans(&prev, &cur, &mut got));
+        assert!(got.is_empty());
+
+        cur[10] ^= 1;
+        cur[512 + 3] ^= 1; // 1-block gap -> coalesces with [0, 256) into [0, 768)
+        cur[2048 + 5] ^= 1;
+        cur[len - 1] ^= 1; // tail block
+        got.clear();
+        assert!(c_bufobj_dirty_spans(&prev, &cur, &mut got));
+        assert_eq!(got, vec![(0, 768), (2048, 2304), (4096, len)]);
     }
 }

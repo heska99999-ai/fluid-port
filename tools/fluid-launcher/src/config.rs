@@ -113,7 +113,7 @@ pub struct LauncherConfig {
 impl Default for LauncherConfig {
     fn default() -> Self {
         let mut cfg = Self {
-            ui_lang: "en".to_owned(),
+            ui_lang: "it".to_owned(),
             preset: "nvidia_12gb_lossless".to_owned(),
             larp_exe: String::new(),
             game_dir: String::new(),

@@ -228,7 +228,9 @@ pub unsafe fn wait_on_address(addr: *const c_void, cmp: *const c_void, size: usi
         // SAFETY: the caller passes live equally sized values.
         unsafe { wait(addr, cmp, size, timeout_ms) != 0 }
     } else {
-        std::thread::sleep(std::time::Duration::from_millis(u64::from(timeout_ms)));
+        // Without WaitOnAddress nothing wakes a sleeper: poll each millisecond
+        // at most so a 25 ms title fence timeout is never slept through whole.
+        std::thread::sleep(std::time::Duration::from_millis(u64::from(timeout_ms.min(1))));
         false
     }
 }
@@ -341,6 +343,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
             // (`crate::host::late`) the signal may be behind them: settle
             // them without holding `fence.waiters` before blocking.
             if crate::host::late() {
+                crate::submitahead::drain(crate::submitahead::Drain::Fence);
                 crate::host::settle_for_fence();
             }
         });

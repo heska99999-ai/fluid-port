@@ -24,20 +24,22 @@ const ORIGIN: u32 = 0;
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
-/// Legacy final spin-wait margin (`1.5 ms`), used when `LARP_SHORT_SPIN=0`.
+/// Default final spin-wait margin (`1.5 ms`), absorbing Windows sleep/timer
+/// overshoot under load for smooth capped frame pacing (confirmed by both
+/// Darner `adcd2c6a` and Vodka `v0.5.1`).
 const LEGACY_SPIN_MARGIN: Duration = Duration::from_micros(1500);
-/// Short final spin-wait margin (`250 us`) paired with a high-resolution
-/// waitable timer + yield before the final tail (`LARP_SHORT_SPIN`, default ON).
+/// Opt-in short final spin-wait margin (`250 us`) paired with a high-resolution
+/// waitable timer (`LARP_SHORT_SPIN=1`).
 const SHORT_SPIN_MARGIN: Duration = Duration::from_micros(250);
 
-/// Whether `LARP_SHORT_SPIN` uses a high-resolution waitable timer + yield with
-/// a `250 us` final busy-spin window (default ON; `0`/`off`/`false`/`no`
-/// reverts to the legacy `1.5 ms` spin window).
+/// Whether `LARP_SHORT_SPIN` uses a `250 us` final busy-spin window (default
+/// OFF = `1500 us` spin tail for jitter-free capped pacing; `1`/`on`/`true`/
+/// `yes` opts into `250 us`).
 fn parse_short_spin(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| {
+    value.is_some_and(|v| {
         matches!(
             v.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
+            "1" | "on" | "true" | "yes"
         )
     })
 }
@@ -49,7 +51,7 @@ fn short_spin_enabled() -> bool {
         tracing::info!(
             short_spin = on,
             spin_us = spin_margin_for(on).as_micros() as u64,
-            "frame pacing: short-spin waitable timer (LARP_SHORT_SPIN=0 for legacy 1500 us spin)"
+            "frame pacing: hybrid sleep+spin (default 1500 us spin tail; LARP_SHORT_SPIN=1 for 250 us)"
         );
         on
     })
@@ -146,19 +148,7 @@ fn sleep_then_spin(wait: Duration) {
     let margin = spin_margin_for(short);
     let (coarse, _) = sleep_spin_split_with(wait, margin);
     if !coarse.is_zero() {
-        if short {
-            sleep_high_res(coarse);
-        } else {
-            std::thread::sleep(coarse);
-        }
-    }
-    if short {
-        while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
-            if rem <= SHORT_SPIN_MARGIN {
-                break;
-            }
-            std::thread::yield_now();
-        }
+        sleep_high_res(coarse);
     }
     while Instant::now() < deadline {
         std::hint::spin_loop();
@@ -179,6 +169,58 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The interval the title asked for last, in microseconds (0: none yet).
+static TITLE_US: AtomicU64 = AtomicU64::new(0);
+/// The frame-rate cap's interval when it is shorter than 60's, in microseconds
+/// (0: the title's interval stands). Above 60 (`LARP_FRAME_RATE`, `unlimited`
+/// = 1000), the title updates its game clock but still asks for no interval
+/// under a sixtieth of a second, so the host clock paces at the cap.
+static CAP_US: AtomicU64 = AtomicU64::new(0);
+
+/// The interval the clock ticks at: the title's, or the cap's where shorter.
+fn paced(title: Duration) -> Duration {
+    match CAP_US.load(Ordering::Relaxed) {
+        0 => title,
+        us => title.min(Duration::from_micros(us)),
+    }
+}
+
+/// Restarts the clock from now at `interval`, after the last tick handed out.
+fn restart(interval: Duration) {
+    let first = LAST
+        .iter()
+        .map(|t| t.load(Ordering::Relaxed))
+        .max()
+        .unwrap_or(0);
+    *clock() = Some(Clock {
+        start: Instant::now(),
+        interval,
+        first,
+    });
+}
+
+/// The frame-rate cap the title's settings hold, in frames a second: above 60
+/// the clock ticks at it (effective immediately); 60 or less leaves the
+/// title's own interval.
+pub fn set_rate_cap(fps: f64) {
+    let us = if fps > 60.0 {
+        (1_000_000.0 / fps).round().max(1.0) as u64
+    } else {
+        0
+    };
+    if CAP_US.swap(us, Ordering::Relaxed) == us {
+        return;
+    }
+    tracing::info!(
+        fps,
+        "frame interval: the frame-rate cap paces the clock above 60 frames a second"
+    );
+    let title = TITLE_US.load(Ordering::Relaxed);
+    if title != 0 {
+        restart(paced(Duration::from_micros(title)));
+    }
+}
+
 /// Device method: a frame every `length` microseconds. The period is how
 /// many intervals a frame may take to reach the display (pipeline depth),
 /// not part of the rate.
@@ -194,17 +236,8 @@ pub(crate) extern "system" fn set_interval(
         us => Duration::from_micros(u64::from(us)),
     };
     tracing::info!(?interval, "frame interval: asked by the title");
-    // A new interval starts from now, after the last tick handed out.
-    let first = LAST
-        .iter()
-        .map(|t| t.load(Ordering::Relaxed))
-        .max()
-        .unwrap_or(0);
-    *clock() = Some(Clock {
-        start: Instant::now(),
-        interval,
-        first,
-    });
+    TITLE_US.store(interval.as_micros() as u64, Ordering::Relaxed);
+    restart(paced(interval));
     S_OK
 }
 
@@ -239,7 +272,7 @@ fn next_tick(kind: u32) -> (u64, Duration, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: SIXTIETH,
+        interval: paced(SIXTIETH),
         first: 0,
     });
     let elapsed = c.start.elapsed().as_nanos();
@@ -398,17 +431,29 @@ mod tests {
     }
 
     #[test]
-    fn short_spin_switch_defaults_on_and_reverts_to_1500us_when_disabled() {
-        assert!(parse_short_spin(None));
-        assert!(parse_short_spin(Some("")));
-        assert!(parse_short_spin(Some("1")));
-        assert!(parse_short_spin(Some(" 1 ")));
-        assert!(parse_short_spin(Some("on")));
-        assert!(parse_short_spin(Some("true")));
+    fn short_spin_switch_defaults_to_1500us_and_enables_250us_when_opted_in() {
+        assert!(!parse_short_spin(None));
+        assert!(!parse_short_spin(Some("")));
         for off in ["0", " 0 ", "off", "OFF", "false", "False", "no", "NO"] {
-            assert!(!parse_short_spin(Some(off)), "{off:?} must disable LARP_SHORT_SPIN");
+            assert!(!parse_short_spin(Some(off)), "{off:?} must keep 1500 us spin");
+        }
+        for on in ["1", " 1 ", "on", "ON", "true", "True", "yes", "YES"] {
+            assert!(parse_short_spin(Some(on)), "{on:?} must enable 250 us short spin");
         }
         assert_eq!(spin_margin_for(true), Duration::from_micros(250));
         assert_eq!(spin_margin_for(false), Duration::from_micros(1500));
+    }
+
+    #[test]
+    fn a_cap_above_sixty_paces_the_clock_and_one_below_leaves_the_title() {
+        set_rate_cap(1000.0);
+        assert_eq!(paced(SIXTIETH), Duration::from_micros(1000));
+        set_rate_cap(144.0);
+        assert_eq!(paced(SIXTIETH), Duration::from_micros(6944));
+        assert_eq!(paced(Duration::from_micros(5000)), Duration::from_micros(5000));
+        set_rate_cap(60.0);
+        assert_eq!(paced(SIXTIETH), SIXTIETH);
+        set_rate_cap(30.0);
+        assert_eq!(paced(Duration::from_micros(33_333)), Duration::from_micros(33_333));
     }
 }

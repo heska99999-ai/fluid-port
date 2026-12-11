@@ -24,7 +24,7 @@
 
 ## About & Community Note
 
-Fluid Port is a Windows x64 compatibility layer built on **[`larpcity/larp`](https://github.com/larpcity/larp)** (GPL-3.0-or-later fork of VIctory). You must supply your own legitimately obtained copy of the supported Xbox Series X|S title build.
+Fluid Port is a Windows x64 compatibility layer built on **[`larpcity/larp`](https://git.larpcity.xyz/larpcity/larp)** (GitHub mirror: [`larpcity/larp`](https://github.com/larpcity/larp), GPL-3.0-or-later fork of VIctory). You must supply your own legitimately obtained copy of the supported Xbox Series X|S title build.
 
 > [!NOTE]
 > **Not a competition:** Fluid Port is **not meant to compete** with `larpcity/larp`, VIctory, `larpcity-neo`, `vodka`, or any other fork. The core engine, shader translator, HLE services, and most optimizations belong to the upstream maintainers and community contributors credited below. The only goal here is to share a tested, **100% lossless** Windows build and an easy desktop launcher that works out of the box. Please support upstream **`larpcity/larp`** first.
@@ -37,20 +37,20 @@ Fluid Port is a Windows x64 compatibility layer built on **[`larpcity/larp`](htt
 ## Highlights
 
 - **Standalone Desktop Launcher (`tools/fluid-launcher/`):** Native Rust + Windows WebView2 app (English & Italian, zero Node.js) with **1-Click PC System Check**, auto-recommended **NVIDIA 8 / 12 / 16–24 GB** presets, 1-Click UAC `nv-profile` setup, save backup, and live log console. Keeps the in-game **`F10` menu 100% unlocked**.
-- **Auto-Scaling VRAM Stack (8–24 GB):** Placed RT/DS heaps (`#4573`, reclaiming ~1–2 GB on 12 GB cards), 5-pool compact D3D12MA (`LARP_TEXHEAP_PACK`), whole-heap mip eviction, WDDM residency repromotion, Blackwell Enhanced Barriers (`#5501`/`#5502`), and automatic NVIDIA `DXCache` working-set trimming.
-- **Dense-City CPU & Recording Stack:** Lock-free `HeapPass::begin` (`#5664`), `TableSlab` scratch (`#4212`), `TexReadCache` (`#4241`), `LARP_SEND_AS_PREPARED`, thread-affine command allocators (`#5573`), lock-free `card_dirty`/`watch` (`#5646`), and native SSE2 `insertq` thunk (`#5559`+`#5616`) for Intel AVX2 CPUs.
-- **Bit-Exact Blackwell Shaders:** Pre-integrated upstream open PRs including `#5603` structured `-O3` sun shadows, `#5449` Wave32 4×32 mesh folding, `#5513`–`#5519` DXIL passes, and `#4550` Blackwell ray-extent ordering.
-- **Native C/C++ Hot Paths & Release Codegen:** C **`libdeflate 1.26`**, static C **`libopus`**, AVX2 BCPack & WC `safecopy`, MSVC C SEH PSO crash isolator (`warm-bad.txt`), compiled with **Fat LTO + `x86-64-v3` (AVX2)**.
+- **Auto-Scaling VRAM & Visual Accuracy (8–24 GB):** Tile-by-tile alias pool (`#5693`) with `#1816` common-byte overlap limits (eliminates water/edge color halos), Placed RT/DS heaps (`#4573`), `LARP_TEXHEAP_PACK`, Blackwell Enhanced Barriers (`#5501`/`#5502`) + barrier dedup (`#1485`), 32 GB compile RAM guard (`#239`), and opt-in **DLSS Ray Reconstruction** (`#5513`, toggleable in `F10`) + `DLSS Ultra Quality` (`#5585`).
+- **Dense-City CPU & Streaming Stack:** Off-thread mip texture creation & 4-thread parallel copy recording (`#5698`), O(log N) `pieces` segment tree (`#5717`), GPU compute detiling (`#5479`), 256-stripe lock-free `GPU_UPLOAD` direct heap writes (`#5707`/`#5696`), lock-free `HeapPass::begin` (`#5664`), `TableSlab` + per-list `byte_views`, BVH/RT in-place reads (`#5525`), `LARP_SEND_AS_PREPARED`, and SSE2 `insertq` thunk (`#5559`+`#5616`) for Intel AVX2 CPUs.
+- **Bit-Exact Blackwell Shaders:** Unified root signatures (`#5477`), `t252` 2-bit shift packing (`#5478`), Wave32 4×32 mesh passes + group-uniform hoist + halved `f32→f16` narrowing (`#5510`), `LARP_LDS_MEET_ALL` dark-area RT glow fix (`#5531`), mirror makeup fix (`#3260`/`#3261`), `#5603` structured `-O3` sun shadows, `#5513`–`#5519` DXIL passes, and `#4550` Blackwell ray-extent ordering.
+- **Native C/C++ Hot Paths & Release Codegen:** C **`libdeflate 1.26`**, static C **`libopus`**, C/AVX2 GPU/DSP/detile/BCPack/`safecopy` kernels, MSVC C SEH PSO crash isolator (`warm-bad.txt`), compiled with **Fat LTO + `x86-64-v3` (AVX2)**.
 
 <details>
-<summary><strong>Detailed Bundled Features &amp; Pack History (Pack 7B+ → Pack 15)</strong></summary>
+<summary><strong>Detailed Bundled Features &amp; Pack History (Pack 7B+ → Pack 20.1)</strong></summary>
 
-- **Upstream Foundation (`larpcity/larp` `main`):** Core D3D12.X layer, DXIL translator, HLE, `#2811` black-object fix, `#3251` SSR, `#4477`/`#5602` `WaitOnAddress` fence waits, RCAS sharpening, `#5573`, `#5507`, `#5522`, `#5591`, `#5646`, `#5629`, `#5559`+`#5616`, `#5614`/`#5632`/`#5635`/`#5594`/`#5663`.
-- **Pre-Integrated Open Upstream PRs:** `#5664`, `#5603`, `#5449`, `#5513`–`#5519`, `#4550`, `#5601`, `#5604`, `#5531`, `#4573`, `#4684`, `#5100`, `#5501`/`#5502`, `#4212`, `#2891`, `#4241`, `#4234`, `#4910`, `#3751`, `#4097`, `#3746`, `#3431`, `#4660`, `#5174`, `#3092`, `#3362`, `#2220`.
-- **Credited Community Ports:** `OceanDrive` (`direct_table`/`dirty_roots`), `cullfirst.rs`, `sov87/larp-weather-fix` (`LARP_WEATHER_FIX`), `vodka` lossless CPU micro-opts & Alt-Tab/pause DLSS-G recovery, `MiniXS` (`#563`/`#557`), `ReVIctory` (`#462`), `larpcity-neo` (`Neo 0006`).
-- **Pack 7B+ → 11:** Wave32 shader fixes, `LARP_RT_FAST_TRACE`, `drivercache.rs`, Fat LTO + AVX2, 256-bit Bloom `RangeFilter`, 32-way recording shards, `LARP_TEXHEAP_PACK`, `LARP_KEPT_BY_HEAP`, `LARP_SEND_AS_PREPARED`.
-- **Pack 12 → 13B:** Placed RT/DS (`#4573`), C `libdeflate` + static C `libopus`, lock-free C++17 `HeapTable`, MSVC SEH PSO isolator, standalone Desktop Launcher, lock-free `HostHeap::make_from`, AVX2 `safecopy`, Blackwell barriers.
-- **Pack 14 → 15:** 12-PR bit-exact Blackwell shader pack (`#5603` + `#5449` + `#5513`–`#5519`), `#5664` + `#4212`/`#2891`/`#4241`/`#4234`/`#4910` + `#5646` dense-city CPU stack, `#5629` FG pacer, universal NVIDIA 8/12/16–24 GB launcher presets (**1,526 tests passing, 0 warnings**).
+- **Upstream Foundation (`git.larpcity.xyz/larpcity/larp` `main`):** Core D3D12.X layer, DXIL translator, HLE, `#2811` black-object fix, `#3251` SSR, `#4477`/`#5602` `WaitOnAddress` fence waits, RCAS sharpening, `#5573`, `#5507`, `#5522`, `#5591`, `#5646`, `#5629`, `#5668`, `#5673`, `#1485`, `#4011`, `#1025`, `#2268`, `#2676`, `#3035`, `#3328`, `#3372`, `#5559`+`#5616`, `#5614`/`#5632`/`#5635`/`#5594`/`#5663`.
+- **Pre-Integrated Open Upstream PRs:** `#5510`, `#5513` (DLSS RR), `#5585`, `#5525`, `#5522`, `#5521`, `#5698`, `#5717`, `#5477`, `#5478`, `#5475`, `#5479`, `#5693`, `#5696`/`#5707`, `#5697`, `#5706`, `#5408`/`#5409`, `#5664`, `#5603`, `#5513`–`#5519`, `#4550`, `#5601`, `#5604`, `#5531`, `#3260`/`#3261`, `#1816`, `#4573`, `#4684`, `#5100`, `#5501`/`#5502`, `#4212`, `#2891`, `#4241`, `#4234`, `#4910`, `#3751`, `#4097`, `#3746`, `#3431`, `#4660`, `#5174`, `#3092`, `#3362`, `#2220`.
+- **Credited Community Ports:** `OceanDrive` (`direct_table`/`dirty_roots`), `cullfirst.rs`, `sov87/larp-weather-fix` (`LARP_WEATHER_FIX`), `vodka` lossless host fixes (`v0.5.1`–`v0.5.4`: COM pinning, RT compaction, `byte_views`, `#239` 32 GB compile RAM guard, `#1816`/`#3260`/`#3261` ports, Alt-Tab DLSS-G recovery), `MiniXS` (`#563`/`#557`), `ReVIctory` (`#462`), `larpcity-neo` (`Neo 0006`).
+- **Pack 7B+ → 13B:** Wave32 shader fixes, `LARP_RT_FAST_TRACE`, `drivercache.rs`, Fat LTO + AVX2, `LARP_TEXHEAP_PACK`, `LARP_KEPT_BY_HEAP`, `LARP_SEND_AS_PREPARED`, Placed RT/DS (`#4573`), C `libdeflate` + static C `libopus`, MSVC SEH PSO isolator, standalone Desktop Launcher, AVX2 `safecopy`, Blackwell barriers.
+- **Pack 14 → 17.1:** Bit-exact Blackwell shader pack (`#5603` + `#5513`–`#5519`), `#5664` + `#4212`/`#4241`/`#5646` dense-city CPU stack, native C/AVX2 GPU/DSP/detile kernels, GPU compute detiling (`#5479`), tiled alias pool (`#5693`), 256-stripe lock-free `GPU_UPLOAD` heapfeed (`#5696`/`#5707`), DLSS-FG async present & pacing (`#5697`), universal NVIDIA 8/12/16–24 GB launcher presets.
+- **Pack 18 → 20.1:** Unified root signatures (`#5477`), `t252` shift packing (`#5478`), `#5475` `-O3` RT replacements, off-thread mip streaming (`#5698`), O(log N) `pieces` (`#5717`), `#5673` graphics queue mutex, `#5510` Wave32 mesh passes + hoist + halved `f32→f16` (+9.4% GPU), `#5531` `LARP_LDS_MEET_ALL` in `SWITCHES`, opt-in DLSS Ray Reconstruction (`#5513`) + Ultra Quality (`#5585`), `#1816` water/edge halo fix, `#3260`/`#3261` mirror makeup fix, `#239` 32 GB compile RAM guard, `#1485`/`#4011`/`#5521`/`#5522`/`#5525`/`#1025`/`#2268`/`#2676`/`#3035`/`#3328`/`#3372` (**0 warnings, full policy & unit test pass**).
 
 </details>
 
@@ -85,7 +85,7 @@ cargo build --release --locked --manifest-path tools\fluid-launcher\Cargo.toml
 
 Full credit goes to the original authors and community developers who built this ecosystem:
 
-- **Core Foundations:** [VIctory](https://github.com/Marvisak/VIctory) (Marvisak & contributors), [`larpcity/larp`](https://github.com/larpcity/larp) maintainers & PR authors, [`larpcity-neo`](https://github.com/larpcity/larpcity-neo), and [XCL](https://github.com/ivall/xcl) (ivall, GPL-2.0-only).
+- **Core Foundations:** [VIctory](https://github.com/Marvisak/VIctory) (Marvisak & contributors), [`larpcity/larp`](https://git.larpcity.xyz/larpcity/larp) maintainers & PR authors (`@iPixzl`, `@hasmangreg`, `@ivorycrayon`, and all upstream contributors), [`larpcity-neo`](https://github.com/larpcity/larpcity-neo), and [XCL](https://github.com/ivall/xcl) (ivall, GPL-2.0-only).
 - **Credited Community Forks (GPL-3.0-or-later):** `SpaYco/OceanDrive`, `skuza-oss/vodka` *(lossless host fixes only)*, `Androtim/MiniXS`, `ReTerryDavis/ReVIctory`, `sov87/larp-weather-fix`, `Bad3r/larp`, `readmet3xt-lab/foxhound`, `GimzzyLarpV4`, and `DropItLikeItsHot`.
 - **OSS Libraries:** AMD D3D12MA (MIT), AMD FidelityFX RCAS/CAS (MIT), `libdeflate` (MIT/Apache-2.0), `libopus` (BSD-3-Clause), `wry`/`tao` (MIT/Apache-2.0).
 

@@ -250,6 +250,9 @@ dependencies = [
 [[package]]
 name = "larp-formats"
 version = "0.1.0"
+dependencies = [
+ "cc",
+]
 
 [[package]]
 name = "larp-game"
@@ -288,6 +291,7 @@ name = "larp-hle"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "cc",
  "larp-core",
  "larp-formats",
  "larp-game",

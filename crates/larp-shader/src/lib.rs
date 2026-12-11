@@ -71,6 +71,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxbc.rs"),
         include_str!("dxil.rs"),
         include_str!("emit/bitcode.rs"),
+        include_str!("emit/bitcode/hoist.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/opt/guarded_facts.rs"),
         include_str!("emit/by_hash.rs"),
@@ -133,10 +134,15 @@ pub fn aux_sources() -> &'static [&'static str] {
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
     "LARP_F16_NATIVE",
+    // The f16 narrowing's form (`emit/lower.rs`, `f16_short`).
+    "LARP_F16_SHORT",
+    "LARP_LDS_MEET_ALL",
     "LARP_LEGACY_FMA",
     "LARP_LOOP_REPORT",
     "LARP_MESH_DYNAMIC_COUNTS",
     "LARP_MESH_EDGE_FLAGS",
+    // Mesh programs in passes of a smaller host group (`emit/lower.rs`, `mesh_group_of`).
+    "LARP_MESH_GROUP",
     "LARP_NATIVE_MAX_MIN",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",

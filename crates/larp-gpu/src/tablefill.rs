@@ -151,9 +151,26 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     let mut spare = &mut out.spare_capacity_mut()[..len];
     let mut at = layout + 24;
     let mut highest = 0;
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    let use_c_simd = len >= 8 && crate::safecopy::c_simd_enabled();
     for (class, n) in [SRV, UAV, CBV].into_iter().zip(runs) {
         let (run, rest) = spare.split_at_mut(n);
         spare = rest;
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        if use_c_simd && n >= 8 {
+            // SAFETY: layout holds `n` u32 words starting at `at`; `run` has `n` writable slots.
+            let max_idx = unsafe {
+                crate::safecopy::c_decode_table_run(
+                    at as *const u32,
+                    run.as_mut_ptr() as *mut u32,
+                    n,
+                    class << CLASS_SHIFT,
+                )
+            };
+            highest = highest.max(max_idx);
+            at += (n * 4) as u64;
+            continue;
+        }
         for entry in run {
             // SAFETY: the layout's `len` words begin at +24.
             let word = unsafe { (at as *const u32).read_unaligned() };

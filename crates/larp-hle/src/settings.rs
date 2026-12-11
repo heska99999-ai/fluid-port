@@ -247,7 +247,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             .parse::<u32>()
             .ok()
             .filter(|r| (1..=1000).contains(r))
-            .map(f64::from),
+            .map(f64::from)
+            .or_else(|| {
+                s.choices
+                    .iter()
+                    .find(|c| c.text.eq_ignore_ascii_case(text.trim()))
+                    .map(|c| c.value)
+            }),
         // One of the option's own values, by its text, or its number; off
         // (`off` or `0`) also leaves the title's upscaler unhooked
         // (`larp_gpu::dlss::wanted`).
@@ -294,7 +300,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
+        Target::NvapiCvv | Target::RayReconstruction => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
@@ -339,6 +345,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
+        Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
@@ -393,6 +400,7 @@ fn ours_status(target: Target) -> String {
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
+        Target::RayReconstruction => larp_gpu::rr::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
@@ -819,6 +827,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::RayReconstruction
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
@@ -865,6 +874,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::RayReconstruction
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
@@ -891,6 +901,11 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
+        if o.def.key == "frame_rate" {
+            // Above 60 fps the title still requests a 1/60s interval, so the
+            // host frame clock paces directly at the configured cap.
+            larp_gpu::frame::set_rate_cap(o.written().unwrap_or(was));
+        }
         match o.written() {
             None => o.title = Some(was),
             Some(v) => {
@@ -1074,6 +1089,23 @@ mod tests {
         assert_eq!(parsed_dims("2160p"), Some((3840, 2160)));
         assert_eq!(parse(res, "default"), Some(None));
         assert_eq!(parse(res, "800x600"), None);
+    }
+
+    #[test]
+    fn ray_reconstruction_setting_parses_on_and_off() {
+        let def = SETTINGS
+            .iter()
+            .find(|s| s.target == Target::RayReconstruction)
+            .expect("ray reconstruction setting exists");
+        assert_eq!(def.key, "ray_reconstruction");
+        assert_eq!(def.env, Some("LARP_RR"));
+        assert!(!Target::RayReconstruction.in_block());
+        assert_eq!(Target::RayReconstruction.layer_default(), Some("off"));
+        let value = |raw: &str| parse(def, raw).flatten().map(|idx| def.choices[idx].value);
+        assert_eq!(value("on"), Some(1.0));
+        assert_eq!(value("off"), Some(0.0));
+        assert_eq!(value("ON"), Some(1.0));
+        assert_eq!(value("maybe"), None);
     }
 
     #[test]

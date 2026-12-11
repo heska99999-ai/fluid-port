@@ -76,6 +76,28 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+/// Takes a reference only while the object is still alive: a title resource
+/// that has already dropped to zero is refused instead of resurrected.
+///
+/// # Safety
+/// `this` must point to a boxed object protected against final release by a
+/// lookup table lock held by the caller.
+pub(crate) unsafe fn add_ref_alive(this: This) -> bool {
+    // SAFETY: `this` is a boxed object protected by a lookup table lock across release.
+    let refs = &unsafe { &*this }.refs;
+    let mut n = refs.load(Ordering::Relaxed);
+    while n > 0 {
+        let Some(next) = n.checked_add(1) else {
+            return false;
+        };
+        match refs.compare_exchange_weak(n, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(cur) => n = cur,
+        }
+    }
+    false
+}
+
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;

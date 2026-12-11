@@ -26,4 +26,14 @@ fn main() {
         .flag_if_supported("/arch:AVX2")
         .file("d3d12ma/seh.c")
         .compile("larp_seh");
+
+    // Native C + AVX2 hot-path kernels (WC non-temporal copy, 128 B diff
+    // scan, 8-wide descriptor table decode, 256 B bufobj dirty spans).
+    cc::Build::new()
+        .opt_level(3)
+        .flag_if_supported("/O2")
+        .flag_if_supported("/arch:AVX2")
+        .flag_if_supported("-mavx2")
+        .file("d3d12ma/simd_hot.c")
+        .compile("larp_simd_hot");
 }

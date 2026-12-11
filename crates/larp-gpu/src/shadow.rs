@@ -51,6 +51,20 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::{HostList, host};
 pub(crate) mod cold_skip;
+/// `LARP_OBJECT_DIRECT`: buffer objects written in place into `GPU_UPLOAD` card memory.
+mod objdirect;
+
+/// `LARP_OBJECT_DIRECT`'s line with the frame line, when in use.
+pub(crate) fn object_direct_line(frames: f64) {
+    objdirect::line(frames);
+}
+
+/// Diagnostics, `LARP_OBJECT_DIRECT`: at a submission, the next copies
+/// written in place compared against title memory.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn object_check_sweep() {
+    objdirect::check::sweep();
+}
 
 use crate::watch::PAGE;
 
@@ -141,6 +155,9 @@ pub(crate) struct Shadow {
     /// but its truth is title memory, whose bytes go up to it at its first
     /// use and at each close of a write lock on it.
     uploaded: Option<Arc<crate::bufobj::Object>>,
+    /// Of such a copy, with `LARP_OBJECT_DIRECT`: in card memory the CPU
+    /// maps, written in place at closes ([`objdirect`]); `None` otherwise.
+    object_direct: Option<Box<objdirect::Direct>>,
     /// CPU-side mirror of the bytes last queued to the card for a dynamically
     /// updated `bufobj` shadow (`uploaded.is_some()`), lazily allocated on its
     /// first `Upload::Written` so static buffer objects pay zero RAM. Serializes
@@ -170,6 +187,9 @@ struct Lines {
     /// end. Made at the first view that needs it and kept while the copy
     /// stands.
     made: Mutex<Vec<(u64, ID3D12Resource)>>,
+    /// Where the CPU maps the copy's buffer, when it is in card memory
+    /// the CPU maps (`LARP_HEAP_DIRECT`, `crate::heapfeed`); 0 otherwise.
+    mapped: usize,
 }
 
 /// Bytes of a fed heap's host heap below its copy's buffer: two 64 KiB
@@ -1093,6 +1113,10 @@ const DIFF_CHUNK: usize = 32;
 
 /// Where `a` and `b` first differ within their common length.
 fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    if a.len().min(b.len()) >= 32 && crate::safecopy::c_simd_enabled() {
+        return crate::safecopy::c_first_diff(a, b);
+    }
     let len = a.len().min(b.len());
     let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
     let (b_chunks, b_tail) = b[..len].as_chunks::<DIFF_CHUNK>();
@@ -1105,6 +1129,10 @@ fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
 
 /// Where `a` and `b` last differ within their common length.
 fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    if a.len().min(b.len()) >= 32 && crate::safecopy::c_simd_enabled() {
+        return crate::safecopy::c_last_diff(a, b);
+    }
     let len = a.len().min(b.len());
     let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
     let (b_chunks, b_tail) = b[..len].as_chunks::<DIFF_CHUNK>();
@@ -1145,31 +1173,67 @@ const PIECE: usize = 64 << 10;
 
 type Job = Box<dyn FnOnce() + Send>;
 
+/// Lock-free index-cursor work batch shared between the calling thread and
+/// `larp-wide-*` workers. Workers acquire `Workers::batches` once per batch
+/// and steal small chunks atomically until exhausted, avoiding per-item queue
+/// locking and double-boxing.
+trait BatchRunner: Send + Sync {
+    /// Monotonic batch identifier for distinguishing foreign batches.
+    fn id(&self) -> u64;
+    /// Whether every item in the batch has already been claimed.
+    fn exhausted(&self) -> bool;
+    /// Claims and executes chunks until exhausted or `stop_when` reaches 0,
+    /// returning how many items ran.
+    fn run_chunks(&self, stop_when: Option<&AtomicUsize>) -> usize;
+}
+
 /// Threads kept for [`wide`]: active batches queued in FIFO order, and the
 /// word that a batch has unclaimed jobs.
 struct Workers {
-    batches: Mutex<std::collections::VecDeque<Arc<WideBatch>>>,
+    batches: Mutex<std::collections::VecDeque<Arc<dyn BatchRunner>>>,
     more: std::sync::Condvar,
 }
 
-/// The jobs of one call of [`wide`], stolen in small chunks by atomic index
-/// without per-job allocations or per-job locks.
-struct WideBatch {
+/// The items of one call of [`wide_for_each_with`], stolen in small chunks by
+/// atomic index without per-item allocations or per-item locks.
+struct TypedBatch<T, S, F> {
     id: u64,
+    items: Box<[std::cell::UnsafeCell<Option<T>>]>,
     next: AtomicUsize,
     remaining: AtomicUsize,
-    slots: Box<[std::cell::UnsafeCell<Option<Job>>]>,
     done: (Mutex<bool>, std::sync::Condvar),
     panic: Mutex<Option<Box<dyn std::any::Any + Send>>>,
+    state: S,
+    f: F,
 }
 
-// SAFETY: Each index in `slots` is claimed exclusively by one thread via
-// `next.fetch_add`, `Job: Send`, and `WideBatch` is shared via `Arc`.
-unsafe impl Sync for WideBatch {}
+// SAFETY: Each slot `0..items.len()` is claimed at most once via
+// `next.fetch_add(chunk, Relaxed)`, so no two threads ever access the same
+// `UnsafeCell`. `T: Send` permits moving items to worker threads, and
+// `S: Sync` / `F: Sync` permit sharing `&self.state` and `&self.f` concurrently.
+unsafe impl<T: Send, S: Sync, F: Sync> Sync for TypedBatch<T, S, F> {}
 
-impl WideBatch {
+impl<T, S, F> TypedBatch<T, S, F> {
+    fn new(id: u64, items: Vec<T>, state: S, f: F) -> Self {
+        let len = items.len();
+        let boxed: Box<[std::cell::UnsafeCell<Option<T>>]> = items
+            .into_iter()
+            .map(|item| std::cell::UnsafeCell::new(Some(item)))
+            .collect();
+        Self {
+            id,
+            items: boxed,
+            next: AtomicUsize::new(0),
+            remaining: AtomicUsize::new(len),
+            done: (Mutex::new(len == 0), std::sync::Condvar::new()),
+            panic: Mutex::new(None),
+            state,
+            f,
+        }
+    }
+
     fn chunk_size(&self) -> usize {
-        (self.slots.len() / 16).clamp(1, 4)
+        (self.items.len() / 16).clamp(1, 4)
     }
 
     fn record_panic(&self, panic: Box<dyn std::any::Any + Send>) {
@@ -1181,73 +1245,100 @@ impl WideBatch {
         drop(slot);
         drop(panic);
     }
+
+    fn finish_n(&self, n: usize) {
+        if n > 0 && self.remaining.fetch_sub(n, Ordering::AcqRel) == n {
+            let mut done = self.done.0.lock().unwrap_or_else(|e| e.into_inner());
+            *done = true;
+            self.done.1.notify_all();
+        }
+    }
+
+    fn wait(&self) {
+        if self.remaining.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut done = self.done.0.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            let left = self.remaining.load(Ordering::Relaxed);
+            let _noted = crate::stall::doing(crate::stall::Doing::WideWait, left as u64);
+            done = self.done.1.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
-struct ChunkDone<'a> {
-    batch: &'a WideBatch,
+struct ChunkDone<'a, T, S, F> {
+    batch: &'a TypedBatch<T, S, F>,
     left: usize,
 }
 
-impl ChunkDone<'_> {
+impl<T, S, F> ChunkDone<'_, T, S, F> {
     fn finish(&mut self, n: usize) {
         if n == 0 {
             return;
         }
         self.left -= n;
-        if self.batch.remaining.fetch_sub(n, Ordering::AcqRel) == n {
-            let mut done = self.batch.done.0.lock().unwrap_or_else(|e| e.into_inner());
-            *done = true;
-            self.batch.done.1.notify_all();
-        }
+        self.batch.finish_n(n);
     }
 }
 
-impl Drop for ChunkDone<'_> {
+impl<T, S, F> Drop for ChunkDone<'_, T, S, F> {
     fn drop(&mut self) {
         self.finish(self.left);
     }
 }
 
-fn next_batch(batches: &mut std::collections::VecDeque<Arc<WideBatch>>) -> Option<Arc<WideBatch>> {
-    while batches.front().is_some_and(|b| b.next.load(Ordering::Relaxed) >= b.slots.len()) {
+impl<T: Send, S: Send + Sync, F: Fn(&S, T) + Send + Sync> BatchRunner for TypedBatch<T, S, F> {
+    fn id(&self) -> u64 {
+        self.id
+    }
+
+    fn exhausted(&self) -> bool {
+        self.next.load(Ordering::Relaxed) >= self.items.len()
+    }
+
+    fn run_chunks(&self, stop_when: Option<&AtomicUsize>) -> usize {
+        let total = self.items.len();
+        let chunk = self.chunk_size();
+        let mut ran = 0usize;
+        loop {
+            if stop_when.is_some_and(|rem| rem.load(Ordering::Acquire) == 0) {
+                break;
+            }
+            let start = self.next.fetch_add(chunk, Ordering::Relaxed);
+            if start >= total {
+                break;
+            }
+            let end = (start + chunk).min(total);
+            let mut done = ChunkDone { batch: self, left: end - start };
+            let mut panicked = false;
+            for i in start..end {
+                // SAFETY: `next.fetch_add` gives this thread exclusive access to
+                // indices `start..end`, and `items` was initialized before publishing `batch`.
+                let item = unsafe { (*self.items[i].get()).take() };
+                if let Some(item) = item {
+                    let _zone = larp_tracy::zone!("refresh job");
+                    if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        (self.f)(&self.state, item);
+                    })) && !panicked
+                    {
+                        self.record_panic(panic);
+                        panicked = true;
+                    }
+                }
+                ran += 1;
+                done.finish(1);
+            }
+        }
+        ran
+    }
+}
+
+fn next_batch(batches: &mut std::collections::VecDeque<Arc<dyn BatchRunner>>) -> Option<Arc<dyn BatchRunner>> {
+    while batches.front().is_some_and(|b| b.exhausted()) {
         batches.pop_front();
     }
     batches.front().cloned()
-}
-
-fn run_batch(batch: &WideBatch, stop_when: Option<&AtomicUsize>) -> usize {
-    let total = batch.slots.len();
-    let chunk = batch.chunk_size();
-    let mut ran = 0usize;
-    loop {
-        if stop_when.is_some_and(|rem| rem.load(Ordering::Acquire) == 0) {
-            break;
-        }
-        let start = batch.next.fetch_add(chunk, Ordering::Relaxed);
-        if start >= total {
-            break;
-        }
-        let end = (start + chunk).min(total);
-        let mut done = ChunkDone { batch, left: end - start };
-        let mut panicked = false;
-        for i in start..end {
-            // SAFETY: `next.fetch_add` gives this thread exclusive access to
-            // indices `start..end`, and `slots` was initialized before publishing `batch`.
-            let job = unsafe { (*batch.slots[i].get()).take() };
-            if let Some(job) = job {
-                let _zone = larp_tracy::zone!("refresh job");
-                if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
-                    && !panicked
-                {
-                    batch.record_panic(panic);
-                    panicked = true;
-                }
-            }
-            ran += 1;
-            done.finish(1);
-        }
-    }
-    ran
 }
 
 thread_local! {
@@ -1299,7 +1390,7 @@ fn workers() -> &'static Workers {
                         }
                     };
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let _ = run_batch(&batch, None);
+                        let _ = batch.run_chunks(None);
                     }));
                 }
             });
@@ -1308,57 +1399,52 @@ fn workers() -> &'static Workers {
     workers
 }
 
-/// Runs `jobs` on the kept threads and on this one, and returns when all
-/// of them are done. If any job panics, all remaining jobs still run to
-/// completion before the first panic is resumed on the calling thread.
-fn wide(jobs: Vec<Job>) {
+/// Runs `f(&state, item)` for every element of `items` on the kept threads and
+/// on this one, returning `finish(&state)` once all items have completed. Uses
+/// a single shared batch with lock-free atomic chunk claiming (no per-item
+/// boxing or queue-lock contention). If any item panics, all remaining items
+/// still run to completion before the first panic is resumed on the calling
+/// thread.
+pub(crate) fn wide_for_each_with<T, S, F, R>(items: Vec<T>, state: S, f: F, finish: impl FnOnce(&S) -> R) -> R
+where
+    T: Send + 'static,
+    S: Send + Sync + 'static,
+    F: Fn(&S, T) + Send + Sync + 'static,
+{
     let _zone = larp_tracy::zone!("refreshes spread over threads");
-    if jobs.len() < 2 {
-        for job in jobs {
-            job();
+    if items.len() < 2 {
+        for item in items {
+            f(&state, item);
         }
-        return;
+        return finish(&state);
     }
     static CALLS: AtomicU64 = AtomicU64::new(0);
     let id = CALLS.fetch_add(1, Ordering::Relaxed);
     let behind = WIDE_BEHIND.with(|b| b.get());
     let started = std::time::Instant::now();
     let workers = workers();
-    let total = jobs.len();
-    let slots = jobs.into_iter().map(|j| std::cell::UnsafeCell::new(Some(j))).collect();
-    let batch = Arc::new(WideBatch {
-        id,
-        next: AtomicUsize::new(0),
-        remaining: AtomicUsize::new(total),
-        slots,
-        done: (Mutex::new(false), std::sync::Condvar::new()),
-        panic: Mutex::new(None),
-    });
+    let batch = Arc::new(TypedBatch::new(id, items, state, f));
     {
         let mut batches = workers.batches.lock().unwrap_or_else(|e| e.into_inner());
-        batches.push_back(batch.clone());
+        while batches.front().is_some_and(|b| b.exhausted()) {
+            batches.pop_front();
+        }
+        batches.push_back(Arc::clone(&batch) as Arc<dyn BatchRunner>);
     }
     workers.more.notify_all();
     while batch.remaining.load(Ordering::Acquire) > 0 {
         let Some(target) = next_batch(&mut workers.batches.lock().unwrap_or_else(|e| e.into_inner())) else {
             break;
         };
-        let foreign = target.id != id;
+        let foreign = target.id() != id;
         let stop = foreign.then_some(&batch.remaining);
-        let ran_jobs = run_batch(&target, stop);
+        let ran_jobs = target.run_chunks(stop);
         if foreign && ran_jobs > 0 {
             WIDE_POOL[6].fetch_add(ran_jobs as u64, Ordering::Relaxed);
         }
     }
     let ran = started.elapsed();
-    if batch.remaining.load(Ordering::Acquire) > 0 {
-        let mut done = batch.done.0.lock().unwrap_or_else(|e| e.into_inner());
-        while !*done {
-            let left = batch.remaining.load(Ordering::Relaxed);
-            let _noted = crate::stall::doing(crate::stall::Doing::WideWait, left as u64);
-            done = batch.done.1.wait(done).unwrap_or_else(|e| e.into_inner());
-        }
-    }
+    batch.wait();
     let at = if behind { 3 } else { 0 };
     WIDE_POOL[at].fetch_add(1, Ordering::Relaxed);
     WIDE_POOL[at + 1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -1366,10 +1452,19 @@ fn wide(jobs: Vec<Job>) {
     if let Some(panic) = batch.panic.lock().unwrap_or_else(|e| e.into_inner()).take() {
         std::panic::resume_unwind(panic);
     }
+    finish(&batch.state)
+}
+
+/// Runs `jobs` on the kept threads and on this one, and returns when all
+/// of them are done. If any job panics, all remaining jobs still run to
+/// completion before the first panic is resumed on the calling thread.
+fn wide(jobs: Vec<Job>) {
+    wide_for_each_with(jobs, (), |(), job| job(), |()| {});
 }
 
 /// [`wide`], for the host's own work on host copies (a submission's
 /// refreshes, the merge of what shaders wrote to card copies).
+#[allow(dead_code)]
 pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
     wide(jobs);
 }
@@ -2398,6 +2493,7 @@ impl Shadow {
             fed: false,
             lines: None,
             uploaded: None,
+            object_direct: None,
             bufobj_mirror: Mutex::new(None),
             readback: None,
             held: Default::default(),
@@ -2442,8 +2538,15 @@ impl Shadow {
     /// placed before (`crate::ownedslab`), so it is still zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
-            let buffer = host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::poolheap::hold(buffer, &heap));
+        let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|place| {
+            let buffer = match &place {
+                crate::poolheap::Where::Placed(heap, offset) => host()?
+                    .owned_title_buffer(size, Some((heap, *offset)))
+                    .filter(|buffer| crate::poolheap::hold(buffer, heap)),
+                crate::poolheap::Where::Tiled(heap, tiles) => host()?
+                    .owned_title_buffer_reserved(size)
+                    .filter(|buffer| crate::poolheap::map(buffer, heap, tiles)),
+            };
             if buffer.is_none() {
                 crate::poolheap::refused();
             }
@@ -2512,7 +2615,20 @@ impl Shadow {
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+        let host = host()?;
+        // `LARP_HEAP_DIRECT`: in card memory the CPU maps, announcements written
+        // in place (`crate::heapfeed`); else, or where that cannot be had, the
+        // card's own memory fed through the copy queue.
+        let mapped = crate::heapfeed::direct_wanted()
+            .then(|| host.uav_buffer_in_mapped_heap(crate::hostmem::Pool::FedHeap, size, LEAD))
+            .flatten();
+        let (buffer, heap, mapped) = match mapped {
+            Some((buffer, heap, data)) => (buffer, heap, data as usize),
+            None => {
+                let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+                (buffer, heap, 0)
+            }
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2520,8 +2636,14 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
-        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
+        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()), mapped });
         Some(shadow)
+    }
+
+    /// The fed heap's bytes as the CPU maps them, when they are in card
+    /// memory the CPU maps ([`Shadow::fed_copy`], `LARP_HEAP_DIRECT`).
+    pub(crate) fn fed_mapping(&self) -> Option<*mut u8> {
+        self.lines.as_ref().map(|l| l.mapped).filter(|&m| m != 0).map(|m| m as *mut u8)
     }
 
     /// Whether the copy's bytes can be had in a buffer on another element
@@ -2643,35 +2765,47 @@ impl Shadow {
         let size = len.next_multiple_of(1 << 16);
         let host = host()?;
         let mut slab = None;
-        let placed = crate::ownedslab::place(size).and_then(|(heap, offset, placed)| {
-            let buffer = host
-                .uav_buffer_from(&heap, offset, size)
-                .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
-            crate::host::note_buffer("unordered access", &buffer, size);
-            slab = Some(placed);
-            Some(buffer)
-        });
-        let buffer = match placed {
-            Some(buffer) => buffer,
-            None => {
-                let pooled = (size <= UPLOADED_POOLED_MAX)
-                    .then(|| {
-                        crate::heaps::buffer(
-                            &host.device,
-                            crate::heaps::Kind::Card,
-                            crate::hostmem::Pool::Copies,
-                            size,
-                            windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
-                            windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                        )
-                    })
-                    .flatten();
-                match pooled {
-                    Some(buffer) => {
-                        crate::host::note_buffer("unordered access", &buffer, size);
-                        buffer
+        let mut object_direct = None;
+        // `LARP_OBJECT_DIRECT`: in card memory the CPU maps, written in place
+        // at closes ([`objdirect`]); else, or where it cannot be made, fall
+        // back to pooled / committed card memory as before.
+        let buffer = if let Some((buffer, map)) = crate::bufobj::direct_wanted()
+            .then(|| host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true))
+            .flatten()
+        {
+            object_direct = Some(Box::new(objdirect::Direct::new(map)));
+            buffer
+        } else {
+            let placed = crate::ownedslab::place(size).and_then(|(heap, offset, placed)| {
+                let buffer = host
+                    .uav_buffer_from(&heap, offset, size)
+                    .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+                crate::host::note_buffer("unordered access", &buffer, size);
+                slab = Some(placed);
+                Some(buffer)
+            });
+            match placed {
+                Some(buffer) => buffer,
+                None => {
+                    let pooled = (size <= UPLOADED_POOLED_MAX)
+                        .then(|| {
+                            crate::heaps::buffer(
+                                &host.device,
+                                crate::heaps::Kind::Card,
+                                crate::hostmem::Pool::Copies,
+                                size,
+                                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
+                                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                            )
+                        })
+                        .flatten();
+                    match pooled {
+                        Some(buffer) => {
+                            crate::host::note_buffer("unordered access", &buffer, size);
+                            buffer
+                        }
+                        None => host.uav_buffer(crate::hostmem::Pool::Copies, size)?,
                     }
-                    None => host.uav_buffer(crate::hostmem::Pool::Copies, size)?,
                 }
             }
         };
@@ -2682,6 +2816,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        shadow.object_direct = object_direct;
         shadow.slab = slab;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -4588,6 +4723,16 @@ fn bufobj_dirty_spans(prev: &[u8], cur: &[u8], out: &mut Vec<(usize, usize)>) {
     debug_assert_eq!(prev.len(), cur.len());
     out.clear();
     let len = cur.len();
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        if len >= BUFOBJ_DIFF_BLOCK
+            && crate::safecopy::c_simd_enabled()
+            && crate::safecopy::c_bufobj_dirty_spans(prev, cur, out)
+        {
+            collapse_bufobj_spans(len, out);
+            return;
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if len >= BUFOBJ_DIFF_BLOCK && std::arch::is_x86_feature_detected!("avx2") {
@@ -4811,6 +4956,12 @@ fn first_sends(
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    // `LARP_OBJECT_DIRECT`: a close's bytes written in place where the marks
+    // allow it (falls through to the queued upload otherwise).
+    if matches!(why, Upload::Written) && shadow.object_direct.is_some() && objdirect::written(shadow) {
+        clear_bufobj_mirror(shadow);
+        return;
+    }
     if matches!(why, Upload::Written)
         && let Some(object) = &shadow.uploaded
     {
@@ -4883,6 +5034,7 @@ fn reserve_owned_send(
         spans: owned_spans,
         arena,
     });
+    objdirect::queued(shadow);
     OWNED_WAITING.store(true, Ordering::Release);
     Ok((data, OwnedWriterGuard(generation)))
 }
@@ -5099,6 +5251,7 @@ fn owned_upload_held(
         spans: OwnedSpans::Single { at: 0, offset, len },
         arena,
     });
+    objdirect::queued(shadow);
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -5120,6 +5273,7 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
         let sends = std::mem::take(&mut s.sends);
         for send in &sends {
             s.staging.taken(send.arena, number);
+            objdirect::taken(&send.copy, number);
         }
         let generation = OWNED_GEN.fetch_add(1, Ordering::Relaxed) & 1;
         (sends, generation)
@@ -7422,5 +7576,181 @@ mod card_dirty_tests {
         );
         assert_eq!(active_sent.load(Ordering::Acquire), 0);
         assert!(cards.iter().all(|c| !c.has_sent.load(Ordering::Acquire) && c.sent.lock().unwrap().is_empty()));
+    }
+}
+
+#[cfg(test)]
+mod wide_for_each_tests {
+    use super::*;
+
+    #[test]
+    fn wide_for_each_with_runs_every_item_once_across_concurrent_batches() {
+        use std::sync::atomic::AtomicU64;
+
+        // 0 and 1 item fast paths.
+        assert_eq!(
+            wide_for_each_with(
+                Vec::<u64>::new(),
+                AtomicU64::new(0),
+                |s, v| {
+                    s.fetch_add(v, Ordering::Relaxed);
+                },
+                |s| s.load(Ordering::Relaxed),
+            ),
+            0
+        );
+        assert_eq!(
+            wide_for_each_with(
+                vec![42u64],
+                AtomicU64::new(0),
+                |s, v| {
+                    s.fetch_add(v, Ordering::Relaxed);
+                },
+                |s| s.load(Ordering::Relaxed),
+            ),
+            42
+        );
+
+        // Concurrent multi-item batches from 4 caller threads simultaneously.
+        let handles: Vec<_> = (0..4)
+            .map(|round| {
+                std::thread::spawn(move || {
+                    let count = 128usize;
+                    let items: Vec<usize> = (0..count).collect();
+                    let seen: Vec<AtomicU64> = (0..count).map(|_| AtomicU64::new(0)).collect();
+                    let total = wide_for_each_with(
+                        items,
+                        seen,
+                        |seen, idx| {
+                            seen[idx].fetch_add(1, Ordering::Relaxed);
+                        },
+                        |seen| {
+                            for (idx, slot) in seen.iter().enumerate() {
+                                assert_eq!(slot.load(Ordering::Relaxed), 1, "round {round} item {idx}");
+                            }
+                            seen.len()
+                        },
+                    );
+                    assert_eq!(total, count);
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("wide batch thread panicked");
+        }
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark"]
+    fn benchmark_wide_for_each_vs_double_boxed_mutex_dispatch() {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicU64;
+        use std::time::Instant;
+
+        const BATCHES: usize = 500;
+        const ITEMS: usize = 60;
+
+        // Warm up worker pool.
+        wide_for_each_with((0..ITEMS).collect::<Vec<_>>(), (), |(), _| {}, |()| {});
+
+        // Baseline simulation of previous double-boxed + per-job Mutex completion pattern
+        // dispatched through a shared VecDeque protected by a queue mutex.
+        let n_workers = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
+        let q = Arc::new((Mutex::new((VecDeque::<Box<dyn FnOnce() + Send>>::new(), false)), std::sync::Condvar::new()));
+        let workers: Vec<_> = (0..n_workers)
+            .map(|_| {
+                let q = Arc::clone(&q);
+                std::thread::spawn(move || loop {
+                    let job = {
+                        let mut g = q.0.lock().unwrap();
+                        loop {
+                            if let Some(j) = g.0.pop_front() {
+                                break Some(j);
+                            }
+                            if g.1 {
+                                break None;
+                            }
+                            g = q.1.wait(g).unwrap();
+                        }
+                    };
+                    match job {
+                        Some(j) => j(),
+                        None => break,
+                    }
+                })
+            })
+            .collect();
+
+        let t0 = Instant::now();
+        for _ in 0..BATCHES {
+            let sum = Arc::new(AtomicU64::new(0));
+            let left = Arc::new((Mutex::new(ITEMS), std::sync::Condvar::new()));
+            let inner_jobs: Vec<Box<dyn FnOnce() + Send>> = (0..ITEMS as u64)
+                .map(|i| {
+                    let sum = Arc::clone(&sum);
+                    Box::new(move || {
+                        sum.fetch_add(i, Ordering::Relaxed);
+                    }) as Box<dyn FnOnce() + Send>
+                })
+                .collect();
+            {
+                let mut g = q.0.lock().unwrap();
+                for job in inner_jobs {
+                    let left = Arc::clone(&left);
+                    g.0.push_back(Box::new(move || {
+                        job();
+                        let mut n = left.0.lock().unwrap();
+                        *n -= 1;
+                        if *n == 0 {
+                            left.1.notify_all();
+                        }
+                    }));
+                }
+            }
+            q.1.notify_all();
+            loop {
+                let job = q.0.lock().unwrap().0.pop_front();
+                match job {
+                    Some(j) => j(),
+                    None => break,
+                }
+            }
+            let mut n = left.0.lock().unwrap();
+            while *n > 0 {
+                n = left.1.wait(n).unwrap();
+            }
+            assert_eq!(sum.load(Ordering::Relaxed), (ITEMS as u64 * (ITEMS as u64 - 1)) / 2);
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        {
+            let mut g = q.0.lock().unwrap();
+            g.1 = true;
+        }
+        q.1.notify_all();
+        for w in workers {
+            w.join().unwrap();
+        }
+
+        // Optimized lock-free index-cursor wide_for_each_with.
+        let t1 = Instant::now();
+        for _ in 0..BATCHES {
+            let total = wide_for_each_with(
+                (0..ITEMS as u64).collect::<Vec<_>>(),
+                AtomicU64::new(0),
+                |sum, i| {
+                    sum.fetch_add(i, Ordering::Relaxed);
+                },
+                |sum| sum.load(Ordering::Relaxed),
+            );
+            assert_eq!(total, (ITEMS as u64 * (ITEMS as u64 - 1)) / 2);
+        }
+        let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "wide dispatch ({BATCHES} batches x {ITEMS} items): old={old_ms:.2} ms ({:.1} us/batch) -> new={new_ms:.2} ms ({:.1} us/batch, {:.2}x faster)",
+            old_ms * 1000.0 / BATCHES as f64,
+            new_ms * 1000.0 / BATCHES as f64,
+            old_ms / new_ms,
+        );
     }
 }

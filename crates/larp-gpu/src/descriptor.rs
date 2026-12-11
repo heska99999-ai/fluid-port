@@ -1517,6 +1517,16 @@ pub(crate) fn view_from(words: [u32; 8]) -> Option<View> {
     view_at(i, generation)
 }
 
+/// The three header words `[tag, slot, generation]` at `handle`, or `[0; 3]`
+/// when `handle == 0`. Used as a lightweight per-list cache key in `draw.rs`.
+#[inline]
+pub(crate) fn record_words(handle: u64) -> [u32; 3] {
+    if handle == 0 {
+        return [0; 3];
+    }
+    read_record::<3>(handle)
+}
+
 /// The view recorded at `handle`, if one is (and its resource is alive).
 pub(crate) fn view(handle: u64) -> Option<View> {
     if handle == 0 {

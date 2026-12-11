@@ -489,6 +489,11 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    /// Per-list cache of single-slot SRV/UAV packed table words created by
+    /// [`State::view_entry`] for fed-heap `bytes` entries, keyed by
+    /// `(heap_key, record_words, kind)`. Eliminates redundant
+    /// `CreateShaderResourceView` + dynamic slot allocations per list.
+    byte_views: crate::host::FastMap<(usize, [u32; 3], u8), u32>,
     /// Last `(heap_key, chunk, view_slot)` hit in `list_views`, avoiding
     /// hash lookups on the 99.9%+ single-chunk path.
     last_list_view: (usize, usize, u32),
@@ -988,6 +993,7 @@ impl State {
         self.singles.1.clear();
         self.table_slab.clear();
         self.list_views.clear();
+        self.byte_views.clear();
         self.last_list_view = (0, 0, 0);
         self.tex_reads.clear();
         self.tables_gone = true;
@@ -1458,6 +1464,62 @@ enum Source {
     Table(At),
     /// From this word of `Scratch::words` on.
     Own(usize),
+}
+
+/// Packed 2-bit raw-view shift (`shift >> 2` for shifts `4, 8, 12`) in bits
+/// `28..29` of a non-`BYTES_IN_HEAP` `t252` (`SLOT_TABLES`) word. Bit 31
+/// (`BYTES_IN_HEAP` / `CONSTANTS_IN_HEAP`) is unchanged; bit 30 is always 0.
+const PACKED_SHIFT_MASK: u32 = 0x3000_0000;
+/// Host descriptor slot mask for a non-`BYTES_IN_HEAP` `t252` word (bits `0..27`).
+const PACKED_SLOT_MASK: u32 = 0x0FFF_FFFF;
+
+#[inline]
+fn pack_shift_into_word(word: u32, shift: u32) -> u32 {
+    if word & larp_shader::emit::BYTES_IN_HEAP != 0 {
+        return word;
+    }
+    let slot = word & PACKED_SLOT_MASK;
+    if shift != 0 && shift <= 12 && (shift & 3) == 0 {
+        slot | ((shift >> 2) << 28)
+    } else {
+        slot
+    }
+}
+
+#[inline]
+fn pack_table_word(word: u32, host: &crate::descriptor::host::HostHeap) -> u32 {
+    if word & larp_shader::emit::BYTES_IN_HEAP != 0 {
+        return word;
+    }
+    let slot = word & PACKED_SLOT_MASK;
+    pack_shift_into_word(slot, host.shift_of(slot))
+}
+
+#[inline]
+fn table_word_slot(word: u32) -> u32 {
+    debug_assert_eq!(word & larp_shader::emit::BYTES_IN_HEAP, 0);
+    word & PACKED_SLOT_MASK
+}
+
+#[inline]
+fn has_packed_shift(words: &[u32]) -> bool {
+    words.iter().any(|&w| (w & larp_shader::emit::BYTES_IN_HEAP) == 0 && (w & PACKED_SHIFT_MASK) != 0)
+}
+
+#[inline]
+fn strip_table_word_shift(word: u32) -> u32 {
+    if word & larp_shader::emit::BYTES_IN_HEAP == 0 {
+        word & PACKED_SLOT_MASK
+    } else {
+        word
+    }
+}
+
+#[inline]
+fn strip_table_words_shifts(words: &mut [u32]) {
+    for w in words {
+        *w = strip_table_word_shift(*w);
+    }
 }
 
 /// The staged slots (`crate::descriptor::stage::numbered`) a draw state's
@@ -3084,20 +3146,31 @@ impl Sent {
 
     /// Update the same per-list state used by begin and forget, returning
     /// the word range the caller must write at this bind point.
+    ///
+    /// Under unified root signatures, pipelines sharing a constants parameter
+    /// may declare different `user_data_dwords` (e.g., 12 DW then 16 DW or
+    /// vice versa). Words already written to the GPU remain valid until the
+    /// root signature changes or `forget` is called, so growing sends the
+    /// minimal span covering `old.len()..values.len()` (plus any changed
+    /// prefix), and shrinking updates `0..values.len()` in place while keeping
+    /// the trailing `values.len()..old.len()` cached words intact.
     fn update_constants(&mut self, compute: bool, param: u32, values: &[u32]) -> std::ops::Range<usize> {
         let had = self.at(compute, param);
-        let previous = (had.kind == Arg::Constants as u8).then_some(had.words.as_slice());
+        let was_constants = had.kind == Arg::Constants as u8;
+        let previous = was_constants.then_some(had.words.as_slice());
         let range = constant_span(previous, values);
         if range.is_empty() {
             return range;
         }
         had.kind = Arg::Constants as u8;
-        let changed = &values[range.clone()];
-        if had.words.len() == values.len() {
-            had.words[range.clone()].copy_from_slice(changed);
-        } else {
+        if !was_constants {
             had.words.clear();
             had.words.extend_from_slice(values);
+        } else {
+            if had.words.len() < values.len() {
+                had.words.resize(values.len(), 0);
+            }
+            had.words[range.clone()].copy_from_slice(&values[range.clone()]);
         }
         range
     }
@@ -3117,6 +3190,9 @@ impl Sent {
         }
         let changed = &values[range.clone()];
         add(N::RootConstants, 1);
+        if compute && values.len() >= 51 && crate::rr::ready() {
+            crate::rr::note_view(values);
+        }
         let (l, count, offset) = (&list.list, changed.len() as u32, range.start as u32);
         // SAFETY: the caller covers the parameter. Words outside the span are
         // already set on this list for this signature and bind point.
@@ -3131,19 +3207,26 @@ impl Sent {
 }
 
 // D3D12 preserves untouched root constants. Keep one call even when
-// unchanged words separate the first and last changed word.
+// unchanged words separate the first and last changed word, and handle
+// mixed lengths on a shared unified root constants parameter without
+// skipping unwritten tail words or discarding already-written tail words.
 fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
-    let Some(old) = old.filter(|v| v.len() == new.len()) else {
+    let Some(old) = old else {
         return 0..new.len();
     };
-    if old == new {
-        return 0..0;
+    let common = old.len().min(new.len());
+    let first_diff = old[..common].iter().zip(&new[..common]).position(|(a, b)| a != b);
+    if new.len() > old.len() {
+        let start = first_diff.unwrap_or(old.len());
+        return start..new.len();
     }
-    let first = old.iter().zip(new).position(|(a, b)| a != b).unwrap();
-    let tail = old[first + 1..]
+    let Some(first) = first_diff else {
+        return 0..0;
+    };
+    let tail = old[first + 1..new.len()]
         .iter()
         .rev()
-        .zip(new.iter().rev())
+        .zip(new[first + 1..].iter().rev())
         .take_while(|(a, b)| a == b)
         .count();
     first..new.len() - tail
@@ -3247,10 +3330,44 @@ mod constant_span_tests {
         let a = [1, 2, 3, 4, 5, 6];
         let b = [1, 7, 3, 8, 5, 6];
         assert_eq!(constant_span(None, &a), 0..6);
-        assert_eq!(constant_span(Some(&a[..3]), &a), 0..6);
+        // Growing: only unwritten words (and any differing prefix) are sent.
+        assert_eq!(constant_span(Some(&a[..3]), &a), 3..6);
+        assert_eq!(constant_span(Some(&[1, 9, 3]), &a), 1..6);
+        // Shrinking: identical prefix skips sending; differing prefix sends minimal span.
+        assert_eq!(constant_span(Some(&a), &a[..3]), 0..0);
+        assert_eq!(constant_span(Some(&a), &[1, 9, 3]), 1..2);
         assert_eq!(constant_span(Some(&a), &a), 0..0);
         assert_eq!(constant_span(Some(&a), &b), 1..4);
     }
+
+    #[test]
+    fn unified_root_mixed_constant_lengths_preserve_and_invalidate_tail() {
+        let mut state = State::default();
+        state.bind_root_if_changed(false, 1, || {});
+        // Pipeline A writes 12 DW, Pipeline B writes 16 DW with identical prefix -> sends 12..16.
+        let p12: Vec<u32> = (1..=12).collect();
+        let p16: Vec<u32> = (1..=16).collect();
+        assert_eq!(state.sent.update_constants(false, 0, &p12), 0..12);
+        assert_eq!(state.sent.update_constants(false, 0, &p16), 12..16);
+
+        // Pipeline C writes 12 DW with one changed word -> sends only 4..5, preserving 12..16 on GPU.
+        let mut p12_mod = p12.clone();
+        p12_mod[4] = 99;
+        assert_eq!(state.sent.update_constants(false, 0, &p12_mod), 4..5);
+        // Back to Pipeline B (16 DW): 12..16 are still valid on GPU, only word 4 differs.
+        assert_eq!(state.sent.update_constants(false, 0, &p16), 4..5);
+        assert_eq!(state.sent.update_constants(false, 0, &p16), 0..0);
+
+        // After forget() or RS change, writing 12 DW must NOT leave stale 12..16 cached!
+        state.sent.forget(false, 0);
+        assert_eq!(state.sent.update_constants(false, 0, &p12), 0..12);
+        assert_eq!(state.sent.update_constants(false, 0, &p16), 12..16);
+
+        state.bind_root_if_changed(false, 2, || {});
+        assert_eq!(state.sent.update_constants(false, 0, &p12), 0..12);
+        assert_eq!(state.sent.update_constants(false, 0, &p16), 12..16);
+    }
+
     #[test]
     fn changing_constants_reconstruct_every_word() {
         let mut seed = 23u64;
@@ -3269,6 +3386,26 @@ mod constant_span_tests {
                 old[r.clone()].copy_from_slice(&new[r]);
                 assert_eq!(old, new);
             }
+        }
+        // Mixed-length fuzz against a simulated GPU root-constants buffer (24 DW).
+        let mut state = State::default();
+        state.bind_root_if_changed(true, 1, || {});
+        let mut gpu = [0xDEAD_BEEFu32; 24];
+        for i in 0..1000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let len = (((seed >> 32) as usize % 6) + 1) * 4; // 4, 8, 12, 16, 20, or 24 DW
+            if i % 37 == 0 {
+                state.sent.forget(true, 0);
+                gpu = [0xCAFE_BABEu32; 24];
+            }
+            let mut want = vec![0u32; len];
+            for (k, w) in want.iter_mut().enumerate() {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *w = if (seed & 3) == 0 { (seed >> 16) as u32 } else { k as u32 };
+            }
+            let r = state.sent.update_constants(true, 0, &want);
+            gpu[r.clone()].copy_from_slice(&want[r]);
+            assert_eq!(&gpu[..len], want.as_slice());
         }
     }
 }
@@ -3422,6 +3559,7 @@ impl State {
             singles,
             table_slab,
             list_views,
+            byte_views,
             last_list_view,
             fed_held,
             tables_gone,
@@ -3503,6 +3641,7 @@ impl State {
         singles.1.reuse();
         table_slab.clear();
         list_views.reuse();
+        byte_views.reuse();
         *last_list_view = (0, 0, 0);
         *fed_held = 0;
         *tables_gone = false;
@@ -3951,6 +4090,18 @@ impl State {
             )
         };
         self.scratch.rtvs = rtvs;
+        if crate::rr::gbuffer::active() {
+            let slots: Vec<(usize, u32)> = self
+                .target_views
+                .iter()
+                .map(|record| {
+                    let format = record.desc().map_or(0, |d| d.Format.0 as u32);
+                    (record.resource as usize, format)
+                })
+                .collect();
+            let depth_format = self.depth_view.and_then(|record| record.depth_desc()).map_or(0, |d| d.Format.0 as u32);
+            crate::rr::gbuffer::bound(&slots, self.depth, depth_format);
+        }
     }
 
     /// The bound targets for a zone's name (`crate::cardzones`): the size
@@ -4862,11 +5013,12 @@ impl State {
                 let Some(prev) = self.sent.words(false, param) else {
                     return false;
                 };
-                if prev.len() != dwords as usize {
+                if prev.len() < dwords as usize {
                     return false;
                 }
                 let t = stage.translated();
-                let mut values_buf = UserDataValues::take_from_slice(prev, &mut self.scratch.values);
+                let mut values_buf =
+                    UserDataValues::take_from_slice(&prev[..dwords as usize], &mut self.scratch.values);
                 let values = values_buf.as_mut_slice();
                 for u in &t.host.user_data {
                     if u.slot >= 64 || dirty & (1u64 << u.slot) == 0 {
@@ -5620,6 +5772,7 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        self.observe_rr_dispatch(p);
         match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -6480,6 +6633,87 @@ impl State {
         }
     }
 
+    /// `count` dwords at `byte_offset` of the buffer the table entry names,
+    /// read from the title's memory: empty where the entry is no buffer or
+    /// the range runs past it.
+    fn probe_view_words(
+        &self,
+        compute: bool,
+        slot: u8,
+        table_offset_dwords: u32,
+        byte_offset: u64,
+        count: usize,
+    ) -> Vec<u32> {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return Vec::new();
+        };
+        let Some(view) = crate::descriptor::view(table + u64::from(table_offset_dwords) * 4) else {
+            return Vec::new();
+        };
+        let want = (count * 4) as u64;
+        let addr = match view {
+            View::Constant(addr, size) => {
+                if byte_offset + want > u64::from(size) {
+                    return Vec::new();
+                }
+                addr
+            }
+            View::Placed(_, resource, desc) => {
+                const BUFFER: u32 = 1;
+                let size = u64::from(resource[4]) | (u64::from(resource[5]) << 32);
+                if resource[0] != BUFFER || byte_offset + want > size {
+                    return Vec::new();
+                }
+                u64::from(desc[10]) | (u64::from(desc[11]) << 32)
+            }
+            _ => match crate::descriptor::host::buffer_range(&view) {
+                Some((addr, size)) if byte_offset + want <= size => addr,
+                _ => return Vec::new(),
+            },
+        };
+        let mut bytes = vec![0u8; count * 4];
+        if !addr.checked_add(byte_offset).is_some_and(|at| crate::host::read_into(at as *const u8, &mut bytes)) {
+            return Vec::new();
+        }
+        bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    /// The title resource a table entry names, through the placed-memory view
+    /// when it is one.
+    fn resolve_table_resource(&self, compute: bool, slot: u8, offset_dwords: u32) -> Option<usize> {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return None;
+        };
+        let view = crate::descriptor::view(table + u64::from(offset_dwords) * 4)?;
+        let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+        match view {
+            View::Shader(r, _) | View::Unordered(r, ..) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// Ray Reconstruction: the camera constants and the specular hit distance
+    /// the title's own passes carry, noted for the next upscaler dispatch.
+    fn observe_rr_dispatch(&self, p: &HostPipeline) {
+        if !crate::rr::ready() {
+            return;
+        }
+        if p.stages.iter().any(|s| s.shader.hash == "71883e40620a567a") {
+            let words = self.probe_view_words(true, 1, 152, 0, 120);
+            if !words.is_empty() {
+                crate::rr::note_view(&words);
+            }
+        }
+        if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
+            && let Some(resource) = self.resolve_table_resource(true, 1, 56)
+        {
+            crate::rr::note_hit_distance(resource);
+        }
+    }
+
     /// The host slot of the title's slot that the table entry `u` names,
     /// made from the title's record, and the memory of its view made
     /// readable for the draw.
@@ -6994,7 +7228,8 @@ impl State {
                     }
                 }
             }
-            if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
+            let strip_shifts = t.replaced && has_packed_shift(&built.words);
+            if !strip_shifts && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
                 if reach > built.count {
@@ -7037,6 +7272,9 @@ impl State {
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
                     }
+                }
+                if t.replaced {
+                    strip_table_words_shifts(&mut words[start..]);
                 }
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
             }
@@ -7127,7 +7365,7 @@ impl State {
                     Source::Table(table) => &self.built_ref(compute, table).words,
                     Source::Own(start) => &words[start..start + p.len],
                 };
-                crate::shows::listed(list_words, |slot| host.cpu(slot).ptr, || program_of(self.pipeline, t));
+                crate::shows::listed(list_words, |word| host.cpu(table_word_slot(word)).ptr, || program_of(self.pipeline, t));
             }
         }
         let view = if all_in_target
@@ -7343,7 +7581,9 @@ impl State {
                         // A single slot of the list's own with a view of the
                         // record: taken again for the same record, as at a walk
                         // again. (A constant view's bytes are taken anew.)
-                        Some(old) if Own::of(old) != Own::Place => Some((Own::of(old), built.words[k as usize])),
+                        Some(old) if Own::of(old) != Own::Place => {
+                        Some((Own::of(old), table_word_slot(built.words[k as usize])))
+                    }
                         _ => None,
                     }
                 } else {
@@ -7417,7 +7657,8 @@ impl State {
                 let word = &mut built.words[k as usize];
                 let kept = match Own::of(*e) {
                     Own::None => None,
-                    own => Some((own, *word)),
+                    Own::Place => Some((Own::Place, *word)),
+                    own => Some((own, table_word_slot(*word))),
                 };
                 let title_k = title(k);
                 let raw_words = title_k.map(|_| crate::descriptor::read_record::<8>(handle(k)));
@@ -7548,7 +7789,7 @@ impl State {
         // in the thread's new set, and the list's word shows the same view
         // until the list ends (`stage::moved`), as a standing list's does.
         let record = crate::descriptor::staged_record(handle);
-        if !was_bytes && Own::of(old) == Own::None && crate::descriptor::stage::of_ended_set(word) {
+        if !was_bytes && Own::of(old) == Own::None && crate::descriptor::stage::of_ended_set(table_word_slot(word)) {
             tablefill::add(N::CarrySetEnded, 1);
             return;
         }
@@ -7588,10 +7829,16 @@ impl State {
         let Some(words) = raw_words else {
             return Some(Lasts::List);
         };
-        if let Some(r) = crate::descriptor::staged_record_from(words)
+        let slot = if word & larp_shader::emit::BYTES_IN_HEAP == 0 {
+            Some(table_word_slot(word))
+        } else {
+            None
+        };
+        if let Some(slot) = slot
+            && let Some(r) = crate::descriptor::staged_record_from(words)
             && let Some(q) = stage::quick(&r)
-            && q.index == word
-            && let Some(n) = stage::numbered(word)
+            && q.index == slot
+            && let Some(n) = stage::numbered(slot)
         {
             if self.seen.named.test(n)
                 && let Some(lasts) = self.seen.ready(list, n, kind, q.texture)
@@ -7602,7 +7849,7 @@ impl State {
                 return Some(lasts);
             }
             if let Some(taken) = stage::find(&r, &self.live)
-                && taken.index() == word
+                && taken.index() == slot
             {
                 return match readable(list, kind, taken.view(), Some(&taken), Some(&mut self.tex_reads), true) {
                     Some(steady) if self.seen.named.test(n) => {
@@ -7845,7 +8092,7 @@ impl State {
                 count(staged_kind);
                 as_constants();
                 let lasts = ready.unwrap_or(if q.texture { Lasts::Textures } else { Lasts::Buffers });
-                return Some(Entry { word: q.index, owed: ready.is_none(), lasts, own: Own::None });
+                return Some(Entry { word: pack_table_word(q.index, host), owed: ready.is_none(), lasts, own: Own::None });
             }
         }
         // A buffer view the stage reads left null: counted by why for the
@@ -7907,7 +8154,7 @@ impl State {
                     count(staged_kind);
                     as_constants();
                     let lasts = ready.unwrap_or(if texture { Lasts::Textures } else { Lasts::Buffers });
-                    return Some(Entry { word: index, owed: ready.is_none(), lasts, own: Own::None });
+                    return Some(Entry { word: pack_table_word(index, host), owed: ready.is_none(), lasts, own: Own::None });
                 }
                 Got::Direct(view) | Got::Other(view) => Some(view),
                 Got::Refused(view) => {
@@ -7927,7 +8174,7 @@ impl State {
                     };
                     count(single_kind);
                     as_constants();
-                    return Some(Entry { word: index, owed: steady.is_none(), lasts: lasts_of(steady), own: Own::Refused });
+                    return Some(Entry { word: pack_table_word(index, host), owed: steady.is_none(), lasts: lasts_of(steady), own: Own::Refused });
                 }
                 Got::Gone => None,
             },
@@ -8009,7 +8256,7 @@ impl State {
                 };
                 count(single_kind);
                 as_constants();
-                Some(Entry { word: index, owed: steady.is_none(), lasts: lasts_of(steady), own: Own::View })
+                Some(Entry { word: pack_table_word(index, host), owed: steady.is_none(), lasts: lasts_of(steady), own: Own::View })
             }
             None => {
                 once!("table entry: one its layout names holds no view, it is given the null slot");
@@ -8034,16 +8281,34 @@ impl State {
         handle: u64,
         kind: ResourceType,
     ) -> Option<u32> {
+        let words = crate::descriptor::record_words(handle);
         let Some(view) = crate::descriptor::view(handle) else {
             return Some(host.title_null());
         };
+        let kind_tag = match kind {
+            ResourceType::Srv => 0u8,
+            ResourceType::Uav => 1,
+            ResourceType::Cbv => 2,
+            _ => 3,
+        };
+        let key = (heap_key, words, kind_tag);
+        if words[0] != 0
+            && let Some(&cached) = self.byte_views.get(&key)
+        {
+            readable(list, kind, &view, None, Some(&mut self.tex_reads), true);
+            return Some(cached);
+        }
         let index = self.single(heap_key, host)?;
         if let Some(resource) = host.make_held(index, &view) {
             self.held.push(HeldResource(resource));
         }
         readable(list, kind, &view, None, Some(&mut self.tex_reads), true);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
-        Some(index)
+        let packed = pack_table_word(index, host);
+        if words[0] != 0 {
+            self.byte_views.insert(key, packed);
+        }
+        Some(packed)
     }
 
     /// A list's entry for `view`, at a place the shader moves halves
@@ -8066,7 +8331,7 @@ impl State {
         }
         readable(list, kind, view, None, Some(&mut self.tex_reads), true);
         crate::halves::add(crate::halves::N::Twins, 1);
-        Some(index)
+        Some(pack_table_word(index, host))
     }
 
     /// Diagnostics builds, at an entry of
@@ -10840,5 +11105,67 @@ mod picks_tests {
         assert!(state.kept_ptrs.is_empty());
         assert!(state.noted_pipelines.is_empty());
         assert!(state.kept_unk.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod table_word_tests {
+    use super::{
+        PACKED_SHIFT_MASK, PACKED_SLOT_MASK, has_packed_shift, pack_shift_into_word, strip_table_word_shift,
+        strip_table_words_shifts, table_word_slot,
+    };
+
+    #[test]
+    fn pack_table_word_packs_raw_shifts_and_preserves_heap_words() {
+        let slot = 0x000A_BCDE;
+
+        // Raw buffer view shifts {0, 4, 8, 12} pack into bits 28..29.
+        assert_eq!(pack_shift_into_word(slot, 0), slot);
+        assert_eq!(pack_shift_into_word(slot, 4), slot | (1 << 28));
+        assert_eq!(pack_shift_into_word(slot, 8), slot | (2 << 28));
+        assert_eq!(pack_shift_into_word(slot, 12), slot | (3 << 28));
+
+        for shift in [0u32, 4, 8, 12] {
+            let packed = pack_shift_into_word(slot, shift);
+            assert_eq!(packed & larp_shader::emit::BYTES_IN_HEAP, 0);
+            assert_eq!(packed & (1 << 30), 0);
+            assert_eq!(table_word_slot(packed), slot);
+            assert_eq!(((packed & PACKED_SHIFT_MASK) >> 28) << 2, shift);
+            // Idempotent when re-packed with the same shift.
+            assert_eq!(pack_shift_into_word(packed, shift), packed);
+        }
+
+        // Never pack RTAS SHIFT_STRUCTURE (0x80), shifts > 12, or unaligned shifts.
+        for shift in [1u32, 2, 3, 5, 6, 7, 9, 10, 11, 13, 16, 20, larp_shader::emit::SHIFT_STRUCTURE, 255, 260] {
+            let packed = pack_shift_into_word(slot, shift);
+            assert_eq!(packed, slot, "unexpected shift bits packed for shift {shift}");
+            assert_eq!(packed & PACKED_SHIFT_MASK, 0);
+            assert_eq!(table_word_slot(packed), slot);
+        }
+
+        // BYTES_IN_HEAP / CONSTANTS_IN_HEAP words must NEVER be altered, even when bits 28..29 are set in units.
+        let heap_word = larp_shader::emit::BYTES_IN_HEAP | 0x3234_5678;
+        assert_eq!(pack_shift_into_word(heap_word, 0), heap_word);
+        assert_eq!(pack_shift_into_word(heap_word, 4), heap_word);
+        assert_eq!(pack_shift_into_word(heap_word, 8), heap_word);
+        assert_eq!(pack_shift_into_word(heap_word, 12), heap_word);
+        assert_eq!(strip_table_word_shift(heap_word), heap_word);
+
+        // Replacement-shader stripping clears bits 28..29 on slots only, leaving BYTES_IN_HEAP intact.
+        let mut table = vec![
+            pack_shift_into_word(123, 0),
+            pack_shift_into_word(456, 4),
+            pack_shift_into_word(789, 8),
+            pack_shift_into_word(999_999, 12),
+            heap_word,
+        ];
+        assert!(has_packed_shift(&table));
+        strip_table_words_shifts(&mut table);
+        assert!(!has_packed_shift(&table));
+        assert_eq!(table, vec![123, 456, 789, 999_999, heap_word]);
+        assert_eq!(table[3] & PACKED_SLOT_MASK, 999_999);
+
+        // A table containing only shift-0 slots and BYTES_IN_HEAP words reports no packed shifts.
+        assert!(!has_packed_shift(&[0, 123, 999_999, heap_word]));
     }
 }

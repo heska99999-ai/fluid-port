@@ -315,12 +315,20 @@ pub(crate) struct Shader {
     pub prims: Vec<SigElement>,
     /// A mesh shader (`threads` is its thread-group size).
     pub mesh: Option<Mesh>,
+    /// A mesh shader whose console group (`threads`) runs in a host group of this many
+    /// threads, each in several passes (`lower.rs`, `mesh_group_of`): the declared group size.
+    pub mesh_group: Option<u32>,
     /// A geometry shader (the rectangle stage, `rect.rs`); `pixel` is false.
     pub geometry: Option<Geometry>,
     /// Dwords of user data the shader reads (0: no user-data buffer).
     pub user_data: u32,
-    /// Immediate samplers, bound as `s0..` in [`SAMPLER_SPACE`].
+    /// Immediate samplers, bound as `s0..` in [`SAMPLER_SPACE`] (or at the
+    /// canonical registers in [`Self::sampler_regs`] when non-empty).
     pub samplers: u32,
+    /// Canonical static sampler register `s<reg>` for each immediate sampler
+    /// `0..self.samplers`, when remapped to [`super::TITLE_SAMPLERS`] indices
+    /// (empty: sequential `0..`).
+    pub sampler_regs: Vec<u32>,
     /// Bit n: immediate sampler n is a comparison sampler.
     pub cmp_samplers: u64,
     /// Root CBVs read, by root parameter index, with their handles.
@@ -374,6 +382,9 @@ impl Shader {
     /// the card until the title's watchdog ended the run).
     pub fn host_threads(&self) -> Option<[u32; 3]> {
         let t = self.threads?;
+        if let Some(n) = self.mesh_group {
+            return Some([n, 1, 1]);
+        }
         Some(if self.flat_group() { [t.iter().product(), 1, 1] } else { t })
     }
 
@@ -394,6 +405,7 @@ impl Shader {
         m.ptr(main_ty);
         let main = m.function("main", main_ty, None, true);
         let entry = m.new_block();
+        let sampler_regs = SAMPLER_REGS.with(|r| r.borrow().clone());
         Shader {
             m,
             t: Types {
@@ -412,9 +424,11 @@ impl Shader {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh: None,
+            mesh_group: None,
             geometry: None,
             user_data: 0,
             samplers: 0,
+            sampler_regs,
             cmp_samplers: 0,
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
@@ -659,16 +673,18 @@ impl Shader {
     }
 
     /// The handle of immediate sampler `n` (a comparison sampler when its
-    /// bit in `cmp_samplers` is set).
+    /// bit in `cmp_samplers` is set). Uses its canonical register from
+    /// [`Self::sampler_regs`] when remapped, else `n`.
     pub fn sampler_handle(&mut self, block: usize, n: u32) -> V {
+        let reg = self.sampler_regs.get(n as usize).copied().unwrap_or(n);
         let bind = [
-            self.m.i32(n),
-            self.m.i32(n),
+            self.m.i32(reg),
+            self.m.i32(reg),
             self.m.i32(SAMPLER_SPACE),
             self.m.i8(3), // sampler
         ];
         let bind = self.m.aggregate(self.t.bind, &bind);
-        let (i, f) = (self.m.i32(n), self.m.bool(false));
+        let (i, f) = (self.m.i32(reg), self.m.bool(false));
         let h = self.op(
             block,
             "createHandleFromBinding",
@@ -809,7 +825,7 @@ impl Shader {
     /// takes the lanes 32 at a time ([`super::bitcode::Module::fold_mesh_wave32`]),
     /// each pass the lanes one wave of the group had.
     pub(crate) fn try_fold_mesh_wave32(&mut self) -> bool {
-        if !super::host_uses_wave32() {
+        if self.mesh_group.is_some() || !super::lower::mesh_group_switch() || !super::host_uses_wave32() {
             return false;
         }
         let Some(mesh) = self.mesh else {
@@ -865,6 +881,15 @@ impl Shader {
         }
         self.m.lower_negated_lds_adds();
         self.m.native_low_precision = self.flags & flags::NATIVE_LOW_PRECISION != 0;
+        // The group's common work out of the pass loop of a mesh program in passes, on the
+        // cleaned-up module (`bitcode::hoist`). Where it does not find the pass loop's form it
+        // leaves the module as it is.
+        if self.mesh.is_some()
+            && self.mesh_group.is_some()
+            && super::shader_opt() & super::bitcode::opt::HOIST != 0
+        {
+            let _ = super::bitcode::hoist::hoist(&mut self.m, self.entry);
+        }
         // After the clean-up passes and before the metadata and PSV0, which
         // name the group size the fold may change.
         self.try_fold_mesh_wave32();
@@ -1017,13 +1042,14 @@ impl Shader {
                 let u = self.m.undef(p);
                 let mut list = Vec::new();
                 for n in 0..self.samplers {
+                    let reg = self.sampler_regs.get(n as usize).copied().unwrap_or(n);
                     let kind = (self.cmp_samplers >> n & 1) as u32;
                     let ops = vec![
                         Some(i32c(&mut self, n)),
                         Some(self.m.md_value(u)),
                         Some(empty),
                         Some(i32c(&mut self, SAMPLER_SPACE)),
-                        Some(i32c(&mut self, n)),
+                        Some(i32c(&mut self, reg)),
                         Some(i32c(&mut self, 1)),
                         // Sampler kind: 1 comparison.
                         Some(i32c(&mut self, kind)),
@@ -1033,7 +1059,7 @@ impl Shader {
                     bindings.push(Binding {
                         kind: 1,
                         space: SAMPLER_SPACE,
-                        register: n,
+                        register: reg,
                         dxil_kind: 14,
                     });
                 }
@@ -1384,6 +1410,83 @@ mod tests {
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
     }
+
+    #[test]
+    fn canonical_sampler_regs_remap_psv0_bindings() {
+        let dxil = with_sampler_regs(&[4, 0], || {
+            let mut s = Shader::new(false);
+            s.threads = Some([64, 1, 1]);
+            s.samplers = 2;
+            s.cmp_samplers = 1; // sampler 0 is comparison, sampler 1 is normal
+            let b = s.entry;
+            let _s0 = s.sampler_handle(b, 0);
+            let _s1 = s.sampler_handle(b, 1);
+            s.m.terminate(b, Term::Ret);
+            s.finish()
+        });
+        let c = crate::dxbc::Container::parse(&dxil).expect("valid container");
+        let psv = c.part(crate::dxbc::FourCC::PSV0).expect("PSV0 part").data;
+        let word = |at: usize| u32::from_le_bytes(psv[at..at + 4].try_into().unwrap());
+        let info = word(0) as usize;
+        let count = word(4 + info) as usize;
+        let stride = word(8 + info) as usize;
+        let mut sampler_regs = Vec::new();
+        for i in 0..count {
+            let at = 12 + info + i * stride;
+            let kind = word(at);
+            let space = word(at + 4);
+            let lower = word(at + 8);
+            let upper = word(at + 12);
+            if kind == 1 {
+                assert_eq!(space, SAMPLER_SPACE);
+                assert_eq!(lower, upper);
+                sampler_regs.push(lower);
+            }
+        }
+        assert_eq!(sampler_regs, vec![4, 0]);
+    }
+}
+
+thread_local! {
+    /// Canonical static sampler registers applied to any [`Shader`] constructed
+    /// inside [`with_sampler_regs`].
+    static SAMPLER_REGS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` with `regs` as the canonical static sampler register map (`s<regs[n]>`)
+/// for any [`Shader`] constructed during `f`.
+pub(crate) fn with_sampler_regs<T>(regs: &[u32], f: impl FnOnce() -> T) -> T {
+    struct Reset(Vec<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SAMPLER_REGS.with(|r| *r.borrow_mut() = std::mem::take(&mut self.0));
+        }
+    }
+    let prev = SAMPLER_REGS.with(|r| std::mem::replace(&mut *r.borrow_mut(), regs.to_vec()));
+    let _reset = Reset(prev);
+    f()
+}
+
+#[cfg(test)]
+pub(crate) fn test_recording_len() -> (usize, Option<usize>, usize) {
+    (
+        HEAP_HANDLES.with(|h| h.borrow().len()),
+        RECORDED.with(|r| r.borrow().as_ref().map(Vec::len)),
+        MESH_FOLDS.get(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn truncate_test_recording(saved: (usize, Option<usize>, usize)) {
+    HEAP_HANDLES.with(|h| h.borrow_mut().truncate(saved.0));
+    if let Some(len) = saved.1 {
+        RECORDED.with(|r| {
+            if let Some(all) = r.borrow_mut().as_mut() {
+                all.truncate(len);
+            }
+        });
+    }
+    MESH_FOLDS.set(saved.2);
 }
 
 #[cfg(test)]

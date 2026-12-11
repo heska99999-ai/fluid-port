@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 pub mod opt;
+pub(crate) mod hoist;
 mod pairs;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
@@ -1041,6 +1042,27 @@ impl Module {
     /// How `block` ends, once it does.
     pub fn term(&self, block: usize) -> Option<Term> {
         self.blocks[block].term
+    }
+
+    /// The blocks made so far.
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// Whether every instruction value the instructions of `block` read is made in `block`
+    /// itself (what an entry block may read: nothing else dominates it).
+    pub fn reads_only_own(&self, block: usize) -> bool {
+        let b = &self.blocks[block];
+        let own: std::collections::HashSet<u32> = b.phis.iter().chain(&b.body).copied().collect();
+        b.body.iter().all(|&i| {
+            let mut ok = true;
+            for_each_operand(&self.insts[i as usize].op, |v| {
+                if let V::Inst(j) = v {
+                    ok &= own.contains(&j);
+                }
+            });
+            ok
+        })
     }
 
     /// Takes the body instructions and terminator of entry block `0`, moves its

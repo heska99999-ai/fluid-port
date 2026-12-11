@@ -1346,6 +1346,77 @@ fn copy_strips<const LINES64: usize, const CHUNKS32: usize, const DETILE: bool>(
     ly
 }
 
+#[cfg(target_arch = "x86_64")]
+unsafe extern "C" {
+    fn larp_c_detile_strip_4x16(
+        tile64: *const u8,
+        block_mask: usize,
+        col_strips: *const u16,
+        n: usize,
+        y_line: usize,
+        dst: *mut u8,
+        row_pitch: usize,
+    );
+    fn larp_c_tile_strip_4x16(
+        tile64: *mut u8,
+        block_mask: usize,
+        col_strips: *const u16,
+        n: usize,
+        y_line: usize,
+        src: *const u8,
+        row_pitch: usize,
+    );
+    fn larp_c_detile_strip_2_16(
+        tile32: *const u8,
+        block_mask: usize,
+        col_strips: *const u16,
+        n: usize,
+        y_chunk: usize,
+        dst: *mut u8,
+        row_pitch: usize,
+    );
+    fn larp_c_detile_strip_2_32(
+        tile64: *const u8,
+        block_mask: usize,
+        col_strips: *const u16,
+        n: usize,
+        y_chunk: usize,
+        dst: *mut u8,
+        row_pitch: usize,
+    );
+}
+
+/// Whether the native C + AVX2 texture detile strip kernels (`c_native/detile_avx2.c`)
+/// are enabled (`LARP_C_DETILE=0` disables for A/B; default ON when AVX2 present).
+#[inline]
+fn c_detile_enabled() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::sync::atomic::AtomicU8;
+        static ENABLED: AtomicU8 = AtomicU8::new(u8::MAX);
+        let cached = ENABLED.load(Ordering::Relaxed);
+        if cached != u8::MAX {
+            return cached != 0;
+        }
+        let env_on = !matches!(
+            std::env::var("LARP_C_DETILE")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("0" | "false" | "off" | "no")
+        );
+        let on = env_on && std::arch::is_x86_feature_detected!("avx2");
+        ENABLED.store(u8::from(on), Ordering::Relaxed);
+        on
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 #[inline(always)]
 fn detile_strip_4x16<const BLOCK_LINES: usize>(
     tile64: &[[u8; 64]],
@@ -1357,6 +1428,26 @@ fn detile_strip_4x16<const BLOCK_LINES: usize>(
     let mask = BLOCK_LINES - 1;
     let n = col_strips.len();
     let strip_bytes = n * 16;
+    assert!(tile64.len() == BLOCK_LINES);
+    assert!(BLOCK_LINES.is_power_of_two());
+    assert!(strip_bytes <= row_pitch && dst.len() >= 3 * row_pitch + strip_bytes);
+    #[cfg(target_arch = "x86_64")]
+    if n >= 4 && c_detile_enabled() {
+        // SAFETY: assertions above guarantee `tile64` has `BLOCK_LINES` 64-byte lines
+        // (masked with `BLOCK_LINES - 1`) and `dst` covers 4 rows of `strip_bytes`.
+        unsafe {
+            larp_c_detile_strip_4x16(
+                tile64.as_ptr().cast::<u8>(),
+                mask,
+                col_strips.as_ptr(),
+                n,
+                y_line,
+                dst.as_mut_ptr(),
+                row_pitch,
+            );
+        }
+        return;
+    }
     let (row0, rest) = dst.split_at_mut(row_pitch);
     let (row1, rest) = rest.split_at_mut(row_pitch);
     let (row2, row3) = rest.split_at_mut(row_pitch);
@@ -1364,7 +1455,6 @@ fn detile_strip_4x16<const BLOCK_LINES: usize>(
     let d1 = row1[..strip_bytes].as_chunks_mut::<16>().0;
     let d2 = row2[..strip_bytes].as_chunks_mut::<16>().0;
     let d3 = row3[..strip_bytes].as_chunks_mut::<16>().0;
-    assert!(tile64.len() == BLOCK_LINES);
     assert!(d0.len() == n && d1.len() == n && d2.len() == n && d3.len() == n);
     for i in 0..n {
         let idx = y_line | usize::from(col_strips[i]);
@@ -1388,11 +1478,30 @@ fn tile_strip_4x16<const BLOCK_LINES: usize>(
     let mask = BLOCK_LINES - 1;
     let n = col_strips.len();
     let strip_bytes = n * 16;
+    assert!(tile64.len() == BLOCK_LINES);
+    assert!(BLOCK_LINES.is_power_of_two());
+    assert!(strip_bytes <= row_pitch && src.len() >= 3 * row_pitch + strip_bytes);
+    #[cfg(target_arch = "x86_64")]
+    if n >= 4 && c_detile_enabled() {
+        // SAFETY: assertions above guarantee `tile64` has `BLOCK_LINES` 64-byte lines
+        // and `src` covers 4 rows of `strip_bytes`.
+        unsafe {
+            larp_c_tile_strip_4x16(
+                tile64.as_mut_ptr().cast::<u8>(),
+                mask,
+                col_strips.as_ptr(),
+                n,
+                y_line,
+                src.as_ptr(),
+                row_pitch,
+            );
+        }
+        return;
+    }
     let s0 = src[..strip_bytes].as_chunks::<16>().0;
     let s1 = src[row_pitch..][..strip_bytes].as_chunks::<16>().0;
     let s2 = src[2 * row_pitch..][..strip_bytes].as_chunks::<16>().0;
     let s3 = src[3 * row_pitch..][..strip_bytes].as_chunks::<16>().0;
-    assert!(tile64.len() == BLOCK_LINES);
     assert!(s0.len() == n && s1.len() == n && s2.len() == n && s3.len() == n);
     for i in 0..n {
         let idx = y_line | usize::from(col_strips[i]);
@@ -1416,10 +1525,41 @@ fn detile_strip_2<const STRIP: usize, const RUN: usize, const BLOCK_CHUNKS: usiz
     let mask = BLOCK_CHUNKS - 1;
     let n = col_strips.len();
     let strip_bytes = n * RUN;
+    assert!(tile.len() == BLOCK_CHUNKS && BLOCK_CHUNKS.is_power_of_two());
+    assert!(strip_bytes <= row_pitch && dst.len() >= row_pitch + strip_bytes);
+    #[cfg(target_arch = "x86_64")]
+    if n >= 4 && STRIP == 2 * RUN && (RUN == 16 || RUN == 32) && c_detile_enabled() {
+        // SAFETY: assertions above guarantee `tile` holds `BLOCK_CHUNKS` strips of
+        // `2 * RUN` bytes and `dst` covers 2 rows of `strip_bytes`.
+        unsafe {
+            if RUN == 16 {
+                larp_c_detile_strip_2_16(
+                    tile.as_ptr().cast::<u8>(),
+                    mask,
+                    col_strips.as_ptr(),
+                    n,
+                    y_chunk,
+                    dst.as_mut_ptr(),
+                    row_pitch,
+                );
+            } else {
+                larp_c_detile_strip_2_32(
+                    tile.as_ptr().cast::<u8>(),
+                    mask,
+                    col_strips.as_ptr(),
+                    n,
+                    y_chunk,
+                    dst.as_mut_ptr(),
+                    row_pitch,
+                );
+            }
+        }
+        return;
+    }
     let (row0, row1) = dst.split_at_mut(row_pitch);
     let d0 = row0[..strip_bytes].as_chunks_mut::<RUN>().0;
     let d1 = row1[..strip_bytes].as_chunks_mut::<RUN>().0;
-    assert!(tile.len() == BLOCK_CHUNKS && d0.len() == n && d1.len() == n);
+    assert!(d0.len() == n && d1.len() == n);
     for i in 0..n {
         let idx = y_chunk | usize::from(col_strips[i]);
         debug_assert!(idx < BLOCK_CHUNKS);

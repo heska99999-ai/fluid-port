@@ -1427,6 +1427,9 @@ struct Presenting {
     /// ready long before its time, would otherwise follow it by that much
     /// less than a step (short and long steps in turn).
     anchor: Option<(u64, Instant)>,
+    /// A picture the title's thread put into the swap chain's buffer and
+    /// left for [`pacer`] to present ([`Owed`]).
+    owed: Owed,
     /// Closed-loop GPU-work-midpoint pacer for single-queue 2x FG (`LARP_FG_MIDFRAME`).
     mid: Midframe,
 }
@@ -1558,7 +1561,9 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
     if target == 0 || total < target {
         return;
     }
-    let mut presenting = held(&PRESENTING);
+    // Nothing owed first ([`Owed`]): a picture goes into a buffer only once
+    // the one before is presented.
+    let mut presenting = settled(held(&PRESENTING));
     let Some(p) = presenting.as_mut() else {
         MIDFRAME_TARGET.store(0, Release);
         return;
@@ -1577,6 +1582,67 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
         }
         drop(presenting);
         WAITING.notify_one();
+    }
+}
+
+/// A present the title's thread owes: it records a picture's copy into the
+/// swap chain's current buffer and sends it, and leaves the swap chain's
+/// `Present`, which blocks while the swap chain holds its most frames, to
+/// [`pacer`]. The title's thread then goes on to its next frame's work at
+/// once, and the card is not left without it while that thread waits on
+/// the swap chain (some 2-5 ms a frame of the card standing with nothing
+/// sent, a 6 GB card at 20-24 frames a second with frame generation on).
+/// A console engine's render thread hands its frame to a present thread
+/// so.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Owed {
+    /// Nothing owed.
+    None,
+    /// A picture is in the swap chain's current buffer, not yet presented:
+    /// whoever holds the lock may present it (in order, before any other
+    /// picture goes into a buffer).
+    Recorded,
+    /// [`pacer`] presents it, with the lock let go: nothing else goes into
+    /// a buffer until it has ([`settled`]).
+    Presenting,
+}
+
+/// What a picture just recorded into the swap chain's buffer leaves owed:
+/// [`pacer`] presents its own at once, and the title's thread leaves its
+/// picture for the pacer to present.
+fn owed_after_recording(pacing: bool) -> Owed {
+    if pacing { Owed::None } else { Owed::Recorded }
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_title_thread_leaves_its_present_owed() {
+    assert_eq!(owed_after_recording(false), Owed::Recorded);
+    assert_eq!(owed_after_recording(true), Owed::None);
+}
+
+/// Told when an owed present ([`Owed`]) is done.
+static OWED: Condvar = Condvar::new();
+
+/// The lock of [`PRESENTING`] once nothing is owed ([`Owed`]): an owed
+/// picture not yet taken by [`pacer`] is presented here, on the caller's
+/// thread, and one the pacer presents is waited for.
+fn settled(mut presenting: MutexGuard<'static, Option<Presenting>>) -> MutexGuard<'static, Option<Presenting>> {
+    loop {
+        match presenting.as_ref().map(|p| p.owed) {
+            Some(Owed::Recorded) => {
+                if let Some(p) = presenting.as_mut() {
+                    p.owed = Owed::None;
+                    if let Some(host) = crate::host::host() {
+                        p.present(host);
+                    }
+                }
+            }
+            Some(Owed::Presenting) => {
+                presenting = OWED.wait(presenting).unwrap_or_else(|e| e.into_inner());
+            }
+            _ => return presenting,
+        }
     }
 }
 
@@ -1615,6 +1681,7 @@ impl Presenting {
             step: Duration::from_micros(33_333),
             failures: 0,
             anchor: None,
+            owed: Owed::None,
             mid: Midframe::new(),
         })
     }
@@ -1716,6 +1783,16 @@ impl Presenting {
     /// list of ours, with the planes over it, then presented.
     fn show(&mut self, host: &Host, shown: Shown) {
         let Some(pictures) = self.pictures.clone() else { return };
+        let pacing = PACING.with(std::cell::Cell::get);
+        // A picture owed and not yet taken by the pacer goes first, in
+        // order: the buffer this one goes into is the one after it.
+        // (The pacer presents what it owes with the lock let go, and the
+        // lock's holders here have waited for that: [`settled`].)
+        debug_assert_ne!(self.owed, Owed::Presenting);
+        if self.owed == Owed::Recorded {
+            self.owed = Owed::None;
+            self.present(host);
+        }
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -1771,15 +1848,17 @@ impl Presenting {
             self.retire(Box::new(panel));
         }
         if ran {
-            self.present();
+            self.owed = owed_after_recording(pacing);
+            if self.owed == Owed::None {
+                self.present(host);
+            } else {
+                WAITING.notify_one();
+            }
         }
     }
 
-    fn present(&self) {
-        let _zone = larp_tracy::zone!("frame generation: swap chain Present");
-        // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
-        PRESENTED.fetch_add(1, Relaxed);
+    fn present(&self, host: &Host) {
+        present_to(host, &self.swap_chain);
     }
 
     /// The title's next frame is here: of what still waits, the generated
@@ -1798,6 +1877,12 @@ impl Presenting {
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
                     self.show(host, Shown::Kept);
+                    // Presented here: the caller may present a frame of
+                    // its own next, as it is ([`present`]'s steps aside).
+                    if self.owed == Owed::Recorded {
+                        self.owed = Owed::None;
+                        self.present(host);
+                    }
                     presented_kept = true;
                 }
             }
@@ -2399,7 +2484,9 @@ pub(crate) fn present(
         // Off, and nothing of ours is left.
         return false;
     }
-    let mut presenting = held(&PRESENTING);
+    // Nothing owed from the last frame first ([`Owed`]): the pacer has
+    // presented it by now unless the swap chain holds it back.
+    let mut presenting = settled(held(&PRESENTING));
     let _zone = larp_tracy::zone!("frame generation: present");
     let each = switch(&mut presenting, host, swap_chain, (window, format), target);
     if each == 0 {
@@ -2757,7 +2844,7 @@ pub(crate) fn present(
 pub(crate) fn before_resize() {
     reset_dlss_max_cap();
     MIDFRAME_TARGET.store(0, Release);
-    let mut presenting = held(&PRESENTING);
+    let mut presenting = settled(held(&PRESENTING));
     let Some(p) = presenting.as_mut() else { return };
     p.mid.observe.clear();
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
@@ -2793,12 +2880,74 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
     slot.saturating_sub(margin)
 }
 
-/// The thread that shows the pictures that wait, each at its time.
+thread_local! {
+    /// Whether this thread is the pacer's.
+    static PACING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Presents our picture in `swap_chain`'s current buffer.
+fn present_to(host: &Host, swap_chain: &IDXGISwapChain3) {
+    let _zone = larp_tracy::zone!("frame generation: swap chain Present");
+    // Serialize Present against concurrent GRAPHICS queue submissions
+    // (`Host::graphics_queue_lock`) to avoid driver-internal queue races
+    // (`nvwgf2umx.dll` crash #4785 / #2568).
+    crate::host::presented(host.present_swap_chain(swap_chain));
+    PRESENTED.fetch_add(1, Relaxed);
+}
+
+/// Safety fallback deadline for midframe-paced `Kept(N)` once `Gen(N)` completes
+/// on the GPU at `since + took` (`took >= step / 2`).
+///
+/// While GPU-bound, `graphics_submitted()` normally injects `Kept(N)` earlier at
+/// the 50% command-list mark of frame N+1. If the CPU stalls before reaching that
+/// mark, holding `Kept(N)` past `Gen_completed + step` (`since + took + step`)
+/// cannot improve pacing and only leaves the GPU idle until the stall clears.
+fn midframe_safety_deadline(since: Instant, took: Duration, step: Duration) -> Instant {
+    since + took + step
+}
+
+/// How far [`pacer`] moves the pictures that wait once the first generated
+/// one is made (`made`) `took` after the title's present, at `step` between
+/// shown pictures, or once it has waited `took` for it (not `made`).
+///
+/// Made within half a step, the card's queue is shallow: the pictures move
+/// by the time it took, so each follows the one before by a whole step.
+/// Past half a step, made or not, the queue is deep (GPU-bound): the card
+/// shows the generated picture behind a frame or more of work, and moved by
+/// that much the title's own picture (`Kept`) would be presented next to
+/// the next frame's first one, the two in one refresh (a report on #4495:
+/// 38.5 % of Presents under 4 ms after the one before, a visible hitch every
+/// half second). They keep their even steps from the title's present then;
+/// the same half step decides between the two cases with the midframe pacer.
+fn made_shift(took: Duration, made: bool, step: Duration) -> Duration {
+    if made && took < step / 2 { took } else { Duration::ZERO }
+}
+
+/// The thread that shows the pictures that wait, each at its time, and
+/// presents what the title's thread owes ([`Owed`]) with the lock let go.
 fn pacer() {
+    PACING.with(|p| p.set(true));
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
     loop {
+        // What the title's thread owes first: presented with the lock let
+        // go, so that thread can make its next frame's pictures meanwhile;
+        // no picture goes into a buffer until it is done ([`settled`]).
+        if let Some(p) = presenting.as_mut()
+            && p.owed == Owed::Recorded
+        {
+            p.owed = Owed::Presenting;
+            let swap_chain = p.swap_chain.clone();
+            drop(presenting);
+            present_to(host, &swap_chain);
+            presenting = held(&PRESENTING);
+            if let Some(p) = presenting.as_mut() {
+                p.owed = Owed::None;
+            }
+            OWED.notify_all();
+            continue;
+        }
         if let Some(p) = presenting.as_mut() {
             p.land();
             if midframe_on() {
@@ -2821,10 +2970,10 @@ fn pacer() {
             let each = (p.waiting.len() as u32).max(generated_each()).max(1);
             let most = anchor_wait_cap(p.interval, each);
             let mid_armed = midframe_on() && MIDFRAME_TARGET.load(Acquire) != 0;
-            if made || (!mid_armed && took >= most) {
+            let step = p.interval / (each + 1);
+            if made || (!mid_armed && (took >= most || took >= step / 2)) {
                 p.anchor = None;
                 if mid_armed {
-                    let step = p.interval / (each + 1);
                     if took < step / 2 {
                         // Shallow GPU queue (CPU-bound / capped / menu): let the CPU timer pace it.
                         MIDFRAME_TARGET.store(0, Release);
@@ -2832,14 +2981,18 @@ fn pacer() {
                     } else {
                         // Deep GPU queue (GPU-bound): keep midframe injection armed so
                         // `graphics_submitted` inserts `Kept` at the 50% GPU-work mark;
-                        // push timer deadline out as a pause/stall safety net only.
-                        let safety = since + p.interval.mul_f32(1.5);
+                        // bound the fallback timer to `Gen_completed + step` so a CPU
+                        // hitch before the 50% mark never leaves the GPU sitting idle.
+                        let safety = midframe_safety_deadline(since, took, step);
                         for (at, _) in p.waiting.iter_mut() {
                             *at = safety;
                         }
                     }
                 } else {
-                    anchor_deadlines(&mut p.waiting, since, took.min(most));
+                    let shift = made_shift(took, made, step).min(most);
+                    if !shift.is_zero() {
+                        anchor_deadlines(&mut p.waiting, since, shift);
+                    }
                 }
             } else {
                 presenting = WAITING
@@ -3362,8 +3515,20 @@ mod pacing_tests {
         ASKED, ASKED_GENERATOR, DLSS_MAX_CAP, Duration, MOST_GENERATED,
         NGX_FAIL_FEATURE_NOT_SUPPORTED, NGX_FAIL_INVALID_PARAMETER, Relaxed, Shown,
         anchor_deadlines, anchor_wait_cap, apply_dlss_step_down, ask, ask_generator, before_resize,
-        clamp_step, dlss_cap_limit, reset_dlss_max_cap, schedule_frame_pictures, should_step_down,
+        clamp_step, dlss_cap_limit, made_shift, midframe_safety_deadline, reset_dlss_max_cap,
+        schedule_frame_pictures, should_step_down,
     };
+
+    #[test]
+    fn midframe_safety_deadline_matches_gen_completed_plus_step() {
+        let since = Instant::now();
+        let interval = Duration::from_millis(30);
+        let step = interval / 2;
+        let took = Duration::from_millis(10);
+        let deadline = midframe_safety_deadline(since, took, step);
+        assert_eq!(deadline.duration_since(since), Duration::from_millis(25));
+        assert!(deadline < since + interval.mul_f32(1.5));
+    }
 
     static DLSS_CAP_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -3384,6 +3549,35 @@ mod pacing_tests {
             reset_dlss_max_cap();
             ASKED.store(0, Relaxed);
             ASKED_GENERATOR.store(0, Relaxed);
+        }
+    }
+
+    #[test]
+    fn made_shift_keeps_the_title_picture_half_a_step_from_the_next_frame() {
+        let ms = Duration::from_millis;
+        // Shallow queue: moved by the time the first generated picture took.
+        assert_eq!(made_shift(ms(3), true, ms(16)), ms(3));
+        assert_eq!(made_shift(ms(7), true, ms(16)), ms(7));
+        // Deep queue (made late, or still not made): even steps from the present.
+        assert_eq!(made_shift(ms(8), true, ms(16)), Duration::ZERO);
+        assert_eq!(made_shift(ms(15), true, ms(16)), Duration::ZERO);
+        assert_eq!(made_shift(ms(8), false, ms(16)), Duration::ZERO);
+        // Whatever it took, at 2x-4x and 15-60 fps, `Kept` (queued at
+        // `step * each`) stays at least half a step ahead of the next present,
+        // so the two never share a refresh.
+        for interval in [16_667u64, 33_333, 66_667].map(Duration::from_micros) {
+            for each in 1..=3u32 {
+                let step = interval / (each + 1);
+                for took in (0..=interval.as_micros() as u64).step_by(250).map(Duration::from_micros) {
+                    for made in [false, true] {
+                        let kept = step * each + made_shift(took, made, step);
+                        assert!(
+                            kept + step / 2 <= interval,
+                            "each={each} interval={interval:?} took={took:?}: kept={kept:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 

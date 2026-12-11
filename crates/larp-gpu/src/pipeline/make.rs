@@ -2437,16 +2437,18 @@ fn in_play_workers_for(steady: usize) -> usize {
 
 /// How many workers make pipelines: `(steady, while_held, in_play)`.
 ///
-/// `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU` set the startup/hold worker
-/// count with `low`, `medium`, `high`, `max` or a number; the in-play count is
-/// independently capped to at most 2 so bundled launchers with
-/// `LARP_PRELOAD_THREADS=high` also retire excess compiler workers in play.
+/// `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU` / `LARP_PIPELINE_WORKERS` set
+/// the startup/hold worker count with `low`, `medium`, `high`, `max` or a
+/// number; the in-play count is independently capped to at most 2 so bundled
+/// launchers with `LARP_PRELOAD_THREADS=high` also retire excess compiler
+/// workers in play.
 fn worker_count() -> (usize, usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
     let default = default_workers_for(logical, ram_gib);
     let env_val = std::env::var("LARP_PRELOAD_THREADS")
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
+        .or_else(|_| std::env::var("LARP_PIPELINE_WORKERS"))
         .ok();
     let asked = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("low") => Some((logical / 4).max(1)),
@@ -2464,19 +2466,97 @@ fn worker_count() -> (usize, usize, usize) {
     (workers, while_held, in_play)
 }
 
-/// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
-fn total_ram_gib() -> Option<u64> {
+fn memory_status() -> Option<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut mem = MEMORYSTATUSEX {
         dwLength: size_of::<MEMORYSTATUSEX>() as u32,
-        ..unsafe { std::mem::zeroed() }
+        ..Default::default()
     };
     // SAFETY: `dwLength` is initialized to the struct's exact size.
-    if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ullTotalPhys > 0 {
-        Some(mem.ullTotalPhys >> 30)
+    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some(mem)
+}
+
+/// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
+fn total_ram_gib() -> Option<u64> {
+    memory_status().filter(|m| m.ullTotalPhys > 0).map(|m| m.ullTotalPhys >> 30)
+}
+
+/// Tightest of Windows virtual commit headroom (`ullAvailPageFile`) and
+/// physical free RAM (`ullAvailPhys`): monitoring both prevents high-core
+/// compile bursts from exhausting physical RAM and disk-thrashing a System
+/// Managed pagefile while virtual commit still looks healthy (#239).
+fn avail_memory_headroom() -> Option<(u64, u64)> {
+    memory_status().map(|m| (m.ullAvailPageFile, m.ullAvailPhys))
+}
+
+/// The commit/physical RAM headroom under which bulk compilation is throttled to
+/// [`THROTTLED_WORKERS`] ([`wait_for_commit_headroom`]).
+const COMMIT_LOW_BYTES: u64 = 2 << 30;
+/// Both commit headroom and physical free RAM must recover above this before
+/// throttled bulk workers resume (#239).
+const COMMIT_RESUME_BYTES: u64 = 3 << 30;
+/// The workers that keep compiling while memory headroom is low.
+const THROTTLED_WORKERS: usize = 2;
+
+/// Whether extra bulk compile workers (`worker >= THROTTLED_WORKERS`) should
+/// wait given `(commit_avail, phys_avail)` and whether throttling is already
+/// active (`already`): triggers below 2 GiB on either metric and resumes only
+/// once both recover to at least 3 GiB (#239).
+fn bulk_memory_throttled(already: bool, commit: u64, phys: u64) -> bool {
+    if already {
+        commit < COMMIT_RESUME_BYTES || phys < COMMIT_RESUME_BYTES
     } else {
-        None
+        commit < COMMIT_LOW_BYTES || phys < COMMIT_LOW_BYTES
     }
+}
+
+/// Issue #129 / #239 / PR #209: during bulk first-time pipeline compilation,
+/// cap extra workers (`worker >= 2`) if Windows commit headroom OR available
+/// physical RAM drops below 2 GiB until both recover above 3 GiB (or bulk
+/// compilation ends), preventing OOM / pagefile thrashing without deadlocking
+/// popped jobs.
+fn wait_for_commit_headroom(worker: usize) {
+    const SAMPLE_STRIDE: u64 = 8;
+
+    static CHECKS: AtomicU64 = AtomicU64::new(0);
+    static THROTTLED: AtomicBool = AtomicBool::new(false);
+    static WARNED: AtomicBool = AtomicBool::new(false);
+
+    if worker < THROTTLED_WORKERS {
+        return;
+    }
+    let already = THROTTLED.load(Ordering::Relaxed);
+    if !already && !CHECKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(SAMPLE_STRIDE) {
+        return;
+    }
+    let Some((mut commit, mut phys)) = avail_memory_headroom() else {
+        return;
+    };
+    if !bulk_memory_throttled(already, commit, phys) {
+        if already {
+            THROTTLED.store(false, Ordering::Relaxed);
+        }
+        return;
+    }
+    THROTTLED.store(true, Ordering::Relaxed);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            avail_commit_mb = commit >> 20,
+            avail_phys_mb = phys >> 20,
+            "host pipeline workers: low Windows memory headroom; throttling bulk compile to 2 workers until memory drains"
+        );
+    }
+    while bulk_memory_throttled(true, commit, phys) && bulk_building() {
+        std::thread::sleep(Duration::from_millis(100));
+        match avail_memory_headroom() {
+            Some((c, p)) => {
+                commit = c;
+                phys = p;
+            }
+            None => break,
+        }
+    }
+    THROTTLED.store(false, Ordering::Relaxed);
 }
 
 /// Default pipeline compiler worker count: scaled to CPU threads AND capped by
@@ -2492,13 +2572,15 @@ fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
     cpu_target.min(memory_cap(ram_gib)).max(2)
 }
 
-/// The most workers a PC's memory lets compile at once.
+/// The most workers a PC's physical memory lets compile concurrently
+/// (~400–600 MB driver working set each; 32 GiB capped at 8 so PCs with
+/// background apps open do not exhaust physical RAM and thrash the pagefile, #239).
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     // (A PC sold with n GiB reports a little under it: 31 for 32.)
     match ram_gib {
         Some(gb) if gb <= 16 => 4,
         Some(gb) if gb <= 24 => 6,
-        Some(gb) if gb <= 32 => 12,
+        Some(gb) if gb <= 32 => 8,
         Some(gb) if gb <= 64 => 16,
         Some(_) => 24,
         None => 8,
@@ -2581,6 +2663,9 @@ fn workers() -> bool {
                         },
                     );
                     loop {
+                        if bulk_building() {
+                            wait_for_commit_headroom(i);
+                        }
                         let asked = Instant::now();
                         let Some(p) = next(i, steady, in_play) else {
                             QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
@@ -3384,10 +3469,10 @@ mod tests {
 
     #[test]
     fn default_workers_are_capped_by_memory_and_never_exceed_the_processors_share() {
-        // 12 threads: 9 by the processors, 8 with 32 GiB (reported as 31).
-        assert_eq!(default_workers_for(12, Some(31)), 9);
-        assert_eq!(default_workers_for(12, Some(32)), 9);
-        assert_eq!(default_workers_for(24, Some(31)), 12);
+        // 12 threads: 9 by the processors, 8 with 32 GiB (reported as 31; #239).
+        assert_eq!(default_workers_for(12, Some(31)), 8);
+        assert_eq!(default_workers_for(12, Some(32)), 8);
+        assert_eq!(default_workers_for(24, Some(31)), 8);
         assert_eq!(default_workers_for(12, Some(15)), 4);
         assert_eq!(default_workers_for(12, Some(23)), 6);
         assert_eq!(default_workers_for(12, Some(63)), 9);
@@ -3399,6 +3484,21 @@ mod tests {
         // Never fewer than 2, and memory never raises the count.
         assert_eq!(default_workers_for(1, Some(7)), 2);
         assert_eq!(default_workers_for(4, Some(127)), 3);
+    }
+
+    #[test]
+    fn bulk_memory_throttled_monitors_both_commit_and_phys_with_hysteresis() {
+        const GIB: u64 = 1 << 30;
+        // Healthy above 2 GiB on both commit and physical RAM: not throttled.
+        assert!(!bulk_memory_throttled(false, 2 * GIB, 2 * GIB));
+        // Either commit OR physical RAM dropping below 2 GiB triggers throttling (#239).
+        assert!(bulk_memory_throttled(false, 2 * GIB - 1, 8 * GIB));
+        assert!(bulk_memory_throttled(false, 16 * GIB, 2 * GIB - 1));
+        // While throttled, stays throttled until BOTH recover to >= 3 GiB.
+        assert!(bulk_memory_throttled(true, 3 * GIB - 1, 8 * GIB));
+        assert!(bulk_memory_throttled(true, 16 * GIB, 3 * GIB - 1));
+        assert!(bulk_memory_throttled(true, 2 * GIB + (512 << 20), 2 * GIB + (512 << 20)));
+        assert!(!bulk_memory_throttled(true, 3 * GIB, 3 * GIB));
     }
 
     fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
@@ -3506,21 +3606,22 @@ mod tests {
 
     #[test]
     fn the_hold_has_a_worker_for_each_processor_within_the_memory_and_the_extra_leave_after() {
-        assert_eq!(hold_workers_for(12, Some(31)), 12);
+        assert_eq!(hold_workers_for(12, Some(31)), 8);
         assert_eq!(hold_workers_for(12, Some(15)), 4);
         assert_eq!(hold_workers_for(12, Some(23)), 6);
-        assert_eq!(hold_workers_for(16, Some(31)), 12);
+        assert_eq!(hold_workers_for(16, Some(31)), 8);
+        assert_eq!(hold_workers_for(16, Some(63)), 16);
         assert_eq!(hold_workers_for(32, Some(63)), 16);
         assert_eq!(hold_workers_for(64, Some(255)), 24);
         assert_eq!(hold_workers_for(1, None), 2);
         for (logical, ram) in [(1, None), (4, Some(7)), (12, Some(31)), (32, Some(127)), (128, Some(15))] {
             assert!(hold_workers_for(logical, ram) >= default_workers_for(logical, ram), "{logical} {ram:?}");
         }
-        // Workers 0..9 stay; 9..12 leave once the hold is over, not before.
-        assert!(!leaves(8, 9, false));
-        assert!(!leaves(9, 9, true));
-        assert!(leaves(9, 9, false));
-        assert!(leaves(11, 9, false));
+        // Workers 0..12 stay; 12..16 leave once the hold is over, not before.
+        assert!(!leaves(11, 12, false));
+        assert!(!leaves(12, 12, true));
+        assert!(leaves(12, 12, false));
+        assert!(leaves(15, 12, false));
     }
 
     #[test]

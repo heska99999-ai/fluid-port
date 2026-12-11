@@ -65,6 +65,25 @@ pub(crate) mod seen;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod rings;
 
+/// `LARP_OBJECT_DIRECT` (Nipeno, PR #289; native Windows NVIDIA default
+/// guard from upstream `9a0676738b`): an object's copy in CPU-mapped card
+/// memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`), written in place at a write lock's
+/// close where safe (`crate::shadow::objdirect`). On by default on native
+/// Windows discrete NVIDIA; opt-in elsewhere; `=0` disables anywhere.
+pub(crate) fn direct_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    let Some(host) = crate::host::host_if_initialized() else {
+        return false;
+    };
+    let validated = host.is_discrete_nvidia() && !crate::host::on_wine();
+    *ON.get_or_init(|| {
+        crate::heapfeed::direct_from(std::env::var("LARP_OBJECT_DIRECT").ok().as_deref(), validated)
+    })
+}
+
 /// The heap an object of the class lies in.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(u8)]

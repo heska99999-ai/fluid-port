@@ -1005,9 +1005,21 @@ pub(crate) fn met_since(stamp: u64, range: (u64, u64)) -> bool {
 
 /// [`met_since`] of `log`.
 fn met_in(log: &VecDeque<(u64, u64, u64)>, stamp: u64, (start, end): (u64, u64)) -> bool {
-    log.back().is_some_and(|c| c.0.saturating_sub(stamp) > MET_LOOK)
+    if log.back().is_some_and(|c| c.0.saturating_sub(stamp) > MET_LOOK)
         || log.front().is_some_and(|c| c.0 > stamp + 1)
-        || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
+    {
+        return true;
+    }
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    if log.len() >= 8 && crate::safecopy::c_simd_enabled() {
+        let (front, back) = log.as_slices();
+        match crate::safecopy::c_met_in_slice(back, stamp, start, end) {
+            1 => return true,
+            2 => return false,
+            _ => return crate::safecopy::c_met_in_slice(front, stamp, start, end) == 1,
+        }
+    }
+    log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
 }
 
 /// Hashes a record's two words; and the keys of the per-list maps
