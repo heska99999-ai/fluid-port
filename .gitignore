@@ -1,3 +1,10 @@
 /target
 **/*.rs.bk
-
+.env
+.env.*
+!.env.example
+*.exe
+*.dll
+*.zip
+*.7z
+*.pdb
