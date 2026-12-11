@@ -1711,13 +1711,16 @@ fn once_failed(what: &str, result: u32) {
 /// title's grid ([`GRID`]) lies a little to either side of its mode's
 /// ratio.
 fn perf_quality(ratio: f32) -> i32 {
+    // NGX `PerfQualityValue = 4` (`UltraQuality`) is reserved/unsupported by
+    // NVIDIA NGX (`0xBAD00010 UnsupportedParameter` on both DLSS SR and DLSS
+    // Ray Reconstruction). Keep `0.65..0.98` (including `0.77` Ultra Quality)
+    // on `2` (`MaxQuality`) and `>= 0.98` on `5` (`DLAA`).
     match ratio {
-        r if r >= 0.98 => 5,  // DLAA
-        r if r >= 0.72 => 4,  // UltraQuality (0.77)
-        r if r >= 0.65 => 2,  // MaxQuality (0.667)
-        r if r >= 0.57 => 1,  // Balanced (0.58)
-        r if r >= 0.49 => 0,  // MaxPerf (0.5)
-        _ => 3,               // UltraPerformance (0.333)
+        r if r >= 0.98 => 5, // DLAA
+        r if r >= 0.65 => 2, // MaxQuality (0.667 and 0.77 Ultra Quality)
+        r if r >= 0.57 => 1, // Balanced (0.58)
+        r if r >= 0.49 => 0, // MaxPerf (0.5)
+        _ => 3,              // UltraPerformance (0.333)
     }
 }
 
@@ -2397,19 +2400,19 @@ mod tests {
     }
 
     #[test]
-    fn ultra_quality_render_scale_uses_the_ngx_ultra_quality_value() {
-        // NGX PerfQualityValue: 2 = MaxQuality, 4 = UltraQuality, 5 = DLAA.
+    fn ultra_quality_render_scale_uses_max_quality_to_avoid_ngx_unsupported_parameter() {
+        // NGX PerfQualityValue: 2 = MaxQuality, 5 = DLAA (value 4 is rejected with 0xBAD00010).
         assert_eq!(super::perf_quality(0.667), 2);
         assert_eq!(super::perf_quality(0.70), 2);
-        assert_eq!(super::perf_quality(0.72), 4);
-        assert_eq!(super::perf_quality(0.77), 4);
+        assert_eq!(super::perf_quality(0.72), 2);
+        assert_eq!(super::perf_quality(0.77), 2);
         assert_eq!(super::perf_quality(0.98), 5);
     }
 
     #[test]
     fn ultra_quality_dimensions_use_the_same_value_passed_to_ngx() {
         // 1968x1104 -> 2560x1440 is the Ultra Quality scale used by the runtime.
-        assert_eq!(super::perf_quality_for_sizes([1968, 1104], [2560, 1440]), 4);
+        assert_eq!(super::perf_quality_for_sizes([1968, 1104], [2560, 1440]), 2);
         assert_eq!(super::perf_quality_for_sizes([1712, 960], [2560, 1440]), 2);
         assert_eq!(super::perf_quality_for_sizes([2560, 1440], [2560, 1440]), 5);
     }
