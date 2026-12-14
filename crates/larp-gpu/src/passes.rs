@@ -169,9 +169,12 @@ type PassMap = FastMap<usize, &'static PassState>;
 const PASS_SHARDS: usize = 16;
 const PASS_CACHE_LEN: usize = 32;
 
+#[repr(align(64))]
+struct PassShard(RwLock<Option<PassMap>>);
+
 /// Each COM address has stable storage. Reset clears it when the list is
 /// reused. The recorder and submitter can find the same state from any thread.
-static PASSES: [RwLock<Option<PassMap>>; PASS_SHARDS] = [const { RwLock::new(None) }; PASS_SHARDS];
+static PASSES: [PassShard; PASS_SHARDS] = [const { PassShard(RwLock::new(None)) }; PASS_SHARDS];
 
 thread_local! {
     static PASS_CACHE: [Cell<(usize, Option<&'static PassState>)>; PASS_CACHE_LEN] =
@@ -184,7 +187,7 @@ fn address_slot(address: usize, len: usize) -> usize {
 
 #[cold]
 fn pass_state(list: usize) -> &'static PassState {
-    let shard = &PASSES[(list >> 6) & (PASS_SHARDS - 1)];
+    let shard = &PASSES[(list >> 6) & (PASS_SHARDS - 1)].0;
     if let Some(pass) = shard.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&list).copied()) {
         return pass;
     }
@@ -843,5 +846,10 @@ mod tests {
         // Second call hits thread-local SIGNATURE_CACHE.
         assert_eq!(signature_kind(sig), Some(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH));
         assert_eq!(signature_kind(0xDEAD_0010), None);
+    }
+
+    #[test]
+    fn pass_shard_is_cache_line_aligned() {
+        assert_eq!(std::mem::align_of::<PassShard>(), 64);
     }
 }

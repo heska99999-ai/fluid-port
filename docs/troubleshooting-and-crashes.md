@@ -8,9 +8,9 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 
 | Exit Code (Decimal) | Hex Code | Meaning | Primary Fix |
 |---|---|---|---|
-| **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (GPU hung / driver reset) | **NVIDIA:** Run `larp.exe nv-profile --mb 2048` (or `1024`) as Admin.<br>**AMD / Low VRAM:** Use `series-s.cmd`, lower `stream_budget`, delete `Larp\cache`. |
+| **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (GPU hung / driver reset) | **NVIDIA:** Run `larp.exe nv-profile --mb 2048 --isolate-dxcache` (or `1024`) as Admin, and check Windows GPU timeout with `larp.exe tdr` (`larp.exe tdr --delay 10` as Admin + reboot if `TdrDelay` is still `2 s`).<br>**AMD / Low VRAM:** Use `series-s.cmd`, lower `stream_budget`, or try `--safe` / `LARP_ALIAS_TILED=0`. |
 | **`-2005270522`** | `0x887A0006` | `DXGI_ERROR_DEVICE_HUNG` | See section 2A. Include the removal reason and DRED output from `play.log` when reporting the hang. |
-| **`-1073741819`** | `0xC0000005` | Access violation | If `crashes.log` names `amdxc64.dll` during shader compilation on Windows Radeon, see section 2B for the AMD build. |
+| **`-1073741819`** | `0xC0000005` | Access violation | **Overlays / DLSS FG:** If RivaTuner Statistics Server (**RTSS / `RTSSHooks64.dll`**) is running, add `larp.exe` in RTSS with **Application detection level = None** or close RTSS (see Section 4).<br>**AMD:** If `crashes.log` names `amdxc64.dll` during shader compilation on Windows Radeon, see Section 2B. |
 | **`-1073740791`** | `0xC0000409` | Intentional abort (`WaterTarget: no host copy of the texture; stopping`) | **Laptops/Dual-GPU:** Force `Larp\bin\larp.exe` to **High Performance GPU** in Windows Graphics Settings.<br>**8 GB GPUs:** Use `series-s.cmd` and set `stream_budget = 2500` in `options.ini`. |
 | **`78`** | `0x4E` | larp's own stop: the GPU has no DirectX ray tracing (`host device: unsupported GPU` in `play.log`) | Not supported (see the GTX 10-Series entry in section 4). `LARP_ALLOW_NO_RT=1` runs anyway, expect a crash in 3D scenes. Under Wine/Proton, check `VKD3D_CONFIG` for `nodxr`. |
 | **`-2147483645`** | `0x80000003` | Engine breakpoint / assertion (`int3`) | Check the `+0x...` offset in `Larp\data\7952987A\crashes.log` against **Section 3** below! (Usually missing `ttdb_graphics.ttpf` or custom `resolution` in `settings.ini`). |
@@ -31,7 +31,9 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   1. `set LARP_D3D12_DRED=1` — no change in behaviour; the log then names the command and faulting address. Attach that `play.log` to the issue. If it says no list was in flight and no page fault, the device was removed outside larp's command lists: check the shader heap above first.
   2. `set LARP_BYTE_VIEWS=0` — buffer views by element instead of the 1.620 byte-offset views.
   3. `set LARP_SHADER_REPLACE=0` — no replacement shaders (first start rebuilds the affected pipelines).
-  Then `series-s.cmd`. The first switch that makes the removal go away names the suspect. The log also names Windows' TDR settings (`TdrLevel`, `TdrDelay`, `TdrDdiDelay`), and warns when a GPU hang would freeze the PC or blue-screen it instead of ending the run with a device removal.
+  4. `set LARP_ALIAS_TILED=0` — safety valve that falls back from 64 KiB tiled alias-pool resources (`#5693`) to placed alias heaps if you suspect tiled resource mapping issues.
+  Then `series-s.cmd`. The first switch that makes the removal go away names the suspect. The log also names Windows' TDR settings (`TdrLevel`, `TdrDelay`, `TdrDdiDelay`), and warns when a GPU hang would freeze the PC or blue-screen it instead of ending the run with a device removal. If `TdrDelay` is still Windows' default `2 s` and heavy frames or first-time pipeline builds trigger `0x887A0005`, inspect and raise it cleanly via `larp.exe tdr` / `larp.exe tdr --delay 10` (Administrator + reboot; undo with `larp.exe tdr --reset`).
+- **Crash-loop recovery (`--safe` / `--safe-strict`):** If the title crashes repeatedly at startup, run `larp.exe run "<game_exe>" --execute --safe` (or set `LARP_SAFE_MODE=1`) to launch without mods, MFG Unlocker, or frame generation, windowed, with conservative budgets (`stream_budget=2000`, `card_budget=4096`) and an isolated `safe-pipelines` cache folder. Use `--safe-strict` (`LARP_SAFE_STRICT=1`) to also disable upscaling and replacement shaders. An unclean exit leaves an executable-scoped crash marker (`safe-mode.marker`) in `cache\` for recovery.
 - **On AMD GPUs (e.g., RX 6700 XT / 6900 XT / 7000 / 9000):**
   - Launch with **`series-s.cmd`** first (Series X mode allocates significantly larger heaps and ray-tracing pools).
   - Delete `Larp\cache` after updating drivers or `larp.exe`.
@@ -49,7 +51,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   4. If a specific new shader hash still faults on an experimental AMD driver, you can skip it via `$env:LARP_LEAVE_OUT = '<16-char-hex-hash>'`.
 
 ### C. `exit -1073740791` (`WaterTarget: no host copy of the texture; stopping`)
-- Also check your Windows **commit limit**: this title allocates far beyond physical RAM. Press `Win+R`, run `SystemPropertiesPerformance.exe` → Advanced → Virtual memory: use **System managed size**, or a custom pagefile of at least **2× your physical RAM**, on an SSD with free space. A small/disabled pagefile on 16–32 GB machines is a known cause of this exit (and of multi-second freezes while Windows expands commit).
+- Also check your Windows **commit limit**: this title allocates far beyond physical RAM. Press `Win+R`, run `SystemPropertiesPerformance.exe` → Advanced → Virtual memory: use **System managed size**, or a custom pagefile of at least **2× your physical RAM**, on an SSD with free space. A small/disabled pagefile on 16–32 GB machines is a known cause of this exit (and of multi-second freezes while Windows expands commit). Since Pack 21B, `larp` also guards optional host copies and idle shadow retention with `min(ullAvailPhys, ullAvailPageFile)` (`LARP_HOST_RAM_FLOOR_MB`), but a healthy SSD pagefile is still required.
 - **Cause:** `larp` could not allocate the host D3D12 texture/readback copy for `WaterTarget` at startup.
 - **Fix 1 (90% of cases — Laptops & Desktop CPUs with iGPUs like Ryzen 7000/9000 or Intel non-F):**
   - Windows routed `larp.exe` to your integrated Radeon/Intel graphics instead of your dedicated GPU!
@@ -117,6 +119,9 @@ Match the **`+0x...`** offset after `dll` to the table below:
 
 ## 4. Visual, Audio & Input Quirks
 
+- **Crash (`0xC0000005`) on Swapchain `Present` or with DLSS Frame Generation (RivaTuner / RTSS `RTSSHooks64.dll`):**
+  - **Cause:** RivaTuner Statistics Server (RTSS, often bundled with MSI Afterburner) injects `RTSSHooks64.dll` into `larp.exe`, which can fault inside swapchain `Present` — especially when DLSS Frame Generation is enabled.
+  - **Fix:** Open RTSS, click **Add**, select `Larp\bin\larp.exe`, and set **Application detection level** to **None** (or close RTSS while playing). Fluid Port Launcher's **PC Check** automatically flags running RTSS with a non-blocking warning.
 - **Controller / Keyboard / Mouse Doesn't Respond at Title Screen:**
   - Wait for the pipeline compilation counter at the top of the screen to finish! Input is intentionally held until all queued pipelines finish compiling.
   - If a controller still doesn't respond afterward, close **Steam** (Steam Input hijacks controllers) and **DS4Windows** (not needed — DualSense & DS4 work natively in Enhanced `larp.exe`).
@@ -152,7 +157,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Pipelines Compile Again on Every Launch (Same Version):**
   - Check the release's **Shader/pipeline cache** label first (NONE updates never recompile). If it still recompiles: (1) you are launching from a different folder than last time — `cache\` lives in the `Larp\` folder, so don't alternate between two extracts; (2) something deletes `cache\` (antivirus cleanup, extracting updates over the folder with "delete extra files"); (3) you updated across a FULL-cache release. Copy `cache\` + `data\` + `game-dir.txt` when moving folders.
 - **Pipelines That Were Compiled Before Hitch on First Use Again (Suspect Warm Manifest):**
-  - The start skips pipelines whose compiled file is already on disk using `warm-manifest-v1.bin` in `cache\pipelines\blobs-...\` (or under `LARP_PIPELINE_CACHE_DIR`). It is rebuilt by itself for a new larp build, driver, D3D12 runtime, replacement shaders, translation setting, or any other `LARP_`/`VKD3D_` setting except runtime-only ones (`LARP_LOG`, `LARP_PRELOAD*`, `LARP_KEEP_*`, `LARP_QUAD_PREWARM`, ...), and an entry whose file is missing is compiled as usual. If you still suspect it, close larp and delete just `warm-manifest-v1.bin` (the next start translates every listed pipeline once and writes it again), or run once with `LARP_WARM_MANIFEST=verify` and look for `pipeline warm manifest: an entry names another blob` in `play.log`. `LARP_WARM_MANIFEST=0` turns it off. Do not delete the rest of `cache\` for this.
+  - The start skips pipelines whose compiled file is already on disk using `warm-manifest-v1.bin` in `cache\pipelines\blobs-...\` (or under `LARP_PIPELINE_CACHE_DIR`). Since Pack 23 (`#5928`/`#5926`), the manifest identity is **source-keyed** (hashing all pipeline/descriptor/shader sources, compiler/build config, canonicalized translation settings, replacement shaders, driver, and D3D12 runtime), so any shader/translator update (such as Pack 23's one-time `Cache: FULL` rebuild) automatically invalidates stale manifests without manual cache wipes, while runtime-only launcher/display/memory/audio/Pack 16–22 switches (`RUNTIME_ONLY` & `RUNTIME_ONLY_PREFIXES` in `pipeline/manifest.rs`) do **not** invalidate it. Any entry whose blob file is missing is compiled as usual. If you still suspect it, close larp and delete just `warm-manifest-v1.bin` (the next start translates every listed pipeline once and writes it again), or run once with `LARP_WARM_MANIFEST=verify` and look for `pipeline warm manifest: an entry names another blob` in `play.log`. `LARP_WARM_MANIFEST=0` turns it off. Do not delete the rest of `cache\` for this.
 - **Stuck in First-Person View After an Update:**
   - It's a saved setting, not your save file: press **F7** to toggle it back, or set `first_person = off` in `data\7952987A\settings.ini` (F10 → Picture → *First-person view* also shows its state). An accidental F7 press is the usual cause.
 - **Pixelated / Blocky Shadows (Worse Above 1080p):**
@@ -164,7 +169,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 
 ---
 
-## 5. How to Report a Bug Properly (`larp zip-logs`)
+## 5. How to Report a Bug Properly (`larp zip-logs` & Crash Dumps)
 
 If your issue isn't solved above, bundle your logs safely in one click (this **automatically strips your Windows username** from all paths!):
 
@@ -173,7 +178,8 @@ If your issue isn't solved above, bundle your logs safely in one click (this **a
    & "C:\path\to\Larp\bin\larp.exe" zip-logs
    ```
 2. Find the generated `larp-logs-<timestamp>.zip` inside **`Larp\logs\`**.
-3. Open a new issue on the repository's GitHub Issues page (or upstream **[github.com/larpcity/larp/issues](https://github.com/larpcity/larp/issues)**) and attach:
+3. **Crash minidumps (`LARP_CRASH_DUMP`, Pack 22 `#6188`):** On unhandled exceptions, `larp` automatically writes a `small` minidump (`crash-*.dmp`, ~250 MB, newest 3 kept) beside `Larp\data\7952987A\crashes.log` from a pre-parked dump thread. You can set `LARP_CRASH_DUMP=full` when asked by developers for a full-memory dump, or `LARP_CRASH_DUMP=0` to disable dumps. *(Do not upload `.dmp` files publicly without checking — they contain process memory.)*
+4. Open a new issue on the repository's GitHub Issues page (or upstream **[github.com/larpcity/larp/issues](https://github.com/larpcity/larp/issues)**) and attach:
    - The `larp-logs-*.zip` file
    - Your **GPU model + VRAM**, **driver version**, **CPU**, and **RAM**
    - Whether you launched **`series-s.cmd`** or **`series-x.cmd`**

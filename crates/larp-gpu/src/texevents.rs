@@ -695,11 +695,16 @@ impl Hosted {
     fn make_texture(&self, by: Maker) -> Option<(ID3D12Resource, u64)> {
         let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
         let host = crate::host::host()?;
-        let texture = crate::resource::placed_host_texture(&self.title)?;
+        let (texture, placed_bytes) = crate::resource::placed_host_texture(&self.title)?;
         // SAFETY: plain queries on a live resource and device.
         let (made, bytes) = unsafe {
             let made = texture.GetDesc();
-            (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
+            let bytes = if placed_bytes != 0 {
+                placed_bytes
+            } else {
+                host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes
+            };
+            (made, bytes)
         };
         // What the footprints go by ([`footprints`]).
         let d = &self.desc;
@@ -1004,6 +1009,39 @@ impl Late {
     }
 }
 
+fn drop_for_release(state: &Mutex<Bytes>, settled: &std::sync::Condvar) -> Option<u64> {
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let freed = match std::mem::replace(&mut *guard, Bytes::Dropped) {
+        Bytes::Dropped => return None,
+        Bytes::Read(_, bytes) => bytes,
+        Bytes::Waiting | Bytes::Reading => 0,
+    };
+    drop(guard);
+    settled.notify_all();
+    Some(freed)
+}
+
+fn settle_reading(
+    state: &Mutex<Bytes>,
+    settled: &std::sync::Condvar,
+    to: Bytes,
+    reserved: u64,
+    by_drain: bool,
+    release_bytes: impl FnOnce(u64),
+) -> bool {
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let kept = matches!(*guard, Bytes::Reading);
+    if kept {
+        *guard = to;
+    }
+    drop(guard);
+    settled.notify_all();
+    if !kept && !by_drain {
+        release_bytes(reserved);
+    }
+    kept
+}
+
 /// Reads and detiles `late`'s bytes unless that is done, being done by the
 /// other reader (a drain then waits for it) or of no use any more.
 /// `by_drain`: a drain reads what the texture thread has not reached; the
@@ -1023,16 +1061,7 @@ fn read_late(late: &Late, by_drain: bool) {
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     // No lock is held over the read: a release marks the upload and goes on.
-    let settle = |to: Bytes| {
-        let mut state = late.state();
-        let kept = matches!(*state, Bytes::Reading);
-        if kept {
-            *state = to;
-        }
-        drop(state);
-        late.settled.notify_all();
-        kept
-    };
+    let settle = |to: Bytes| settle_reading(&late.state, &late.settled, to, 0, true, |_| {});
     // The host texture, if no slot needed it yet: here, on the texture
     // thread, for nearly every one. One the host has no memory for has no
     // copy, and its entry leaves: its views read null.
@@ -1056,16 +1085,18 @@ fn read_late(late: &Late, by_drain: bool) {
     let memory = footprints.and_then(|f| {
         upload_then(
             f.total,
-            |q| by_drain || q.bytes == 0 || q.bytes + f.total <= BOUND,
+            // A release may have dropped it while the host texture was made
+            // (no lock held): no memory is cut and nothing reserved then.
+            |q| q.may_reserve(matches!(*late.state(), Bytes::Reading), by_drain, f.total),
             |q, cut| {
                 if !by_drain {
                     q.bytes += f.total;
                 }
-                cut
+                (cut, q.epoch)
             },
         )
     });
-    let (Some(f), Some((buffer, offset, at))) = (footprints, memory) else {
+    let (Some(f), Some(((buffer, offset, at), epoch))) = (footprints, memory) else {
         // No upload memory: the drain's turn, which goes without the copy.
         settle(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
         return;
@@ -1079,8 +1110,15 @@ fn read_late(late: &Late, by_drain: bool) {
         crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
     });
     let counted = if by_drain { 0 } else { f.total };
-    if !settle(Bytes::Read(detiled.then_some((buffer, offset)), counted)) {
-        // Released while it was read: the bytes may be anything.
+    if !settle_reading(
+        &late.state,
+        &late.settled,
+        Bytes::Read(detiled.then_some((buffer, offset)), counted),
+        f.total,
+        by_drain,
+        |n| with_queue(|q| q.unreserve(epoch, n)),
+    ) {
+        // Released while it was read: the bytes may be anything; queue accounting was undone above.
         add(READ_RELEASED, 1);
         return;
     }
@@ -1156,7 +1194,17 @@ struct Queue {
     unbind: Vec<(u64, Arc<Hosted>)>,
     /// Upload bytes waiting.
     bytes: u64,
+    /// Raised each time a drain takes the queue and sets `bytes` to 0
+    /// ([`Queue::taken`]): bytes a read reserved in an earlier epoch are no
+    /// longer in `bytes`, so its undo leaves `bytes` alone ([`Queue::unreserve`]).
+    epoch: u64,
     arena: Option<Arena>,
+    /// Arenas made and not cut from yet, for the next that is short of room
+    /// ([`upload_then`]).
+    spares: Vec<Arena>,
+    /// A thread (or the arena thread, [`make_ahead`]) is making an arena:
+    /// a cut short of room waits for it rather than making one of its own.
+    making: bool,
     /// Uploads into title texture objects' host copies (the video planes),
     /// in event order, their bytes taken at the event ([`take_objects`]).
     objects: Vec<ObjectUpload>,
@@ -1200,6 +1248,30 @@ fn make_upload(want: Want) -> Option<Made> {
 }
 
 impl Queue {
+    /// Whether a read of `total` bytes may cut upload memory now: only while
+    /// its entry is still being read (`reading`: a release has not dropped
+    /// it, so its memory is still the title's), and for the texture thread
+    /// only within the upload bound. Decided under `QUEUE`, which a release
+    /// also holds while it drops entries, so none drops it between this and
+    /// the reservation.
+    fn may_reserve(&self, reading: bool, by_drain: bool, total: u64) -> bool {
+        reading && (by_drain || self.bytes == 0 || self.bytes + total <= BOUND)
+    }
+
+    /// Takes back `n` bytes reserved in `epoch`, unless a drain has taken
+    /// the queue since (and with it every byte reserved before).
+    fn unreserve(&mut self, epoch: u64, n: u64) {
+        if self.epoch == epoch {
+            self.bytes = self.bytes.saturating_sub(n);
+        }
+    }
+
+    /// A drain took the queue: no byte reserved so far is waiting any more.
+    fn taken(&mut self) {
+        self.bytes = 0;
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
     /// `len` bytes of upload memory on [`PLACEMENT`], cut from the arena, or
     /// what must be made first. `made`, memory made for an earlier `Want` of
     /// the same `len`: a buffer of its own is taken; an arena replaces the
@@ -1230,30 +1302,154 @@ impl Queue {
     }
 }
 
+static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
+
+/// Spare arenas kept at most ([`Queue::spares`]): each holds 32 MiB of a
+/// heap of upload memory.
+const SPARES: usize = 2;
+/// How long a cut short of room waits for another thread's arena before it
+/// makes one itself (a creation that never ends must not stop the uploads).
+const ARENA_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What a cut short of arena room does ([`upload_then`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Short {
+    /// Installs a spare arena.
+    Spare,
+    /// Waits for the arena another thread is making.
+    Wait,
+    /// Makes the arena itself (and says so in [`Queue::making`]).
+    Make,
+}
+
+/// [`Short`] for a queue with `spares` spare arenas, an arena being made
+/// or not, after a wait that `waited_out` or not.
+fn short(spares: usize, making: bool, waited_out: bool) -> Short {
+    if spares > 0 {
+        Short::Spare
+    } else if making && !waited_out {
+        Short::Wait
+    } else {
+        Short::Make
+    }
+}
+
+/// Whether the next arena is to be made ahead, in the background: once a
+/// quarter of the current one is cut (at half, a burst left 4 ms between the
+/// ask and running out, while the arena thread itself waited for a heap),
+/// and whenever the spares are short of [`SPARES`], not only once none is
+/// left. Nothing before the first arena (that one is made by the first
+/// cut), nor while one is being made.
+fn ahead(used: Option<u64>, spares: usize, making: bool) -> bool {
+    if making || spares >= SPARES {
+        return false;
+    }
+    used.is_some_and(|used| spares > 0 || used > ARENA / 4)
+}
+
+impl Queue {
+    /// [`ahead`] for this queue; if so, notes the arena as being made.
+    fn make_ahead(&mut self) -> bool {
+        let go = ahead(self.arena.as_ref().map(|a| a.used), self.spares.len(), self.making);
+        if go {
+            self.making = true;
+        }
+        go
+    }
+
+    /// An arena made ([`make_upload`]) kept as a spare; one past
+    /// [`SPARES`] is handed back, to be let go after the lock.
+    fn keep_spare(&mut self, arena: Arena) -> Option<Arena> {
+        if self.spares.len() < SPARES {
+            self.spares.push(arena);
+            None
+        } else {
+            Some(arena)
+        }
+    }
+}
+
+/// Woken when an arena being made ([`Queue::making`]) is there or failed.
+static ARENA_MADE: std::sync::Condvar = std::sync::Condvar::new();
+
 /// `len` bytes of upload memory cut under `QUEUE`, and `then` run on the
 /// queue with the cut in the same lock section. `may` decides under the
 /// lock whether to cut at all (`None` if not).
 ///
-/// `QUEUE` protects the queue only: memory to be made (a new arena, or a
-/// buffer of its own over [`OWN_UPLOAD`]) is made with the lock let go
-/// ([`make_upload`]), so that the drains are not held up by a creation;
-/// then the lock is taken again, `may` decided again, and the cut made
-/// with the new memory, which replaces the arena only if it still lacks
-/// room (another cut may have made one meanwhile; the spare is let go after
-/// the lock).
+/// `QUEUE` protects the queue only: memory is made with the lock let go
+/// ([`make_upload`]), so that the drains are not held up by a creation. A
+/// cut short of arena room installs a spare arena if one is kept; else, if
+/// another thread is making one, waits for it (up to [`ARENA_WAIT`]); else
+/// makes it with the lock let go, others waiting. So a burst of cuts short
+/// of room at once makes one arena, not one each (each a new heap of upload
+/// memory, made and then let go), and an arena made is never let go unused.
+/// The next arena is made ahead by the arena thread ([`ahead`],
+/// [`make_ahead`]). A buffer of its own (over [`OWN_UPLOAD`]) is made with
+/// the lock let go, then `may` is decided again before it is cut.
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
-    let want = {
-        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let began = std::time::Instant::now();
+    // Arenas replaced or not kept: let go after the lock (a release may
+    // release a heap, a driver call).
+    let mut gone: Vec<Arena> = Vec::new();
+    let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let own = loop {
         let q = g.get_or_insert_with(Queue::default);
         if !may(q) {
+            drop(g);
+            drop(gone);
             return None;
         }
         match q.cut(len, None) {
-            Ok((cut, _)) => return Some(then(q, cut)),
-            Err(want) => want,
+            Ok((cut, _)) => {
+                let ahead = q.make_ahead();
+                let r = then(q, cut);
+                drop(g);
+                drop(gone);
+                if ahead {
+                    make_ahead();
+                }
+                return Some(r);
+            }
+            Err(Want::Own(n)) => break n,
+            Err(Want::Arena) => match short(q.spares.len(), q.making, began.elapsed() >= ARENA_WAIT) {
+                Short::Spare => {
+                    let spare = q.spares.pop().expect("a spare arena");
+                    gone.extend(q.arena.replace(spare));
+                }
+                Short::Wait => {
+                    g = ARENA_MADE
+                        .wait_timeout(g, std::time::Duration::from_millis(100))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+                Short::Make => {
+                    // Waited out another's making: this one is made beside
+                    // it, and `making` stays the other's.
+                    let mine = !q.making;
+                    q.making = true;
+                    drop(g);
+                    let made = make_upload(Want::Arena);
+                    g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    let q = g.get_or_insert_with(Queue::default);
+                    if mine {
+                        q.making = false;
+                    }
+                    let Some(Made::Arena(arena)) = made else {
+                        ARENA_MADE.notify_all();
+                        drop(g);
+                        drop(gone);
+                        return None;
+                    };
+                    gone.extend(q.keep_spare(arena));
+                    ARENA_MADE.notify_all();
+                }
+            },
         }
     };
-    let made = make_upload(want)?;
+    drop(g);
+    drop(gone);
+    // A buffer of its own: made with no lock held, as before.
+    let made = make_upload(Want::Own(own))?;
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
@@ -1268,7 +1464,45 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
     Some(r)
 }
 
-static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
+/// Makes the next arena on the arena thread (started at the first), kept as
+/// a spare ([`Queue::spares`]); [`Queue::making`] is set by the caller and
+/// cleared here. Without the thread, nothing is made ahead.
+fn make_ahead() {
+    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<()>>>> = OnceLock::new();
+    let thread = THREAD.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::channel::<()>();
+        let work = move || {
+            crate::host::frame_thread();
+            for () in receive {
+                let made = make_upload(Want::Arena);
+                let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                let q = g.get_or_insert_with(Queue::default);
+                q.making = false;
+                let extra = match made {
+                    Some(Made::Arena(arena)) => q.keep_spare(arena),
+                    _ => None,
+                };
+                drop(g);
+                ARENA_MADE.notify_all();
+                drop(extra);
+            }
+        };
+        match std::thread::Builder::new().name("larp-upload-arenas".into()).spawn(work) {
+            Ok(_) => Some(Mutex::new(send)),
+            Err(e) => {
+                tracing::warn!("texture events: no arena thread, arenas are made when one runs out: {e}");
+                None
+            }
+        }
+    });
+    let sent = thread
+        .as_ref()
+        .is_some_and(|send| send.lock().unwrap_or_else(|e| e.into_inner()).send(()).is_ok());
+    if !sent {
+        with_queue(|q| q.making = false);
+        ARENA_MADE.notify_all();
+    }
+}
 
 fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -2840,14 +3074,8 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             // thrown away (`read_late`), and none starts.
             let mut freed = 0;
             for p in q.uploads.iter().filter(|p| (start..end).contains(&p.late.address)) {
-                let mut state = p.late.state();
-                match std::mem::replace(&mut *state, Bytes::Dropped) {
-                    Bytes::Dropped => continue,
-                    Bytes::Read(_, bytes) => freed += bytes,
-                    Bytes::Waiting | Bytes::Reading => {}
-                }
-                drop(state);
-                p.late.settled.notify_all();
+                let Some(bytes) = drop_for_release(&p.late.state, &p.late.settled) else { continue };
+                freed += bytes;
                 add(DROPPED, 1);
             }
             q.bytes = q.bytes.saturating_sub(freed);
@@ -3849,7 +4077,7 @@ pub(crate) fn take() -> Option<Drained> {
             if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
                 return Some(None);
             }
-            q.bytes = 0;
+            q.taken();
             Some(Some((std::mem::take(&mut q.uploads), std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind))))
         });
         match taken {
@@ -5128,5 +5356,144 @@ mod slots_showing_batch_tests {
         let slots = collect_slots_showing(&[0x1000, 0x9999, 0x2000, 0x1000], &by_address);
         assert_eq!(slots, vec![11, 12, 13]);
         assert!(collect_slots_showing(&[], &by_address).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Condvar, Mutex};
+
+    use super::{BOUND, Bytes, Queue, drop_for_release, settle_reading};
+
+    /// A read released after it reserved, across a drain and a new
+    /// reservation (`release -> drain -> reserve -> settle_reading`): its
+    /// undo belongs to the taken epoch and leaves the new bytes alone.
+    #[test]
+    fn a_release_across_a_drain_does_not_take_a_newer_reservation() {
+        let (f_total, newer) = (16384u64, 4096u64);
+        let mut q = Queue::default();
+        q.bytes += f_total;
+        let reserved_in = q.epoch;
+        let state = Mutex::new(Bytes::Reading);
+        let settled = Condvar::new();
+        assert_eq!(drop_for_release(&state, &settled), Some(0));
+        q.taken();
+        assert_eq!(q.bytes, 0);
+        q.bytes += newer;
+        let kept = settle_reading(&state, &settled, Bytes::Read(None, f_total), f_total, false, |n| {
+            q.unreserve(reserved_in, n)
+        });
+        assert!(!kept);
+        assert_eq!(q.bytes, newer);
+
+        // In the same epoch the undo takes back exactly the read's bytes.
+        q.bytes += f_total;
+        let now = q.epoch;
+        q.unreserve(now, f_total);
+        assert_eq!(q.bytes, newer);
+    }
+
+    /// A read released while its host texture was made
+    /// (`release -> upload_then`): no upload memory is cut for it and
+    /// nothing is reserved, by the texture thread or a drain.
+    #[test]
+    fn a_dropped_read_reserves_nothing() {
+        let q = Queue { bytes: 0, ..Queue::default() };
+        for by_drain in [false, true] {
+            assert!(!q.may_reserve(false, by_drain, 16384));
+            assert!(q.may_reserve(true, by_drain, 16384));
+        }
+        let full = Queue { bytes: BOUND, ..Queue::default() };
+        assert!(!full.may_reserve(true, false, 1));
+        assert!(full.may_reserve(true, true, 1));
+    }
+
+    #[test]
+    fn read_late_release_during_read_restores_queue_bytes_without_affecting_unrelated_uploads() {
+        let unrelated = 4096u64;
+        let f_total = 16384u64;
+
+        // Non-drain thread reserves f.total in q.bytes, is released while Bytes::Reading,
+        // and settle_reading undoes only f.total while preserving unrelated upload bytes.
+        let mut q_bytes = unrelated + f_total;
+        let state = Mutex::new(Bytes::Reading);
+        let settled = Condvar::new();
+
+        // Release during Reading keeps reservation untouched until settle_reading observes it.
+        assert_eq!(drop_for_release(&state, &settled), Some(0));
+        assert!(matches!(*state.lock().unwrap(), Bytes::Dropped));
+        assert_eq!(q_bytes, unrelated + f_total);
+
+        let kept = settle_reading(&state, &settled, Bytes::Read(None, f_total), f_total, false, |n| {
+            q_bytes = q_bytes.saturating_sub(n);
+        });
+        assert!(!kept);
+        assert_eq!(q_bytes, unrelated);
+
+        // Drain path does not reserve q.bytes and must not subtract f.total on release.
+        let drain_state = Mutex::new(Bytes::Reading);
+        let drain_settled = Condvar::new();
+        assert_eq!(drop_for_release(&drain_state, &drain_settled), Some(0));
+        let mut drain_q_bytes = unrelated;
+        let kept_drain = settle_reading(&drain_state, &drain_settled, Bytes::Read(None, 0), f_total, true, |n| {
+            drain_q_bytes = drain_q_bytes.saturating_sub(n);
+        });
+        assert!(!kept_drain);
+        assert_eq!(drain_q_bytes, unrelated);
+
+        // Normal completion without release keeps the reservation until a later release.
+        let mut normal_q_bytes = unrelated + f_total;
+        let normal_state = Mutex::new(Bytes::Reading);
+        let normal_settled = Condvar::new();
+        let kept_normal =
+            settle_reading(&normal_state, &normal_settled, Bytes::Read(None, f_total), f_total, false, |n| {
+                normal_q_bytes = normal_q_bytes.saturating_sub(n);
+            });
+        assert!(kept_normal);
+        assert_eq!(normal_q_bytes, unrelated + f_total);
+        let freed = drop_for_release(&normal_state, &normal_settled).expect("Read transitions to Dropped");
+        normal_q_bytes = normal_q_bytes.saturating_sub(freed);
+        assert_eq!(normal_q_bytes, unrelated);
+    }
+
+    #[test]
+    fn drop_for_release_handles_waiting_and_is_idempotent_when_already_dropped() {
+        let state = Mutex::new(Bytes::Waiting);
+        let settled = Condvar::new();
+        assert_eq!(drop_for_release(&state, &settled), Some(0));
+        assert!(matches!(*state.lock().unwrap(), Bytes::Dropped));
+        assert_eq!(drop_for_release(&state, &settled), None);
+    }
+}
+
+#[cfg(test)]
+mod arena_tests {
+    use super::{ARENA, SPARES, Short, ahead, short};
+
+    #[test]
+    fn a_cut_short_of_room_takes_a_spare_then_waits_then_makes() {
+        // A spare first, whoever is making.
+        assert_eq!(short(1, false, false), Short::Spare);
+        assert_eq!(short(2, true, true), Short::Spare);
+        // No spare and another making one: wait for it.
+        assert_eq!(short(0, true, false), Short::Wait);
+        // Nobody making, or waited out: make it.
+        assert_eq!(short(0, false, false), Short::Make);
+        assert_eq!(short(0, true, true), Short::Make);
+    }
+
+    #[test]
+    fn the_next_arena_is_asked_for_at_a_quarter_and_the_spares_topped_up() {
+        assert!(!ahead(None, 0, false), "the first arena is the first cut's");
+        assert!(!ahead(Some(0), 0, false));
+        assert!(!ahead(Some(ARENA / 4), 0, false));
+        assert!(ahead(Some(ARENA / 4 + 512), 0, false), "past a quarter");
+        assert!(ahead(Some(ARENA), 0, false));
+        // A spare short of the target is made again at once, however little
+        // of the current arena is cut (a spare was just installed).
+        assert!(ahead(Some(0), SPARES - 1, false));
+        assert!(!ahead(Some(ARENA), SPARES, false), "spares full");
+        assert!(!ahead(Some(ARENA), 0, true), "one is being made");
+        assert!(!ahead(Some(0), SPARES - 1, true), "one is being made");
     }
 }

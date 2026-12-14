@@ -15,6 +15,7 @@ pub mod io;
 pub mod ir;
 pub mod native;
 pub mod resource;
+pub(crate) mod scope;
 pub mod spill;
 pub mod structure;
 
@@ -52,6 +53,7 @@ pub(crate) const SCOPED_PAIRS: &str = include_str!("emit/bitcode/pairs.rs");
 pub(crate) const SCOPED_INTERSECT: &str = include_str!("emit/intersect.rs");
 pub(crate) const SCOPED_PERM: &str = include_str!("emit/lower/perm.rs");
 pub(crate) const SCOPED_COUNTED: &str = include_str!("emit/counted.rs");
+const RECT_SOURCE: &str = include_str!("emit/rect.rs");
 
 /// The translator's core sources, by which translations kept on disk tell
 /// whether this translator made them (`larp-gpu` `shader_cache`): a
@@ -73,12 +75,15 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/hoist.rs"),
         include_str!("emit/bitcode/opt.rs"),
+        include_str!("emit/bitcode/opt/guarded.rs"),
         include_str!("emit/bitcode/opt/guarded_facts.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/f16native.rs"),
         include_str!("emit/halves.rs"),
         include_str!("emit/lower.rs"),
+        include_str!("emit/lower/dot.rs"),
+        include_str!("emit/lower/uniform_joins.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/mod.rs"),
         include_str!("emit/sampler.rs"),
@@ -96,6 +101,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("lib.rs"),
         include_str!("native.rs"),
         include_str!("resource.rs"),
+        include_str!("scope.rs"),
         include_str!("spill.rs"),
         include_str!("structure.rs"),
     ]
@@ -124,20 +130,61 @@ pub fn aux_sources() -> &'static [&'static str] {
     &[
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/host.rs"),
-        include_str!("emit/rect.rs"),
+        include_str!("emit/partial_wave_tests.rs"),
+        RECT_SOURCE,
+        include_str!("emit/tail_tests.rs"),
         include_str!("emit/validator.rs"),
         include_str!("ir/tests.rs"),
     ]
 }
 
+/// Sources that can alter a warm pipeline: all translator sources and rule
+/// data, plus the synthetic geometry shader used by pipeline creation.
+pub fn manifest_sources() -> &'static [&'static str] {
+    static SOURCES: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| {
+        let data = [
+            include_str!("emit/by_hash/alike.rs"),
+            include_str!("emit/by_hash/batched_lane_reads.rs"),
+            include_str!("emit/by_hash/bounded_scalar_reads.rs"),
+            include_str!("emit/by_hash/chosen_samplers.rs"),
+            include_str!("emit/by_hash/code.rs"),
+            include_str!("emit/by_hash/counted_views.rs"),
+            include_str!("emit/by_hash/defrag_scan.rs"),
+            include_str!("emit/by_hash/exchanged_adds.rs"),
+            include_str!("emit/by_hash/fog_tile_bounds.rs"),
+            include_str!("emit/by_hash/half_wave_lds.rs"),
+            include_str!("emit/by_hash/idle_lds_reads.rs"),
+            include_str!("emit/by_hash/ordered_views.rs"),
+            include_str!("emit/by_hash/own_barriers.rs"),
+            include_str!("emit/by_hash/profiles.rs"),
+            include_str!("emit/by_hash/rounded_point_samples.rs"),
+            include_str!("emit/by_hash/rules.rs"),
+            include_str!("emit/by_hash/stripped_gone.rs"),
+            include_str!("emit/by_hash/whole.rs"),
+            include_str!("emit/sites/table.rs"),
+        ];
+        sources()
+            .iter()
+            .chain(scoped_sources())
+            .copied()
+            .chain([RECT_SOURCE])
+            .chain(data)
+            .collect()
+    });
+    &SOURCES
+}
+
 /// The switches the translation of a shader reads (`LARP_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
+    "LARP_ABI_WIDE_LOADS",
+    "LARP_AUTO_OPT_PROFILE",
     "LARP_F16_NATIVE",
     // The f16 narrowing's form (`emit/lower.rs`, `f16_short`).
     "LARP_F16_SHORT",
     "LARP_LDS_MEET_ALL",
     "LARP_LEGACY_FMA",
+    "LARP_LIGHTING_GATES",
     "LARP_LOOP_REPORT",
     "LARP_MESH_DYNAMIC_COUNTS",
     "LARP_MESH_EDGE_FLAGS",
@@ -146,5 +193,8 @@ pub const SWITCHES: &[&str] = &[
     "LARP_NATIVE_MAX_MIN",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    "LARP_SHADER_PROFILES",
+    "LARP_SUN_TILE_PACK",
     "LARP_TILE_BALANCE_CLAMP",
+    "LARP_WAVE_FAST_SKIP",
 ];

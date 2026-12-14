@@ -2,6 +2,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod bar;
 mod config;
 mod maintenance;
 mod runner;
@@ -87,6 +88,48 @@ fn push_event(proxy: &EventLoopProxy<UserEvent>, value: Value) {
     }
 }
 
+/// Applies Windows 11 obsidian titlebar & border tinting (`#060913` caption, `#111724` border)
+/// via DWM so the OS frame blends seamlessly into the Liquid-Glass WebView2 canvas while
+/// preserving native Windows 11 Snap Layouts. Best-effort: errors on older Windows builds are ignored.
+#[cfg(windows)]
+fn apply_dwm_obsidian_frame(window: &tao::window::Window) {
+    use std::ffi::c_void;
+    use tao::platform::windows::WindowExtWindows;
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        DwmSetWindowAttribute,
+    };
+
+    let hwnd = window.hwnd() as HWND;
+    if hwnd.is_null() {
+        return;
+    }
+
+    let dark_mode: u32 = 1;
+    let caption_color_bgr: u32 = 0x0013_0906; // COLORREF BGR for #060913
+    let border_color_bgr: u32 = 0x0024_1711; // COLORREF BGR for #111724
+
+    for (attr, value) in [
+        (DWMWA_USE_IMMERSIVE_DARK_MODE as u32, dark_mode),
+        (DWMWA_CAPTION_COLOR as u32, caption_color_bgr),
+        (DWMWA_BORDER_COLOR as u32, border_color_bgr),
+    ] {
+        // SAFETY: `hwnd` is a live top-level window handle and `value` is a 4-byte DWORD attribute.
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                attr,
+                (&raw const value).cast::<c_void>(),
+                size_of::<u32>() as u32,
+            )
+        };
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_dwm_obsidian_frame(_window: &tao::window::Window) {}
+
 fn main() {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -98,6 +141,8 @@ fn main() {
         .with_theme(Some(Theme::Dark))
         .build(&event_loop)
         .expect("Failed to create launcher window");
+
+    apply_dwm_obsidian_frame(&window);
 
     let shared_cfg = Arc::new(Mutex::new(LauncherConfig::load_or_detect()));
 
@@ -121,7 +166,7 @@ fn main() {
 
     let webview = WebViewBuilder::new()
         .with_html(html)
-        .with_background_color((8, 12, 21, 255))
+        .with_background_color((6, 9, 19, 255))
         .with_devtools(cfg!(debug_assertions))
         .with_ipc_handler(move |req| {
             let body = req.body();

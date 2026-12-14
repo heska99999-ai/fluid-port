@@ -231,10 +231,36 @@ fn blobs_on() -> bool {
     })
 }
 
-/// `LARP_PIPELINE_BLOBS`: `0` or `off` turns the blobs off; unset or any
-/// other value keeps them.
+/// `LARP_PIPELINE_BLOBS`: off words (`0`, `off`, `false`, `no`, empty) turn
+/// the blobs off; unset or on words keep them.
 fn blobs_switch(value: Option<&str>) -> bool {
-    !value.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+    larp_core::switch::get_in("LARP_PIPELINE_BLOBS", value.map(std::ffi::OsStr::new)).unwrap_or(true)
+}
+
+/// Builds a byte slice from a raw blob pointer and length: empty when `ptr` is null, `len` is
+/// 0, or `len` is over `isize::MAX` (more than a slice may hold).
+///
+/// # Safety
+/// When `ptr` is non-null and `0 < len <= isize::MAX as usize`, `ptr` must point to `len`
+/// readable, initialized bytes valid for `'a`.
+unsafe fn raw_blob_bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
+    if ptr.is_null() || len == 0 || len > isize::MAX as usize {
+        &[]
+    } else {
+        // SAFETY: caller guarantees `ptr` is valid for `len` initialized bytes.
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    }
+}
+
+/// `blob`'s bytes, for as long as `blob` is borrowed: empty when its pointer is null or its
+/// size is 0 or over `isize::MAX`. Callers treat empty as no blob.
+///
+/// # Safety
+/// The blob's pointer and size, where they pass those checks, describe bytes the blob keeps
+/// readable and unmoved while it is alive (the `ID3DBlob` contract).
+unsafe fn blob_bytes(blob: &windows::Win32::Graphics::Direct3D::ID3DBlob) -> &[u8] {
+    // SAFETY: caller ensures `blob` is live; null/zero/oversize pointers yield an empty slice.
+    unsafe { raw_blob_bytes(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) }
 }
 
 /// Under vkd3d-proton, what it takes a cached blob by, as 16 hex digits:
@@ -267,8 +293,7 @@ fn vkd3d_host() -> Option<&'static str> {
         // SAFETY: a live pipeline; the header is copied out before the blob is let go.
         let header = unsafe { pso.GetCachedBlob() }.ok().and_then(|blob| {
             // SAFETY: the blob's own bytes, alive until it is released.
-            let bytes =
-                unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
+            let bytes = unsafe { blob_bytes(&blob) };
             // Version, vendor, device (12 bytes), a checksum of the
             // contents (4), then build, interface key and UUID (32).
             (bytes.len() >= 48).then(|| [&bytes[..12], &bytes[16..48]].concat())
@@ -463,9 +488,10 @@ thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
     static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
-    /// This thread is making a pipeline a title thread waited for
-    /// ([`in_play`]).
-    static IN_PLAY_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The last pipeline this thread created ([`pipeline_in`]): from its
+    /// blob or compiled without one, and the time in the driver's creation
+    /// call. Read by [`in_play`].
+    static LAST_CREATED: std::cell::Cell<Option<(bool, Duration)>> = const { std::cell::Cell::new(None) };
     /// The name of the pipeline [`pipeline`] was last asked for on this
     /// thread ([`take_last_name`]).
     static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -510,33 +536,32 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
-/// Runs `f` counting the pipelines it creates as in play: made by a title
-/// thread that waited for them ([`super::make::wait_for`]).
-pub(crate) fn in_play<R>(f: impl FnOnce() -> R) -> R {
-    /// Puts the thread's earlier state back, also if `f` unwinds.
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            IN_PLAY_NOW.with(|now| now.set(self.0));
-        }
+/// Runs `f`, which makes one pipeline, and counts the creation it did (if
+/// any) towards the in-play split when `waited` says, once it is made, that
+/// a title thread waited for it ([`super::make::ready`]). Checked after the
+/// creation, so a title thread that started waiting while a worker was
+/// already in the driver's call counts too: fresh compiles in play are
+/// mostly made by workers while a title thread waits on another thread.
+pub(crate) fn in_play<R>(waited: impl FnOnce() -> bool, f: impl FnOnce() -> R) -> R {
+    LAST_CREATED.set(None);
+    let made = f();
+    if let Some((from_blob, driver)) = LAST_CREATED.take()
+        && waited()
+    {
+        let counts = if from_blob {
+            &COUNTS.in_play_from_blob
+        } else {
+            &COUNTS.in_play_compiled
+        };
+        counts.add(driver);
     }
-    let _restore = Restore(IN_PLAY_NOW.with(|now| now.replace(true)));
-    f()
+    made
 }
 
-/// Counts a creation towards the in-play split when this thread is in
-/// [`in_play`]: with its blob or compiled without one, and the time in the
-/// driver's creation call.
-fn note_in_play(from_blob: bool, driver: Duration) {
-    if !IN_PLAY_NOW.with(std::cell::Cell::get) {
-        return;
-    }
-    let counts = if from_blob {
-        &COUNTS.in_play_from_blob
-    } else {
-        &COUNTS.in_play_compiled
-    };
-    counts.add(driver);
+/// Notes a creation for [`in_play`]: with its blob or compiled without one,
+/// and the time in the driver's creation call.
+fn note_created(from_blob: bool, driver: Duration) {
+    LAST_CREATED.set(Some((from_blob, driver)));
 }
 
 /// What [`read`] found for a pipeline.
@@ -623,8 +648,8 @@ struct Counts {
     /// Creation by kind ([`KINDS`]): with a blob (accepted), and without.
     with_blob: [Timed; 3],
     without: [Timed; 3],
-    /// Creation by a title thread that waited for it ([`in_play`]): with its
-    /// blob, and compiled without one.
+    /// Creation of a pipeline a title thread waited for, by that thread or
+    /// a worker ([`in_play`]): with its blob, and compiled without one.
     in_play_from_blob: Timed,
     in_play_compiled: Timed,
     /// The bytes of the blobs pipelines were created with, by kind: what a
@@ -714,7 +739,7 @@ fn pipeline_in<T>(
                 Ok(pso) => {
                     let driver = created.elapsed();
                     COUNTS.with_blob[kind].add(driver);
-                    note_in_play(true, driver);
+                    note_created(true, driver);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
@@ -761,7 +786,7 @@ fn pipeline_in<T>(
     };
     let driver = created.elapsed();
     COUNTS.without[kind].add(driver);
-    note_in_play(false, driver);
+    note_created(false, driver);
     MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {
         format!(
@@ -793,13 +818,8 @@ fn pipeline_in<T>(
 fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
     // SAFETY: a live pipeline; the blob is copied out before it is released.
     let blob = unsafe { pso.GetCachedBlob()? };
-    let size = unsafe { blob.GetBufferSize() };
-    if size == 0 {
-        return Ok(Arc::from([]));
-    }
-    // SAFETY: the nonempty blob owns these bytes until it is released.
-    let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), size) };
-    Ok(Arc::from(bytes))
+    // SAFETY: the blob's own bytes, alive until it is released.
+    Ok(Arc::from(unsafe { blob_bytes(&blob) }))
 }
 
 /// What the writer is given.
@@ -870,7 +890,7 @@ thread_local! {
 }
 
 fn writer_keeps_up_switch(value: Option<&str>) -> bool {
-    !value.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+    larp_core::switch::get_in("LARP_NEO_BLOB_WRITER", value.map(std::ffi::OsStr::new)).unwrap_or(true)
 }
 
 fn writer_keeps_up() -> bool {

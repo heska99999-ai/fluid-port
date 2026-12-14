@@ -4,12 +4,14 @@
 //! 1. Whether an NVIDIA GPU still has the default 512 MiB shader heap (`0x001ABC0F`),
 //!    which can cause `0x887A0005` Device Lost crashes.
 //! 2. Whether desktop RAM is running below its SMBIOS rated speed (XMP/EXPO off).
+//! 3. Whether Resizable BAR / Smart Access Memory is disabled in BIOS on a capable GPU
+//!    (via System32 `dxgi.dll` + `vulkan-1.dll`).
 //!
 //! Set `LARP_NO_ADVISOR=1` to silence.
 
 #[cfg(windows)]
 pub fn check(heap_mb: Option<Option<u32>>) {
-    if std::env::var("LARP_NO_ADVISOR").is_ok_and(|v| v.trim() == "1") {
+    if larp_core::switch::on("LARP_NO_ADVISOR") {
         return;
     }
 
@@ -25,6 +27,63 @@ pub fn check(heap_mb: Option<Option<u32>>) {
     if let Some((configured, rated)) = check_ram_below_rated() {
         eprintln!("{}", larp_core::i18n::format("advisor.ram_below_rated", &[&configured, &rated]));
     }
+
+    // 3. Resizable BAR / SAM check (universal Vulkan memory-heap probe)
+    if let Some(adapter) = crate::bar::primary_adapter() {
+        if crate::bar::card_lacks_bar(adapter.vendor_id, adapter.device_id) {
+            tracing::debug!(
+                gpu = %adapter.name,
+                vendor = format_args!("{:#06x}", adapter.vendor_id),
+                device = format_args!("{:#06x}", adapter.device_id),
+                "advisor: GPU lacks hardware Resizable BAR support"
+            );
+        } else {
+            let large = crate::bar::large_bar(adapter.vendor_id, adapter.device_id);
+            match large {
+                Some(true) => tracing::info!(
+                    gpu = %adapter.name,
+                    vendor = format_args!("{:#06x}", adapter.vendor_id),
+                    device = format_args!("{:#06x}", adapter.device_id),
+                    "advisor: Resizable BAR / SAM enabled"
+                ),
+                Some(false) => {
+                    if let Some(msg) = rebar_warning(
+                        &adapter.name,
+                        adapter.vendor_id,
+                        adapter.device_id,
+                        large,
+                    ) {
+                        tracing::warn!(
+                            gpu = %adapter.name,
+                            vendor = format_args!("{:#06x}", adapter.vendor_id),
+                            device = format_args!("{:#06x}", adapter.device_id),
+                            "{msg}"
+                        );
+                        eprintln!("{msg}");
+                    }
+                }
+                None => tracing::debug!(
+                    gpu = %adapter.name,
+                    "advisor: Resizable BAR / SAM status unknown (vulkan-1.dll unavailable or adapter not enumerated)"
+                ),
+            }
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn rebar_warning(
+    gpu_name: &str,
+    vendor_id: u32,
+    device_id: u32,
+    large_bar: Option<bool>,
+) -> Option<String> {
+    if crate::bar::card_lacks_bar(vendor_id, device_id) || large_bar != Some(false) {
+        return None;
+    }
+    Some(format!(
+        "advisor: Resizable BAR / SAM appears disabled in BIOS for {gpu_name} (CPU-mappable VRAM <= 512 MiB) — enable Above 4G Decoding + Resizable BAR in UEFI BIOS for faster GPU uploads."
+    ))
 }
 
 #[cfg(not(windows))]
@@ -110,7 +169,7 @@ fn parse_smbios_ram_below_rated(data: &[u8]) -> Option<(u16, u16)> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_smbios_ram_below_rated;
+    use super::{parse_smbios_ram_below_rated, rebar_warning};
 
     fn type17(mem_size: u16, rated: u16, configured: u16, strings: &[u8]) -> Vec<u8> {
         let mut t = vec![0u8; 0x28];
@@ -169,5 +228,18 @@ mod tests {
         let mut unterminated = type17(16384, 3200, 2133, &[]);
         unterminated.pop();
         assert_eq!(parse_smbios_ram_below_rated(&unterminated), Some((2133, 3200)));
+    }
+
+    #[test]
+    fn rebar_warning_fires_only_on_capable_gpus_with_small_bar() {
+        let warn = rebar_warning("NVIDIA GeForce RTX 5070", 0x10de, 0x2f04, Some(false));
+        assert!(warn.as_deref().is_some_and(|w| w.contains("RTX 5070") && w.contains("Resizable BAR")));
+        assert_eq!(rebar_warning("NVIDIA GeForce RTX 5070", 0x10de, 0x2f04, Some(true)), None);
+        assert_eq!(rebar_warning("NVIDIA GeForce RTX 5070", 0x10de, 0x2f04, None), None);
+        // Pre-RTX 30 NVIDIA lacks hardware ReBAR: never warn.
+        assert_eq!(rebar_warning("NVIDIA GeForce RTX 2060 SUPER", 0x10de, 0x1f06, Some(false)), None);
+        // AMD with SAM off warns.
+        let amd = rebar_warning("AMD Radeon RX 7800 XT", 0x1002, 0x747e, Some(false));
+        assert!(amd.as_deref().is_some_and(|w| w.contains("RX 7800 XT")));
     }
 }

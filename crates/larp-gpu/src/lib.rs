@@ -15,6 +15,8 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+mod ab;
+mod metrics;
 mod submitzones;
 mod submitahead;
 pub mod framewaits;
@@ -42,6 +44,7 @@ pub mod pager;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
+mod mip_bias;
 mod detile_gpu;
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
@@ -54,6 +57,7 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+pub mod framewarp;
 pub mod rr;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
@@ -116,6 +120,7 @@ pub mod root;
 pub mod rootsize;
 mod rt;
 mod sampler;
+mod sessionwatch;
 pub mod shader_cache;
 pub mod shader_replace;
 pub mod sharpen;
@@ -134,7 +139,7 @@ pub mod texevents;
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
 mod texlevels;
-mod tdr;
+pub mod tdr;
 mod cullfirst;
 mod texture;
 mod titleviews;
@@ -150,12 +155,18 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    WindowMessageHandler, alt_enter, dispatch_presenter_message, on_alt_enter, on_every_report,
-    on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless,
+    WindowMessageHandler, alt_enter, dispatch_presenter_message, on_alt_enter,
+    on_background_thread, on_every_report, on_failure, on_frame_thread, on_presenter_message,
+    on_report, set_borderless, worker_builder,
 };
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
+
+#[doc(hidden)]
+pub fn manifest_pipeline_sources() -> &'static [(&'static str, &'static str)] {
+    pipeline::PIPELINE_SOURCES
+}
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
 /// timed with our own memory-map calls in diagnostics builds.
@@ -221,5 +232,12 @@ pub use watch::{
     title_memory_remapping,
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
+
+/// Whether `switch` is on now, if it is one of those `LARP_AB` turns on and
+/// off while the title runs (`ab`): `None` when it is not one of them, and the
+/// switch then goes by its own variable.
+pub fn switched(switch: &str) -> Option<bool> {
+    ab::pick(switch)
+}
 
 pub mod hud_layout;

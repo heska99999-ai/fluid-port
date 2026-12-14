@@ -124,7 +124,7 @@ static LATE: AtomicU64 = AtomicU64::new(0);
 fn asynchronous() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !cfg!(test) && std::env::var("LARP_AUDIO_ASYNC").map_or(true, |v| v.trim() != "0");
+        let on = !cfg!(test) && larp_core::switch::default_on("LARP_AUDIO_ASYNC");
         tracing::info!(on, threads = threads(), "audio DSP: convolution on our own threads (LARP_AUDIO_ASYNC)");
         on
     })

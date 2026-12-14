@@ -7,20 +7,16 @@ use std::sync::OnceLock;
 #[inline]
 pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     *cell.get_or_init(|| {
-        let on = flag_on(std::env::var_os(var).as_deref());
+        let on = flag_on(var, std::env::var_os(var).as_deref());
         tracing::info!(on, "perf: {label} ({var})");
         on
     })
 }
 
-/// Whether a flag's value leaves its optimization on: unset, or anything but
-/// `0` / `off`. The value is trimmed first: `set LARP_OPT_COPY_BATCH=0 ` in a
-/// `.cmd` keeps the space, and the switch must still turn the path off.
-fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
-    value
-        .and_then(|v| v.to_str())
-        .map(str::trim)
-        .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
+/// Whether a flag's value leaves its optimization on: unset stays on; off words
+/// (`0`, `off`, `false`, `no`, or empty — trimmed and case-insensitive) disable it.
+fn flag_on(var: &str, value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::get_in(var, value).unwrap_or(true)
 }
 
 #[inline]
@@ -139,18 +135,24 @@ mod tests {
     }
 
     #[test]
-    fn unset_or_other_values_leave_the_optimization_on() {
-        assert!(flag_on(None));
-        assert!(flag_on(Some(OsStr::new("1"))));
-        assert!(flag_on(Some(OsStr::new("on"))));
-        assert!(flag_on(Some(OsStr::new(""))));
+    fn unset_or_on_values_leave_the_optimization_on() {
+        assert!(flag_on("LARP_OPT_TEST", None));
+        for v in ["1", " 1 ", "on", "ON", "true", "yes"] {
+            assert!(
+                flag_on("LARP_OPT_TEST", Some(OsStr::new(v))),
+                "{v:?} should leave the flag on"
+            );
+        }
     }
 
     #[test]
-    fn zero_or_off_turn_it_off_even_with_spaces() {
-        for v in ["0", "off", "OFF", "Off", "0 ", " 0", "off ", "\t0\r\n"] {
+    fn off_words_turn_it_off_even_with_spaces() {
+        for v in [
+            "0", "off", "OFF", "Off", "false", "FALSE", " FALSE ", "no", "NO", "", "   ",
+            "0 ", " 0", "off ", "\t0\r\n",
+        ] {
             assert!(
-                !flag_on(Some(OsStr::new(v))),
+                !flag_on("LARP_OPT_TEST", Some(OsStr::new(v))),
                 "{v:?} should turn the flag off"
             );
         }

@@ -247,6 +247,11 @@ pub(crate) struct Queued {
     pieces: u32,
 }
 
+#[cfg(test)]
+pub(crate) fn test_upload(buffer: ID3D12Resource, len: u64) -> Queued {
+    Queued { seq: 0, buffer, offset: 0, arena: None, at: 0, len, pieces: 1 }
+}
+
 /// The card buffer and what it is of.
 struct Heap {
     /// Title memory `[start, end)`: the heap's title buffer.
@@ -317,7 +322,7 @@ pub fn transient_pool(range: (usize, usize)) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn check_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_HEAP_CHECK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| larp_core::switch::on("LARP_HEAP_CHECK"))
 }
 
 fn feed() -> std::sync::MutexGuard<'static, Feed> {
@@ -351,6 +356,35 @@ static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
+
+/// The bytes of the copies queued since they last went to the copy queue.
+static QUEUED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn queued_bytes() -> u64 {
+    QUEUED_BYTES.load(Ordering::Relaxed)
+}
+
+/// Queued bytes from which an announcement sends them to the copy queue
+/// at once, ahead of the next submission (`crate::host::heap_early`). The
+/// card's link to the PC moves some 6 GB/s at best (PCIe 3.0 x8 on a
+/// laptop card), and a frame announces some 22-25 MB: sent only with the
+/// next submission, a frame's last batch made the graphics queue wait for
+/// it, about 5 ms a frame of a 6 GB card's 44. Sent as they come, the copy
+/// queue moves them while the title still records and the graphics queue
+/// still runs the frame before.
+pub(crate) const EARLY_BYTES: u64 = 512 << 10;
+
+/// Whether the queued copies are [`EARLY_BYTES`] or more.
+fn early_due(queued: u64) -> bool {
+    queued >= EARLY_BYTES
+}
+
+pub(crate) fn try_early(bytes: u64, send: impl FnOnce()) {
+    if early_due(bytes) {
+        send();
+    }
+}
 
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
@@ -654,6 +688,7 @@ impl Feed {
     /// come from the same staging arena and touch contiguously in both upload
     /// offset and card-buffer destination.
     fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64) {
+        QUEUED_BYTES.fetch_add(len, Ordering::Relaxed);
         // A merge keeps `prev`'s place in the order ([`SEQ`]), so only when
         // no copy (of the feed or of a shard) was numbered since it.
         if let Some(prev) = self.queued.last_mut()
@@ -864,6 +899,7 @@ impl Shard {
     /// come from the same staging arena touching contiguously in upload offset
     /// and card destination.
     fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64) {
+        QUEUED_BYTES.fetch_add(len, Ordering::Relaxed);
         if let Some(prev) = self.queued.last_mut()
             && prev.seq + 1 == SEQ.load(Ordering::Relaxed)
             && prev.buffer == buffer
@@ -1102,6 +1138,7 @@ fn written_sharded(address: usize, end: usize, len: usize, event: Event) -> bool
             }
         }
     }
+    try_early(QUEUED_BYTES.load(Ordering::Relaxed), crate::host::heap_early);
     let _ = len;
     true
 }
@@ -1114,6 +1151,7 @@ fn take_all_shards(number: u64) -> (usize, Vec<Vec<Queued>>) {
     let shards = shards();
     let mut held: Vec<std::sync::MutexGuard<'static, Shard>> =
         shards.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner())).collect();
+    QUEUED_BYTES.store(0, Ordering::Relaxed);
     let generation = next_generation();
     let mut queues = Vec::with_capacity(held.len());
     for s in held.iter_mut() {
@@ -1580,7 +1618,10 @@ pub fn written(address: usize, len: usize, event: Event) {
         }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
-        let Some((want, a)) = wanted else { return };
+        let Some((want, a)) = wanted else {
+            try_early(QUEUED_BYTES.load(Ordering::Relaxed), crate::host::heap_early);
+            return;
+        };
         match want.make() {
             Some(m) => made = Some(m),
             None => {
@@ -1625,12 +1666,19 @@ fn store_fence() {
 }
 
 /// Title bytes `[from, to)` of the heap that begins at `start` into the
-/// mapped card buffer at `base`, then a store fence.
+/// mapped card buffer at `base`, without a trailing store fence.
 #[inline]
-fn write_direct(base: Direct, start: usize, from: usize, to: usize) {
+fn copy_direct_piece(base: Direct, start: usize, from: usize, to: usize) {
     // SAFETY: `[from - start, to - start)` lies in the mapped buffer, which
     // spans the heap's range.
     take(from, unsafe { base.0.add(from - start) }, to - from);
+}
+
+/// Title bytes `[from, to)` of the heap that begins at `start` into the
+/// mapped card buffer at `base`, then a store fence.
+#[inline]
+fn write_direct(base: Direct, start: usize, from: usize, to: usize) {
+    copy_direct_piece(base, start, from, to);
     store_fence();
 }
 
@@ -1647,10 +1695,15 @@ static DIRECT_BYTES: AtomicU64 = AtomicU64::new(0);
 const STRIPE_SHIFT: u32 = 12;
 const STRIPES: usize = 256;
 
+/// Cache-line-aligned wrapper for each stripe lock to prevent false sharing
+/// between concurrent title threads writing adjacent stripes.
+#[repr(align(64))]
+struct StripeLock(Mutex<()>);
+
 /// 256 per-stripe locks so ~14 title job threads announcing 10,000+ ranges a
 /// frame write into `GPU_UPLOAD` card memory in parallel without contending on
 /// `FEED` (upstream `93e3508f75`).
-static STRIPE_LOCKS: [Mutex<()>; STRIPES] = [const { Mutex::new(()) }; STRIPES];
+static STRIPE_LOCKS: [StripeLock; STRIPES] = [const { StripeLock(Mutex::new(())) }; STRIPES];
 
 /// The card's own ranges as [`written_direct`] reads them: written only with
 /// every stripe lock held (`cards_own`), read only with one held.
@@ -1660,6 +1713,7 @@ struct DirectOwn(std::cell::UnsafeCell<Vec<(usize, usize)>>);
 unsafe impl Sync for DirectOwn {}
 
 static DIRECT_OWN: DirectOwn = DirectOwn(std::cell::UnsafeCell::new(Vec::new()));
+static DIRECT_OWN_SET: AtomicBool = AtomicBool::new(false);
 
 /// `[from, to)` cut at 4 KiB stripe bounds, in order: `(lock_index, at, till)`.
 fn stripe_spans(from: usize, to: usize) -> impl Iterator<Item = (usize, usize, usize)> {
@@ -1678,7 +1732,7 @@ fn stripe_spans(from: usize, to: usize) -> impl Iterator<Item = (usize, usize, u
 
 /// Every stripe lock, taken in rising order.
 fn lock_stripes() -> Vec<std::sync::MutexGuard<'static, ()>> {
-    STRIPE_LOCKS.iter().map(|lock| lock.lock().unwrap_or_else(|e| e.into_inner())).collect()
+    STRIPE_LOCKS.iter().map(|lock| lock.0.lock().unwrap_or_else(|e| e.into_inner())).collect()
 }
 
 /// [`written`] where the card buffer is mapped ([`DIRECT`]) and the check is
@@ -1698,19 +1752,22 @@ fn written_direct(address: usize, end: usize, event: Event) -> bool {
     let has_own = CARDS_OWN_ANY.load(Ordering::Acquire);
     let mut kept = 0usize;
     for (stripe, at, till) in stripe_spans(from, to) {
-        let lock = STRIPE_LOCKS[stripe].lock().unwrap_or_else(|e| e.into_inner());
+        let lock = STRIPE_LOCKS[stripe].0.lock().unwrap_or_else(|e| e.into_inner());
         if has_own {
             // SAFETY: a stripe lock is held ([`DirectOwn`]).
             let pieces = outside(at, till, unsafe { &*DIRECT_OWN.0.get() });
             for (a, b) in pieces {
-                write_direct(base, start, a, b);
+                copy_direct_piece(base, start, a, b);
                 kept += b - a;
             }
         } else {
-            write_direct(base, start, at, till);
+            copy_direct_piece(base, start, at, till);
             kept += till - at;
         }
         drop(lock);
+    }
+    if kept > 0 {
+        store_fence();
     }
     count(2 * event as usize, 1);
     count(2 * event as usize + 1, kept as u64);
@@ -1749,13 +1806,19 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    {
+    let changed = {
         let mut shared = CARDS_OWN.write().unwrap_or_else(|e| e.into_inner());
         // Told at every frame flip, mostly the same: kept, so the threads' copies stay good.
         if shared.as_deref() != Some(&joined) {
             *shared = Some(Arc::new(joined.clone()));
             CARDS_OWN_GEN.fetch_add(1, Ordering::Release);
+            true
+        } else {
+            false
         }
+    };
+    if !changed && DIRECT_OWN_SET.load(Ordering::Acquire) {
+        return;
     }
     CARDS_OWN_ANY.store(!joined.is_empty(), Ordering::Release);
     // Every stripe lock first so no direct announcement reads `DIRECT_OWN` while it updates.
@@ -1763,6 +1826,7 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
     // SAFETY: every stripe lock is held ([`DirectOwn`]).
     unsafe { *DIRECT_OWN.0.get() = joined.clone() };
     feed().cards_own = joined;
+    DIRECT_OWN_SET.store(true, Ordering::Release);
     drop(stripes);
 }
 
@@ -2906,6 +2970,17 @@ mod tests {
     }
 
     #[test]
+    fn queued_copies_go_early_from_the_threshold_on_and_not_before() {
+        // Small batches wait for the next submission; a frame's 22-25 MB
+        // goes in many early sends.
+        assert!(!early_due(0));
+        assert!(!early_due(EARLY_BYTES - 1));
+        assert!(early_due(EARLY_BYTES));
+        assert!(EARLY_BYTES >= 64 << 10 && EARLY_BYTES <= 4 << 20);
+        assert!(25_000_000 / EARLY_BYTES >= 8);
+    }
+
+    #[test]
     fn outside_stack_first_matches_reference_and_avoids_heap_alloc() {
         // Common no-overlap fast path: 0 heap allocation.
         let skip = [(0x1000, 0x2000), (0x5000, 0x6000)];
@@ -3672,5 +3747,26 @@ mod tests {
             assert_eq!(b, wanted, "byte {i}");
         }
         assert!(Direct::new(std::ptr::null_mut()).is_none());
+    }
+
+    #[test]
+    fn stripe_lock_is_cache_line_aligned() {
+        assert_eq!(std::mem::align_of::<StripeLock>(), 64);
+    }
+
+    #[test]
+    fn cards_own_skips_stripe_and_feed_locks_when_unchanged() {
+        cards_own(&[(0x2000, 0x3000), (0x1000, 0x1800)]);
+        let gen_after_first = CARDS_OWN_GEN.load(Ordering::Acquire);
+        {
+            // Holding a stripe lock and the feed lock proves an unchanged call
+            // returns early without acquiring either lock.
+            let _stripe = STRIPE_LOCKS[0].0.lock().unwrap();
+            let _feed = feed();
+            cards_own(&[(0x1000, 0x1800), (0x2000, 0x3000)]);
+            assert_eq!(CARDS_OWN_GEN.load(Ordering::Acquire), gen_after_first);
+        }
+        cards_own(&[]);
+        assert_eq!(CARDS_OWN_GEN.load(Ordering::Acquire), gen_after_first + 1);
     }
 }

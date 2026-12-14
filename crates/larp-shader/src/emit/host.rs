@@ -189,7 +189,9 @@ impl Host {
         }
         let mut samplers = Vec::new();
         for &(s, vis) in stages {
+            let regs = super::canonical_sampler_regs(&s.static_samplers);
             for (n, d) in s.static_samplers.iter().enumerate() {
+                let reg = regs.as_ref().map_or(n as u32, |r| r[n]);
                 let [u, v, w] = d.address.map(|a| D3D12_TEXTURE_ADDRESS_MODE(a as i32));
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(d.filter as i32),
@@ -202,7 +204,7 @@ impl Host {
                     BorderColor: D3D12_STATIC_BORDER_COLOR(d.border as i32),
                     MinLOD: d.min_lod,
                     MaxLOD: d.max_lod,
-                    ShaderRegister: n as u32,
+                    ShaderRegister: reg,
                     RegisterSpace: super::SAMPLER_SPACE,
                     ShaderVisibility: vis,
                 });

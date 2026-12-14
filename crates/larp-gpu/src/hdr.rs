@@ -18,20 +18,22 @@ use windows::core::Interface;
 
 static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Whether HDR10 output was opted in via `LARP_HDR=1`.
+/// Whether HDR10 output was opted in via `LARP_HDR` (or `DARNER_HDR`).
 pub fn hdr_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LARP_HDR").is_ok_and(|v| asked_on(&v))
-            || std::env::var("DARNER_HDR").is_ok_and(|v| asked_on(&v))
+        larp_core::switch::get("LARP_HDR")
+            .or_else(|| larp_core::switch::get("DARNER_HDR"))
+            .unwrap_or(false)
     })
 }
 
-/// Whether a `LARP_HDR` value asks for HDR10: `1`, the spaces around it
-/// left out (a cmd line's `set LARP_HDR=1 && ...` leaves `1 `, which kept
-/// HDR off with nothing said), as `LARP_HDR_PAPER_WHITE` is read.
+/// Whether a `LARP_HDR` value asks for HDR10, using the shared switch rules
+/// (`1`, `on`, `true`, `yes` enable; `0`, `off`, `false`, `no`, empty disable;
+/// trimmed and case-insensitive).
+#[cfg(test)]
 fn asked_on(value: &str) -> bool {
-    value.trim() == "1"
+    larp_core::switch::get_in("LARP_HDR", Some(std::ffi::OsStr::new(value))).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -39,12 +41,12 @@ mod tests {
     use super::asked_on;
 
     #[test]
-    fn hdr_is_asked_for_by_1_with_spaces_around_it() {
+    fn hdr_uses_shared_switch_words_with_spaces_around_them() {
         // `set LARP_HDR=1 && larp.exe ...` in cmd leaves `1 `.
-        for v in ["1", "1 ", " 1", "\t1\r\n"] {
+        for v in ["1", "1 ", " 1", "\t1\r\n", "on", "ON", "true", "yes"] {
             assert!(asked_on(v), "{v:?} asks for HDR");
         }
-        for v in ["", "0", " 0 ", "10", "on"] {
+        for v in ["", "   ", "0", " 0 ", "off", "OFF", "false", " FALSE ", "no"] {
             assert!(!asked_on(v), "{v:?} does not");
         }
     }

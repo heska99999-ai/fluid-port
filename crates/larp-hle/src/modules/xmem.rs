@@ -84,6 +84,42 @@ fn records(kind: u32) -> bool {
 /// Bytes of `XMemAllocDefault` blocks not freed yet (outside 32-bit
 /// memory, which is a reservation above).
 static HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// The layout of every live `XMemAllocDefault` block, by the user pointer
+/// handed out: the trusted record a free is checked against (the header
+/// below the pointer is the title's to corrupt and proves nothing). This
+/// map is the free path's only added cost over the header words it
+/// replaces: one lock and hash insert/remove per alloc/free pair, both
+/// O(1), with capacity reserved fallibly at allocation (see
+/// `register_block`) so neither side allocates to grow on the free path.
+static REGISTRY: std::sync::OnceLock<Mutex<HashMap<usize, Layout>>> = std::sync::OnceLock::new();
+
+fn registry() -> &'static Mutex<HashMap<usize, Layout>> {
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Records `user`'s layout in `registry`, reserving room for the entry
+/// first, under the same lock acquisition: `false` (nothing recorded) when
+/// the reserve fails. Reserving fallibly matters because this runs inside
+/// `XMemAllocDefault`, an `extern "system"` allocator: an infallible
+/// `insert` that had to grow the map under memory pressure would abort
+/// across that boundary instead of letting the caller return null. The
+/// reserve is injectable so the failure path is testable without forcing
+/// a real allocation failure.
+fn register_block(
+    registry: &Mutex<HashMap<usize, Layout>>,
+    user: usize,
+    layout: Layout,
+    reserve: impl FnOnce(&mut HashMap<usize, Layout>) -> Result<(), std::collections::TryReserveError>,
+) -> bool {
+    let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+    if reserve(&mut registry).is_err() {
+        return false;
+    }
+    // Cannot allocate: the reserve above made room for this entry while
+    // holding this same lock.
+    registry.insert(user, layout);
+    true
+}
 /// Bytes of physical pages allocated and not freed yet.
 static PHYSICAL_BYTES: AtomicUsize = AtomicUsize::new(0);
 
@@ -99,7 +135,7 @@ static PHYSICAL_BYTES: AtomicUsize = AtomicUsize::new(0);
 /// `None` when a query failed partway (the host answered nothing, or a region
 /// of no size): a partial total would under-count, so none is given; the
 /// reservation is kept, to be walked again.
-fn committed_private(reservations: &mut BTreeMap<usize, usize>) -> Option<usize> {
+fn committed_private(reservations: &mut Vec<(usize, usize)>) -> Option<usize> {
     committed_private_with(reservations, |at| {
         use windows_sys::Win32::System::Memory::VirtualQuery;
         let mut info = MEMORY_BASIC_INFORMATION::default();
@@ -111,13 +147,13 @@ fn committed_private(reservations: &mut BTreeMap<usize, usize>) -> Option<usize>
 
 /// [`committed_private`] with the region at an address told by `query`.
 fn committed_private_with(
-    reservations: &mut BTreeMap<usize, usize>,
+    reservations: &mut Vec<(usize, usize)>,
     mut query: impl FnMut(usize) -> Option<MEMORY_BASIC_INFORMATION>,
 ) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{MEM_FREE, MEM_PRIVATE};
     let mut total = 0;
     let mut complete = true;
-    reservations.retain(|&base, &mut size| {
+    reservations.retain(|&(base, size)| {
         let end = base.saturating_add(size);
         let mut at = base;
         let mut committed = 0;
@@ -179,14 +215,36 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
 /// Forgets the reservations of `recorded` (a copy) that the walk dropped
 /// from `walked`, each only if it is still the one copied: one recorded
 /// since at the same base has another number and stays.
-fn forget_walked_out(recorded: &[(usize, Reservation)], walked: &BTreeMap<usize, usize>) {
+fn forget_walked_out(recorded: &[(usize, Reservation)], walked: &[(usize, usize)]) {
     let mut live = reservations();
     for (base, entry) in recorded {
-        if !walked.contains_key(base) && live.get(base) == Some(entry) {
+        if walked.binary_search_by_key(base, |&(at, _)| at).is_err() && live.get(base) == Some(entry) {
             live.remove(base);
         }
     }
 }
+
+/// Reusable storage for the title-memory reservation walk. The set of
+/// reservations is stable across most 250 ms samples, so keep contiguous Vec
+/// capacity instead of allocating a Vec and BTreeMap again on every sample.
+#[derive(Default)]
+struct ReservationWalk {
+    recorded: Vec<(usize, Reservation)>,
+    walked: Vec<(usize, usize)>,
+}
+
+impl ReservationWalk {
+    /// Refreshes the two sorted snapshots from the live reservation map.
+    fn snapshot(&mut self, live: &BTreeMap<usize, Reservation>) {
+        self.recorded.clear();
+        self.recorded.extend(live.iter().map(|(&base, &entry)| (base, entry)));
+        self.walked.clear();
+        self.walked.extend(self.recorded.iter().map(|&(base, entry)| (base, entry.size)));
+    }
+}
+
+static RESERVATION_WALK: LazyLock<Mutex<ReservationWalk>> =
+    LazyLock::new(|| Mutex::new(ReservationWalk::default()));
 
 /// The title's own memory in use: what it committed of its `XMemVirtualAlloc`
 /// reservations, its `XMemAllocDefault` blocks and its physical pages. Walked
@@ -202,15 +260,16 @@ fn title_used() -> Option<usize> {
     {
         return Some(used);
     }
-    // A copy is walked, so recording a reservation (`XMemVirtualAlloc`)
-    // never waits for the walk; the lock is taken again only to forget the
-    // reservations found released.
-    let recorded: Vec<(usize, Reservation)> = reservations().iter().map(|(&base, &entry)| (base, entry)).collect();
-    let mut walked: BTreeMap<usize, usize> = recorded.iter().map(|&(base, entry)| (base, entry.size)).collect();
-    let private = committed_private(&mut walked);
+    // Snapshot the reservations without holding their lock during the
+    // address walk. Reuse the two sorted Vec buffers across 250 ms samples.
+    let mut walk = RESERVATION_WALK.lock().unwrap_or_else(|e| e.into_inner());
+    let live = reservations();
+    walk.snapshot(&live);
+    drop(live);
+    let private = committed_private(&mut walk.walked);
     // Those found released are released, complete walk or not.
-    if walked.len() < recorded.len() {
-        forget_walked_out(&recorded, &walked);
+    if walk.walked.len() < walk.recorded.len() {
+        forget_walked_out(&walk.recorded, &walk.walked);
     }
     let Some(private) = private else {
         return last.map(|(_, used)| used);
@@ -673,6 +732,22 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
             PAGE_READWRITE,
         );
     }
+    alloc_default(size, attributes, |user, layout| {
+        register_block(registry(), user, layout, |registry| registry.try_reserve(1))
+    })
+}
+
+/// Allocates one non-32-bit block and records it through `register`
+/// (injected so a registration failure is testable without forcing a real
+/// one). Registration is attempted before the block is counted in
+/// `HEAP_BYTES` or handed out: when it fails, the block is given back and
+/// null returned, exactly as a failed `alloc` — nothing was published, so
+/// nothing is left counted or registered.
+fn alloc_default(
+    size: usize,
+    attributes: u64,
+    register: impl FnOnce(usize, Layout) -> bool,
+) -> *mut c_void {
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
@@ -685,16 +760,23 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     if block.is_null() {
         return block.cast();
     }
-    HEAP_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
+    let user = unsafe { block.add(layout.align()) };
+    if !register(user as usize, layout) {
+        // SAFETY: `block` came from `alloc(layout)` above and was never
+        // published or counted.
+        unsafe { dealloc(block, layout) };
+        return std::ptr::null_mut();
+    }
+    HEAP_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+    // SAFETY: as above.
     unsafe {
-        let user = block.add(layout.align());
         user.sub(HEADER)
             .cast::<[usize; 2]>()
             .write([layout.size(), layout.align()]);
-        user.cast()
     }
+    user.cast()
 }
 
 /// Frees what [`XMemAllocDefault`] returned, given the same attributes.
@@ -715,12 +797,24 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
             return;
         }
         let user = address.cast::<u8>();
-        let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
-        HEAP_BYTES.fetch_sub(size, Ordering::Relaxed);
-        dealloc(
-            user.sub(align),
-            Layout::from_size_align_unchecked(size, align),
-        );
+        // The header below the pointer is the title's to corrupt and proves
+        // nothing (a plausible-looking altered pair would still select a
+        // wrong base): only the layout recorded at allocation, keyed by
+        // this exact pointer, may free the block. Anything else — an
+        // interior or foreign pointer, a double free — frees nothing.
+        let layout = registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(user as usize));
+        let Some(layout) = layout else {
+            tracing::warn!(
+                "xmem: free of {:#x}, which is no live block of this allocator; nothing is freed",
+                user as usize
+            );
+            return;
+        };
+        HEAP_BYTES.fetch_sub(layout.size(), Ordering::Relaxed);
+        dealloc(user.sub(layout.align()), layout);
     }
 }
 
@@ -1847,7 +1941,7 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     let standard = larp_gpu::console::current().title_memory().1;
     let moved = kind == TITLE_TO_SYSTEM
         && TRANSFERRED
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
                 t.checked_add(size).filter(|&t| t <= standard)
             })
             .is_ok();
@@ -1894,8 +1988,18 @@ pub(crate) fn release_module() -> HleModule {
 mod tests {
     use super::*;
 
+    /// Serializes the tests that snapshot and mutate the global
+    /// `HEAP_BYTES` counter: unit tests run in parallel, so without this
+    /// an allocation or free in another such test can change the counter
+    /// between a snapshot and its assertion and fail nondeterministically.
+    static HEAP_BYTES_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn heap_bytes_guard() -> MutexGuard<'static, ()> {
+        HEAP_BYTES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// A complete walk's total.
-    fn walk(reservations: &mut BTreeMap<usize, usize>) -> usize {
+    fn walk(reservations: &mut Vec<(usize, usize)>) -> usize {
         committed_private(reservations).expect("a complete walk")
     }
 
@@ -1915,7 +2019,7 @@ mod tests {
                 ..Default::default()
             }
         };
-        let mut reservations = BTreeMap::from([(BASE, 4 * MIB)]);
+        let mut reservations = vec![(BASE, 4 * MIB)];
         // The first 1 MiB answered, then nothing.
         let mut asked = 0;
         let total = committed_private_with(&mut reservations, |at| {
@@ -1924,7 +2028,7 @@ mod tests {
         });
         assert_eq!(total, None, "a partial total is not given");
         assert_eq!(asked, 2);
-        assert!(reservations.contains_key(&BASE), "kept, to be walked again");
+        assert!(reservations.iter().any(|&(base, _)| base == BASE), "kept, to be walked again");
         // A region of no size is no answer either.
         let total = committed_private_with(&mut reservations, |at| Some(region(at, if at == BASE { MIB } else { 0 })));
         assert_eq!(total, None);
@@ -1940,7 +2044,7 @@ mod tests {
         // SAFETY: a fresh reservation of our own.
         let base = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
         assert_ne!(base, 0);
-        let mut reservations = BTreeMap::from([(base, SIZE)]);
+        let mut reservations = vec![(base, SIZE)];
         assert_eq!(walk(&mut reservations), 0, "reserved only");
         // Two separate committed ranges: 64 KiB at the start, 1 MiB at 2 MiB.
         for (at, len) in [(base, 64 << 10), (base + 2 * MIB, MIB)] {
@@ -1963,7 +2067,7 @@ mod tests {
         const BASE: usize = 0x11_0000_0000;
         const SIZE: usize = 4 * MIB;
         const SMALL: usize = 64 << 10;
-        let mut reservations = BTreeMap::from([(BASE, SIZE)]);
+        let mut reservations = vec![(BASE, SIZE)];
         // At the base, a committed 64 KiB allocation of its own base; after
         // it, another allocation's.
         let total = committed_private_with(&mut reservations, |at| {
@@ -1990,7 +2094,7 @@ mod tests {
         let base = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
         assert_ne!(base, 0);
         record_reservation(base, SIZE);
-        assert_eq!(walk(&mut BTreeMap::from([(base, SIZE)])), SIZE, "counted before the release");
+        assert_eq!(walk(&mut vec![(base, SIZE)]), SIZE, "counted before the release");
         assert_ne!(title_virtual_free(base as *mut c_void, 0, MEM_RELEASE), 0);
         assert!(!reservations().contains_key(&base), "forgotten at the release");
     }
@@ -2068,6 +2172,33 @@ mod tests {
         assert!(listed(true) && !listed(false));
     }
 
+    /// Repeated snapshots reuse both Vec allocations and reconcile changed
+    /// reservations without allocating a tree of per-entry nodes.
+    #[test]
+    fn title_memory_walk_reuses_snapshot_storage() {
+        let first = BTreeMap::from([
+            (0x7f_0000_0000, Reservation { size: MIB, id: 1 }),
+            (0x7f_0002_0000, Reservation { size: 2 * MIB, id: 2 }),
+        ]);
+        let mut walk = ReservationWalk::default();
+        walk.snapshot(&first);
+        let recorded_capacity = walk.recorded.capacity();
+        let walked_capacity = walk.walked.capacity();
+        assert_eq!(walk.walked, vec![(0x7f_0000_0000, MIB), (0x7f_0002_0000, 2 * MIB)]);
+
+        walk.snapshot(&first);
+        assert_eq!(walk.recorded.capacity(), recorded_capacity);
+        assert_eq!(walk.walked.capacity(), walked_capacity);
+
+        let next = BTreeMap::from([
+            (0x7f_0002_0000, Reservation { size: 3 * MIB, id: 3 }),
+            (0x7f_0004_0000, Reservation { size: 4 * MIB, id: 4 }),
+        ]);
+        walk.snapshot(&next);
+        assert_eq!(walk.recorded.len(), 2);
+        assert_eq!(walk.walked, vec![(0x7f_0002_0000, 3 * MIB), (0x7f_0004_0000, 4 * MIB)]);
+    }
+
     /// The walk of a copy forgets a reservation found released, but not a
     /// new one recorded at the same base meanwhile (another number).
     #[test]
@@ -2080,7 +2211,7 @@ mod tests {
         let first = reservations()[&base];
         // The walk's copy, and its finding: released.
         let recorded = [(base, first)];
-        let mut walked = BTreeMap::from([(base, SIZE)]);
+        let mut walked = vec![(base, SIZE)];
         let free = |at: usize| {
             Some(MEMORY_BASIC_INFORMATION {
                 BaseAddress: at as *mut c_void,
@@ -2127,11 +2258,80 @@ mod tests {
     /// `XMemAllocDefault` blocks count while they live.
     #[test]
     fn title_memory_counts_default_allocator_blocks() {
+        let _guard = heap_bytes_guard();
         let before = HEAP_BYTES.load(Ordering::Relaxed);
         let block = XMemAllocDefault(1000, 0);
         assert!(!block.is_null());
         assert!(HEAP_BYTES.load(Ordering::Relaxed) >= before + 1000);
         XMemFreeDefault(block, 0);
+        assert_eq!(HEAP_BYTES.load(Ordering::Relaxed), before);
+    }
+
+    /// A free that names no live block frees nothing: not an interior
+    /// pointer, not a foreign one, not a double free.
+    #[test]
+    fn a_free_that_names_no_live_block_frees_nothing() {
+        let _guard = heap_bytes_guard();
+        let before = HEAP_BYTES.load(Ordering::Relaxed);
+        let block = XMemAllocDefault(1000, 0);
+        assert!(!block.is_null());
+        let counted = HEAP_BYTES.load(Ordering::Relaxed);
+        assert!(counted >= before + 1000);
+        // Interior and foreign pointers free nothing (and read nothing).
+        XMemFreeDefault((block as *const u8).wrapping_add(8) as *mut _, 0);
+        XMemFreeDefault(0x1_0000usize as *mut _, 0);
+        assert_eq!(HEAP_BYTES.load(Ordering::Relaxed), counted);
+        // The real free counts the block out; a second one does not again.
+        XMemFreeDefault(block, 0);
+        let freed = HEAP_BYTES.load(Ordering::Relaxed);
+        XMemFreeDefault(block, 0);
+        assert_eq!(HEAP_BYTES.load(Ordering::Relaxed), freed);
+    }
+
+    /// A forged-but-plausible header changes nothing: the words below the
+    /// pointer are the title's to alter, so a free must still take the
+    /// layout recorded at allocation.
+    #[test]
+    fn a_forged_header_does_not_change_the_free() {
+        let _guard = heap_bytes_guard();
+        let before = HEAP_BYTES.load(Ordering::Relaxed);
+        let block = XMemAllocDefault(1000, 0);
+        assert!(!block.is_null());
+        // SAFETY: the header words sit in the block's own alignment
+        // padding, just below the pointer handed out.
+        unsafe {
+            (block as *mut u8)
+                .sub(HEADER)
+                .cast::<[usize; 2]>()
+                .write([2048, 32]);
+        }
+        XMemFreeDefault(block, 0);
+        assert_eq!(HEAP_BYTES.load(Ordering::Relaxed), before);
+    }
+
+    /// A registration whose reserve fails records nothing (and the caller
+    /// in `alloc_default` rolls the block back); a successful reserve
+    /// records the layout.
+    #[test]
+    fn a_failed_registry_reserve_records_nothing() {
+        let registry = Mutex::new(HashMap::new());
+        let layout = layout(1000, 0).expect("a plain block's layout");
+        let failed = register_block(&registry, 42, layout, |map| map.try_reserve(usize::MAX));
+        assert!(!failed, "an impossible reserve fails");
+        assert!(registry.lock().unwrap().is_empty(), "nothing is recorded on failure");
+        let recorded = register_block(&registry, 42, layout, |map| map.try_reserve(1));
+        assert!(recorded);
+        assert_eq!(registry.lock().unwrap().get(&42), Some(&layout));
+    }
+
+    /// When registration fails, the allocation comes back null and the
+    /// block is given back uncounted.
+    #[test]
+    fn an_allocation_whose_registration_fails_is_null_and_uncounted() {
+        let _guard = heap_bytes_guard();
+        let before = HEAP_BYTES.load(Ordering::Relaxed);
+        let block = alloc_default(1000, 0, |_, _| false);
+        assert!(block.is_null());
         assert_eq!(HEAP_BYTES.load(Ordering::Relaxed), before);
     }
 
@@ -2275,6 +2475,7 @@ mod tests {
 
     #[test]
     fn xmem_free_ignores_deadbeef_sentinel_without_faulting() {
+        let _guard = heap_bytes_guard();
         let sentinel = INVALID_FREE_SENTINEL as *mut c_void;
         assert!(is_sentinel_free_address(sentinel));
         assert!(!is_sentinel_free_address(std::ptr::null_mut()));

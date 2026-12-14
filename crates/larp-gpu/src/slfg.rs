@@ -278,7 +278,7 @@ fn load_and_init() -> Result<(), String> {
     if !path.is_file() {
         return Err(format!("no {INTERPOSER} in {}", dir.display()));
     }
-    if std::env::var("LARP_STREAMLINE_VERIFY").is_ok_and(|v| v.trim() == "0") {
+    if larp_core::switch::off("LARP_STREAMLINE_VERIFY") {
         tracing::warn!("Streamline: the interposer's signature is not checked (LARP_STREAMLINE_VERIFY=0)");
     } else {
         verify_signature(&path)?;
@@ -1190,19 +1190,44 @@ unsafe extern "C" fn present_error(error: *const i32) {
     once!(warn, hresult = format_args!("{:#x}", code as u32), "Streamline: DLSS Frame Generation: a present failed");
 }
 
+fn extra_generated(num_frames_actually_presented: u32) -> u32 {
+    num_frames_actually_presented.saturating_sub(1)
+}
+
+fn apply_after_present_state(fg_per: &AtomicU32, presented: Option<u32>) -> u32 {
+    let value = presented.map_or(1, |n| n.max(1));
+    fg_per.store(value, Relaxed);
+    extra_generated(value)
+}
+
+fn shown_per_frame_from(is_live: bool, fg_per: &AtomicU32) -> u32 {
+    if is_live { fg_per.load(Relaxed).max(1) } else { 1 }
+}
+
 /// After the present: what DLSS-G says it showed.
 pub(crate) fn after_present() {
     if !live() {
+        apply_after_present_state(&FG_PER, None);
         return;
     }
-    let Some(functions) = FUNCTIONS.get() else { return };
-    let Some(get_state) = functions.dlssg_get_state else { return };
+    let Some(functions) = FUNCTIONS.get() else {
+        apply_after_present_state(&FG_PER, None);
+        return;
+    };
+    let Some(get_state) = functions.dlssg_get_state else {
+        apply_after_present_state(&FG_PER, None);
+        return;
+    };
     let (on, generated, focused, last_size) = {
         let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(s) = guard.as_ref() else { return };
+        let Some(s) = guard.as_ref() else {
+            apply_after_present_state(&FG_PER, None);
+            return;
+        };
         (s.on, s.generated, s.focused, s.last_size)
     };
     if !on {
+        apply_after_present_state(&FG_PER, None);
         return;
     }
     let mut state = abi::DlssgState::default();
@@ -1210,11 +1235,13 @@ pub(crate) fn after_present() {
     // SAFETY: a structure to fill, no options.
     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
     if code != 0 {
+        apply_after_present_state(&FG_PER, None);
         return;
     }
     let shown = effective_shown_per_frame(state.num_frames_actually_presented, state.status, generated, focused);
-    FG_PER.store(shown, Relaxed);
+    let extra = apply_after_present_state(&FG_PER, Some(shown));
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
+    crate::overlay::perf::presented_more(u64::from(extra));
     let before = FG_STATUS.swap(state.status, Relaxed);
     if state.status != before {
         tracing::warn!(
@@ -1274,7 +1301,7 @@ pub(crate) fn resizing() {
 /// Frames shown for each of the title's, as DLSS-G last said (1: none
 /// generated).
 pub fn shown_per_frame() -> u32 {
-    if live() { FG_PER.load(Relaxed) } else { 1 }
+    shown_per_frame_from(live(), &FG_PER)
 }
 
 /// Frames shown for each of the title's as asked of DLSS-G (1: off): fallback
@@ -1465,5 +1492,30 @@ mod tests {
         s.stuck_tries = 2;
         assert_eq!(update_stuck_recovery(&mut s, 2, now), StuckAction::None);
         assert_eq!((s.stuck_presents, s.stuck_tries), (0, 0));
+    }
+
+    #[test]
+    fn extra_generated_counts_only_frames_beyond_title_present() {
+        assert_eq!(extra_generated(0), 0);
+        assert_eq!(extra_generated(1), 0);
+        assert_eq!(extra_generated(2), 1);
+        assert_eq!(extra_generated(3), 2);
+        assert_eq!(extra_generated(4), 3);
+        assert_eq!(shown_per_frame(), 1);
+    }
+
+    #[test]
+    fn shown_per_frame_resets_after_failed_after_present_query() {
+        let fg_per = AtomicU32::new(1);
+        assert_eq!(shown_per_frame_from(true, &fg_per), 1);
+
+        assert_eq!(apply_after_present_state(&fg_per, Some(3)), 2);
+        assert_eq!(fg_per.load(Relaxed), 3);
+        assert_eq!(shown_per_frame_from(true, &fg_per), 3);
+        assert_eq!(shown_per_frame_from(false, &fg_per), 1);
+
+        assert_eq!(apply_after_present_state(&fg_per, None), 0);
+        assert_eq!(fg_per.load(Relaxed), 1);
+        assert_eq!(shown_per_frame_from(true, &fg_per), 1);
     }
 }

@@ -254,8 +254,16 @@ pub fn run(
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
     #[cfg(feature = "diagnostics")]
     diagnostics();
+    let image_size = image.info().size_of_image as usize;
+    // SAFETY: the mapped title image is writable before any title thread runs.
+    unsafe { crate::gi_ultra::install(image.base(), image_size) };
+    crate::hair::install(image.base(), image_size);
+    // Must check before `subrender::recording_threads` modifies `sub_1455CC030`.
+    crate::subrender_order::check(image.base());
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
+    // SAFETY: the mapped title image is live and no title thread runs yet.
+    unsafe { crate::subrender_order::install(image.base()) };
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
@@ -264,6 +272,9 @@ pub fn run(
     crate::hooks::spatial_audio_init(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
+    if crate::hooks::record_set_guard_enabled(std::env::var_os("LARP_RECORD_SET_GUARD").as_deref()) {
+        crate::hooks::record_set_guard(&hash, image.base(), image.info().size_of_image as usize);
+    }
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -306,6 +317,10 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // Patch `clzero` zeroing loops ahead-of-time on CPUs without `clzero` (Intel; no-op on AMD).
+    // Placed after all hooks whose checks read original bytes, before title threads start.
+    // SAFETY: `image` is mapped and no title thread runs yet.
+    unsafe { larp_loader::zeroloops::patch_image(&image) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -476,6 +491,12 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     use larp_hle::dlss;
     const DLL: &str = "amd_fidelityfx_loader_xbox";
     let mode = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
+    // The title's own upscaler is in use with the upscaler off and while
+    // the settings pick it at a frame reset, so its sizes are hooked
+    // whatever is asked at the start.
+    if let Some(mode) = mode {
+        crate::hooks::own_upscaler_sizes(image.base(), &mode);
+    }
     if !dlss::wanted() {
         if let Some(mode) = mode {
             crate::hooks::upscaler_mode_pick_only(image.base(), &mode);
@@ -1007,7 +1028,7 @@ impl Drop for QuietTitleWatchdog {
 }
 
 fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) -> Option<QuietTitleWatchdog> {
-    if !std::env::var("LARP_TITLE_WATCHDOG").is_ok_and(|v| v.trim() == "0") {
+    if !larp_core::switch::off("LARP_TITLE_WATCHDOG") {
         return None;
     }
     let Some(flag) = larp_loader::watchdog_quit_flag(base, hash) else {

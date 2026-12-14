@@ -288,7 +288,7 @@ mod host {
 
     /// Reads [`SWITCH`] once: on unless it says off.
     pub(in super::super) fn configure() {
-        let on = std::env::var_os(SWITCH).is_none() || larp_core::switch::on(SWITCH);
+        let on = larp_core::switch::default_on(SWITCH);
         ON.store(on, Relaxed);
     }
 

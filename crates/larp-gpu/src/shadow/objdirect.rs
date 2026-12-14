@@ -18,7 +18,7 @@
 //! after the close.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use super::{OWNED_SENDS, Shadow};
 
@@ -65,6 +65,44 @@ pub(super) fn taken(shadow: &Shadow, number: u64) {
     }
 }
 
+/// Acquires `obj_lock` while checking `check` under `sends`, without ever
+/// blocking on `obj_lock` while holding `sends`. On contention (`WouldBlock`),
+/// releases `sends`, waits for the in-flight writer to finish `obj_lock`, and
+/// retries the check with fresh submission marks.
+fn acquire_direct_lock<'a, S, T>(
+    sends: &Mutex<S>,
+    obj_lock: &'a Mutex<()>,
+    mut check: impl FnMut() -> Option<T>,
+    mut on_acquired: impl FnMut(T),
+    mut on_contended: impl FnMut(),
+) -> Option<MutexGuard<'a, ()>> {
+    loop {
+        let sends_guard = sends.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(token) = check() else {
+            drop(sends_guard);
+            return None;
+        };
+        match obj_lock.try_lock() {
+            Ok(guard) => {
+                on_acquired(token);
+                drop(sends_guard);
+                return Some(guard);
+            }
+            Err(TryLockError::Poisoned(e)) => {
+                on_acquired(token);
+                drop(sends_guard);
+                return Some(e.into_inner());
+            }
+            Err(TryLockError::WouldBlock) => {
+                drop(sends_guard);
+                on_contended();
+                // Wait for the current WC writer to finish before retrying.
+                drop(obj_lock.lock().unwrap_or_else(|e| e.into_inner()));
+            }
+        }
+    }
+}
+
 /// The close of a write lock on the buffer object whose copy `shadow` is in
 /// card memory the CPU maps. If no queued upload of the copy is still to run
 /// and no submission in flight is the first to see its newest write in place
@@ -75,19 +113,25 @@ pub(super) fn taken(shadow: &Shadow, number: u64) {
 pub(super) fn written(shadow: &Arc<Shadow>) -> bool {
     let (Some(d), Some(object)) = (&shadow.object_direct, &shadow.uploaded) else { return false };
     let len = shadow.len as usize;
-    let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-    let (finished, cut) = (crate::host::finished(), crate::heapfeed::direct_cut());
-    if !crate::heapfeed::direct_may_write(d.marks[0].load(Relaxed), d.marks[1].load(Relaxed), finished, cut) {
-        drop(sends);
+    let Some(writing) = acquire_direct_lock(
+        &OWNED_SENDS,
+        &d.lock,
+        || {
+            let (finished, cut) = (crate::host::finished(), crate::heapfeed::direct_cut());
+            crate::heapfeed::direct_may_write(d.marks[0].load(Relaxed), d.marks[1].load(Relaxed), finished, cut)
+                .then_some(cut)
+        },
+        |cut| {
+            d.marks[1].fetch_max(cut + 1, Relaxed);
+            #[cfg(feature = "diagnostics")]
+            check::written(shadow);
+        },
+        || {},
+    ) else {
         COUNTS[2].fetch_add(1, Relaxed);
         COUNTS[3].fetch_add(len as u64, Relaxed);
         return false;
-    }
-    d.marks[1].fetch_max(cut + 1, Relaxed);
-    #[cfg(feature = "diagnostics")]
-    check::written(shadow);
-    let writing = d.lock.lock().unwrap_or_else(|e| e.into_inner());
-    drop(sends);
+    };
     // SAFETY: the copy is mapped whole at `map`, `len` bytes at least;
     // written only under `lock`.
     let into = unsafe { std::slice::from_raw_parts_mut(d.map as *mut u8, len) };
@@ -109,7 +153,12 @@ pub(super) fn written(shadow: &Arc<Shadow>) -> bool {
         }
         crate::bufobj::sent(object, crate::bufobj::Sent::Close, into);
     }
-    // (Drains the write-combining buffers before the lock goes.)
+    // Drain the write-combining buffers before the lock goes.
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `_mm_sfence` is guaranteed on x86_64 and flushes WC stores.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     drop(writing);
     COUNTS[0].fetch_add(1, Relaxed);
@@ -221,4 +270,48 @@ pub(crate) fn line(frames: f64) {
         c[3] as f64 / 1e6 / frames,
         100.0 * c[0] as f64 / all as f64,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex, mpsc};
+
+    use super::acquire_direct_lock;
+
+    #[test]
+    fn acquire_direct_lock_drops_sends_before_waiting_on_contended_object() {
+        let sends = Arc::new(Mutex::new(()));
+        let obj_lock = Arc::new(Mutex::new(()));
+        let (contended_tx, contended_rx) = mpsc::channel();
+        let (holder_ready_tx, holder_ready_rx) = mpsc::channel();
+
+        let s = Arc::clone(&sends);
+        let o = Arc::clone(&obj_lock);
+        let holder = std::thread::spawn(move || {
+            let guard = o.lock().unwrap();
+            holder_ready_tx.send(()).unwrap();
+            // Wait until the contender hits `WouldBlock` and releases `sends`.
+            contended_rx.recv().unwrap();
+            // Proves `sends` is NOT held while the contender waits on `obj_lock`.
+            let _sends_guard = s.lock().unwrap();
+            drop(_sends_guard);
+            drop(guard);
+        });
+
+        holder_ready_rx.recv().unwrap();
+        let mut acquired_token = 0u64;
+        let guard = acquire_direct_lock(
+            &sends,
+            &obj_lock,
+            || Some(42u64),
+            |tok| acquired_token = tok,
+            || {
+                let _ = contended_tx.send(());
+            },
+        );
+        assert!(guard.is_some());
+        assert_eq!(acquired_token, 42);
+        drop(guard);
+        holder.join().unwrap();
+    }
 }

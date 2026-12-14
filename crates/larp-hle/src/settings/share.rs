@@ -505,14 +505,29 @@ fn strip_verbatim(text: &str) -> String {
 }
 
 /// `text` in at most `width` columns, its end kept (`...` before it).
-fn shorten_tail(text: &str, width: usize) -> String {
-    let n = text.chars().count();
-    if n <= width {
+/// Columns as the panel counts them: a CJK character takes two, so a path
+/// under a Chinese or Japanese user name still fits its line.
+pub(super) fn shorten_tail(text: &str, width: usize) -> String {
+    use larp_core::i18n::{char_width, display_width};
+    if display_width(text) <= width {
         return text.to_owned();
     }
-    let keep = width.saturating_sub(3);
-    let tail: String = text.chars().skip(n - keep).collect();
-    format!("...{tail}")
+    let mut keep = width.saturating_sub(3);
+    let mut tail: Vec<char> = text
+        .chars()
+        .rev()
+        .take_while(|&ch| {
+            let cw = char_width(ch);
+            if cw > keep {
+                return false;
+            }
+            keep -= cw;
+            true
+        })
+        .collect();
+    tail.reverse();
+    let tail: String = tail.into_iter().collect();
+    format!("{}{tail}", &"..."[..width.min(3)])
 }
 
 /// Where the export is written: beside `settings.ini`.

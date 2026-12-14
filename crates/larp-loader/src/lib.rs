@@ -23,6 +23,7 @@
 
 mod console_insn;
 mod crash;
+mod crash_dump;
 mod detour;
 mod hooks;
 pub mod prepare;
@@ -40,6 +41,7 @@ mod tls;
 mod tls_watch;
 pub mod vehicle_notch;
 mod windows;
+pub mod zeroloops;
 
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,

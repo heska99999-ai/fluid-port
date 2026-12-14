@@ -62,12 +62,54 @@ pub fn mnk_enabled() -> bool {
     MNK_LIVE_ENABLED.load(Ordering::Relaxed)
 }
 
-static RAW_DX: AtomicI32 = AtomicI32::new(0);
-static RAW_DY: AtomicI32 = AtomicI32::new(0);
+/// Raw mouse motion pending one poll: dx in the low half, dy in the high
+/// half, one word so a packet's axes are added and taken together -- a
+/// poll between the two updates cannot split one diagonal packet across
+/// two samples (#5954). Same one-word pattern as `MOUSE_BUTTONS` below.
+static RAW_MOTION: AtomicU64 = AtomicU64::new(0);
+
+/// Packs one packet's axes: dx low, dy high (two's complement each).
+fn pack_motion(dx: i32, dy: i32) -> u64 {
+    (u64::from(dy as u32) << 32) | u64::from(dx as u32)
+}
+
+fn unpack_motion(v: u64) -> (i32, i32) {
+    (v as u32 as i32, (v >> 32) as u32 as i32)
+}
+
+/// Adds one raw packet's axes to the pending motion. The CAS loop
+/// recomputes both lanes per retry, so a carry out of the low half can
+/// never leak into dy, as a plain packed `fetch_add` could.
+fn add_raw_motion(dx: i32, dy: i32) {
+    loop {
+        let cur = RAW_MOTION.load(Ordering::Relaxed);
+        let (x, y) = unpack_motion(cur);
+        let next = pack_motion(x.wrapping_add(dx), y.wrapping_add(dy));
+        if RAW_MOTION
+            .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            break;
+        }
+    }
+}
+
+/// Takes the pending motion, both axes in one swap.
+fn take_raw_motion() -> (i32, i32) {
+    unpack_motion(RAW_MOTION.swap(0, Ordering::Relaxed))
+}
+
+/// The pending motion, without taking it.
+#[cfg(test)]
+fn pending_motion() -> (i32, i32) {
+    unpack_motion(RAW_MOTION.load(Ordering::Relaxed))
+}
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
 static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static RAW_INPUT_HWND: Mutex<usize> = Mutex::new(0);
+#[cfg(any(windows, test))]
+static RAW_THREAD_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CAPTURE_HWND: AtomicUsize = AtomicUsize::new(0);
 #[cfg(windows)]
 static CAPTURE_STATE_LOCK: Mutex<()> = Mutex::new(());
@@ -142,6 +184,19 @@ impl AutoCenterMode {
 static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as u8);
 /// `keyboard_driving` / `LARP_KEYBOARD_DRIVING` (off by default; `crate::vehicle`).
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
+/// `smooth_steering` / `LARP_SMOOTH_STEERING` (off by default): progressive
+/// exponential steering ramp on `left_x` while driving (`Seat::Driver`),
+/// lifted past the title's stick dead zone (`DRAG_DEAD_ZONE`).
+/// Stores `0` when disabled, or `f32::to_bits(ramp_ms)` when enabled.
+static SMOOTH_STEERING_MS_BITS: AtomicU32 = AtomicU32::new(0);
+const DEFAULT_STEERING_RAMP_MS: f32 = 120.0;
+const MIN_STEERING_RAMP_MS: f32 = 30.0;
+const MAX_STEERING_RAMP_MS: f32 = 500.0;
+/// Faster release factor relative to attack tau so releasing A/D centers crisply.
+const STEER_RELEASE_SCALE: f32 = 0.55;
+const STEER_REST: f32 = 0.01;
+const STEER_GAP_RESET_US: u64 = 250_000;
+const STEER_FIRST_TICK_S: f32 = 1.0 / 60.0;
 /// The capture was let go because the world map opened; taken back when it closes.
 static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
 /// Capture handoff across the F10 settings menu open/close lifecycle (matching
@@ -998,19 +1053,18 @@ fn store() -> &'static Mutex<LiveStore> {
             .and_then(|s| s.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.05)
             .unwrap_or(1.0);
-        let mut invert_y = std::env::var("LARP_MOUSE_INVERT_Y")
-            .or_else(|_| std::env::var("DARNER_MOUSE_INVERT_Y"))
-            .is_ok_and(|v| v.trim() == "1");
-        let mut wheel_inv = std::env::var("LARP_WHEEL_SCROLL_INVERT")
-            .or_else(|_| std::env::var("DARNER_WHEEL_SCROLL_INVERT"))
-            .is_ok_and(|v| v.trim() == "1");
+        let mut invert_y = larp_core::switch::get("LARP_MOUSE_INVERT_Y")
+            .or_else(|| larp_core::switch::get("DARNER_MOUSE_INVERT_Y"))
+            .unwrap_or(false);
+        let mut wheel_inv = larp_core::switch::get("LARP_WHEEL_SCROLL_INVERT")
+            .or_else(|| larp_core::switch::get("DARNER_WHEEL_SCROLL_INVERT"))
+            .unwrap_or(false);
         let mut auto_center = std::env::var("LARP_VEHICLE_AUTO_CENTER")
             .or_else(|_| std::env::var("DARNER_VEHICLE_AUTO_CENTER"))
             .ok()
             .and_then(|v| AutoCenterMode::parse(&v))
             .unwrap_or(AutoCenterMode::On);
-        let mut keyboard_driving =
-            std::env::var("LARP_KEYBOARD_DRIVING").is_ok_and(|v| v.trim() == "1");
+        let mut keyboard_driving = larp_core::switch::on("LARP_KEYBOARD_DRIVING");
         let mut enabled = controls_mode() != ControlsMode::Pad;
 
         let mut custom: HashMap<String, String> = HashMap::new();
@@ -1122,11 +1176,24 @@ fn store() -> &'static Mutex<LiveStore> {
             .or_else(|| env_f32("LARP_STICK_DRAG_RANGE"))
             .unwrap_or(DEFAULT_DRAG_RANGE)
             .clamp(50.0, 5000.0);
+        let smooth_steering_ms = custom
+            .get("smooth_steering")
+            .and_then(|v| parse_smooth_steering_ms(v))
+            .or_else(|| {
+                if custom.contains_key("smooth_steering") {
+                    None
+                } else {
+                    std::env::var("LARP_SMOOTH_STEERING")
+                        .ok()
+                        .and_then(|v| parse_smooth_steering_ms(&v))
+                }
+            });
         FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
         DRAG_RANGE_BITS.store(drag_range.to_bits(), Ordering::Relaxed);
         LMB_MELEE.store(lmb_melee, Ordering::Relaxed);
         ADS_SENS_BITS.store(ads_sens.to_bits(), Ordering::Relaxed);
         WALK_SCALE_BITS.store(walk_scale.to_bits(), Ordering::Relaxed);
+        set_smooth_steering_ms(smooth_steering_ms);
 
         let profile = infer_profile(&custom);
         // A profile file from before a preset gained keys: take the new ones
@@ -1148,12 +1215,13 @@ fn store() -> &'static Mutex<LiveStore> {
             custom = filled;
         }
         let bindings = Arc::new(build_bindings(&custom));
-        if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() {
+        if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() || smooth_steering_ms.is_some() {
             tracing::info!(
                 lmb_melee,
                 ads_sensitivity = ads_sens,
                 walk_keys = ?bindings.walk_vks.iter().map(|&vk| vk_name(vk)).collect::<Vec<_>>(),
                 walk_scale,
+                smooth_steering_ms,
                 "mouse & keyboard extras on"
             );
         }
@@ -1564,6 +1632,16 @@ impl Profile {
     }
 }
 
+pub(crate) fn default_hint_text(profile: Profile, key: &str) -> Option<String> {
+    let meta = CONTROLS.iter().find(|m| m.key == key)?;
+    let preset = profile
+        .preset()
+        .iter()
+        .find(|(k, _)| *k == key)
+        .and_then(|&(_, v)| clean_binding(v));
+    Some(preset.unwrap_or_else(|| meta.default_text.to_owned()))
+}
+
 /// The Classic PC layout, mapped onto the title's Default pad scheme.
 ///
 /// `controls.ini` names follow the pad buttons (`sprint` is Xbox A, ...).
@@ -1895,14 +1973,15 @@ pub fn mouse_captured() -> bool {
 }
 
 pub(super) fn discard_motion() {
-    RAW_DX.store(0, Ordering::Relaxed);
-    RAW_DY.store(0, Ordering::Relaxed);
+    RAW_MOTION.store(0, Ordering::Relaxed);
     WHEEL_ACCUM.store(0, Ordering::Relaxed);
     // F10 / other blocked input stops calling `mnk_pad`, which is what
     // otherwise clears this. Leave it set and the F10 Controls row (and
     // `[` / `]` adjustment) would read the ADS-scaled sensitivity.
     ARMED_AIMING.store(false, Ordering::Relaxed);
+    *STEER.lock().unwrap_or_else(|e| e.into_inner()) = SteerState::default();
     crate::mousehook::clear_motion();
+    clear_radial_wheel();
     let mut f = LOOK_FILTER.lock().unwrap_or_else(|e| e.into_inner());
     f.vx = 0.0;
     f.vy = 0.0;
@@ -2248,6 +2327,335 @@ fn os_raw_mouse_delta(lparam: isize) -> Option<(i32, i32)> {
 }
 
 #[cfg(windows)]
+fn record_raw_mouse_delta(dx: i32, dy: i32) {
+    // Relative motion
+    add_raw_motion(dx, dy);
+    if dx != 0 || dy != 0 {
+        crate::vehicle::note_mouse_motion();
+    }
+    // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
+    if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
+        crate::mousehook::add_motion(dx, dy);
+    }
+}
+
+/// Parses `LARP_MOUSE_RAW_THREAD`: enabled by default; `0`, `off`, `false`, or
+/// `no` disables the dedicated `HWND_MESSAGE` raw-input thread and keeps the
+/// game-window `WM_INPUT` path.
+#[cfg(any(windows, test))]
+fn parse_raw_thread_enabled(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+#[cfg(windows)]
+fn raw_thread_enabled() -> bool {
+    parse_raw_thread_enabled(std::env::var("LARP_MOUSE_RAW_THREAD").ok().as_deref())
+}
+
+#[cfg(windows)]
+fn raw_thread_active() -> bool {
+    RAW_THREAD_ACTIVE.load(Ordering::Acquire)
+}
+
+#[cfg(windows)]
+const RAW_OWNER_TIMER: usize = 1;
+#[cfg(windows)]
+const RAW_OWNER_CHECK_MS: u32 = 1000;
+
+/// Where the process's mouse raw input (generic desktop page 1, usage 2) goes,
+/// relative to the raw-input thread's window.
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+enum MouseOwner {
+    Ours,
+    /// Another window (its handle; 0: no target, the input follows the focus).
+    Other(usize),
+    /// No registration for the mouse at all.
+    Unregistered,
+}
+
+#[cfg(windows)]
+fn mouse_owner(
+    devices: &[windows_sys::Win32::UI::Input::RAWINPUTDEVICE],
+    ours: windows_sys::Win32::Foundation::HWND,
+) -> MouseOwner {
+    match devices
+        .iter()
+        .find(|d| d.usUsagePage == 0x01 && d.usUsage == 0x02)
+    {
+        Some(d) if d.hwndTarget == ours => MouseOwner::Ours,
+        Some(d) => MouseOwner::Other(d.hwndTarget as usize),
+        None => MouseOwner::Unregistered,
+    }
+}
+
+/// The process's raw-input registrations (`None`: could not be read).
+#[cfg(windows)]
+fn registered_raw_devices() -> Option<Vec<windows_sys::Win32::UI::Input::RAWINPUTDEVICE>> {
+    use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+    use windows_sys::Win32::UI::Input::{GetRegisteredRawInputDevices, RAWINPUTDEVICE};
+    let mut list = vec![RAWINPUTDEVICE::default(); 8];
+    for _ in 0..3 {
+        let mut count = list.len() as u32;
+        // SAFETY: `list` has room for `count` entries of the size given.
+        let got = unsafe {
+            GetRegisteredRawInputDevices(
+                list.as_mut_ptr(),
+                &mut count,
+                size_of::<RAWINPUTDEVICE>() as u32,
+            )
+        };
+        if got != u32::MAX {
+            list.truncate(got as usize);
+            return Some(list);
+        }
+        let short =
+            std::io::Error::last_os_error().raw_os_error() == Some(ERROR_INSUFFICIENT_BUFFER as i32);
+        if !short || count as usize <= list.len() {
+            return None;
+        }
+        list.resize(count as usize, RAWINPUTDEVICE::default());
+    }
+    None
+}
+
+#[cfg(windows)]
+fn window_class(hwnd: usize) -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    let mut buf = [0u16; 128];
+    // SAFETY: a plain query into a local buffer; a stale handle just fails (0).
+    let n = unsafe {
+        GetClassNameW(
+            hwnd as windows_sys::Win32::Foundation::HWND,
+            buf.as_mut_ptr(),
+            buf.len() as i32,
+        )
+    };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// Windows keeps one raw mouse target per process. Only stop the thread
+/// after a successful query confirms the registration changed. The game
+/// window can then take over without a registration fight on every timer.
+#[cfg(windows)]
+fn raw_mouse_still_ours(ours: windows_sys::Win32::Foundation::HWND) -> bool {
+    let Some(devices) = registered_raw_devices() else {
+        return true;
+    };
+    match mouse_owner(&devices, ours) {
+        MouseOwner::Ours => return true,
+        MouseOwner::Other(0) => tracing::warn!(
+            "mouse: another component took the raw mouse input (registered without a target window); dedicated raw-input thread stopping, falling back to game window pump"
+        ),
+        MouseOwner::Other(hwnd) => tracing::warn!(
+            target_window = format_args!("{hwnd:#x}"),
+            class = %window_class(hwnd),
+            "mouse: another component took the raw mouse input; dedicated raw-input thread stopping, falling back to game window pump"
+        ),
+        MouseOwner::Unregistered => tracing::warn!(
+            "mouse: raw mouse input was unregistered by another component; dedicated raw-input thread stopping, falling back to game window pump"
+        ),
+    }
+    false
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn raw_wndproc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_INPUT};
+    if msg == WM_INPUT
+        && CAPTURED.load(Ordering::Acquire)
+        && let Some((dx, dy)) = os_raw_mouse_delta(lparam)
+    {
+        record_raw_mouse_delta(dx, dy);
+    }
+    // SAFETY: Win32 requires DefWindowProcW on WM_INPUT so the system frees the input buffer.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Spawns a dedicated `HWND_MESSAGE` thread receiving mouse `WM_INPUT` via
+/// `RIDEV_INPUTSINK` so raw mouse reports accumulate in real time (1000 Hz+)
+/// instead of being batched behind the title's once-per-frame `PeekMessageA`
+/// pump. Automatically falls back to the existing game-window `WM_INPUT` path
+/// when disabled (`LARP_MOUSE_RAW_THREAD=0`), if setup fails, or if another
+/// component later takes over process-wide raw mouse registration.
+#[cfg(windows)]
+pub(crate) fn start_raw_input_thread() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    #[cfg(test)]
+    if MOCK_OS.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return;
+    }
+    STARTED.get_or_init(|| {
+        if !raw_thread_enabled() {
+            tracing::info!(
+                "mouse: dedicated raw-input thread disabled (LARP_MOUSE_RAW_THREAD=0); using game window pump"
+            );
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let spawned = std::thread::Builder::new()
+            .name("larp-raw-mouse".into())
+            .spawn(move || {
+                use windows_sys::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS;
+                use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                };
+                use windows_sys::Win32::UI::Input::{
+                    RAWINPUTDEVICE, RIDEV_INPUTSINK, RegisterRawInputDevices,
+                };
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE,
+                    KillTimer, MSG, RegisterClassExW, SetTimer, WM_TIMER, WNDCLASSEXW,
+                };
+                // SAFETY: raising this lightweight I/O thread avoids mouse jitter under heavy CPU load.
+                unsafe {
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                }
+                let class_name: Vec<u16> = "LarpRawMouseInput\0".encode_utf16().collect();
+                // SAFETY: null requests the current executable's HMODULE.
+                let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
+                let wc = WNDCLASSEXW {
+                    cbSize: size_of::<WNDCLASSEXW>() as u32,
+                    style: 0,
+                    lpfnWndProc: Some(raw_wndproc),
+                    cbClsExtra: 0,
+                    cbWndExtra: 0,
+                    hInstance: hinstance,
+                    hIcon: std::ptr::null_mut(),
+                    hCursor: std::ptr::null_mut(),
+                    hbrBackground: std::ptr::null_mut(),
+                    lpszMenuName: std::ptr::null(),
+                    lpszClassName: class_name.as_ptr(),
+                    hIconSm: std::ptr::null_mut(),
+                };
+                // SAFETY: valid WNDCLASSEXW with static wndproc and NUL-terminated class name.
+                if unsafe { RegisterClassExW(&wc) } == 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() != Some(ERROR_CLASS_ALREADY_EXISTS as i32) {
+                        let _ = tx.send(Err(format!("RegisterClassExW failed: {err}")));
+                        return;
+                    }
+                }
+                // SAFETY: creates a hidden message-only window owned by this thread.
+                let hwnd = unsafe {
+                    CreateWindowExW(
+                        0,
+                        class_name.as_ptr(),
+                        std::ptr::null(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        HWND_MESSAGE,
+                        std::ptr::null_mut(),
+                        hinstance,
+                        std::ptr::null(),
+                    )
+                };
+                if hwnd.is_null() {
+                    let err = std::io::Error::last_os_error();
+                    let _ = tx.send(Err(format!("CreateWindowExW(HWND_MESSAGE) failed: {err}")));
+                    return;
+                }
+                // SAFETY: the timer posts WM_TIMER to this thread's own window.
+                if unsafe { SetTimer(hwnd, RAW_OWNER_TIMER, RAW_OWNER_CHECK_MS, None) } == 0 {
+                    let err = std::io::Error::last_os_error();
+                    // SAFETY: the window belongs to this thread.
+                    unsafe { DestroyWindow(hwnd) };
+                    let _ = tx.send(Err(format!("SetTimer failed: {err}")));
+                    return;
+                }
+                let rid = RAWINPUTDEVICE {
+                    usUsagePage: 0x01,
+                    usUsage: 0x02,
+                    dwFlags: RIDEV_INPUTSINK,
+                    hwndTarget: hwnd,
+                };
+                // SAFETY: registers mouse raw input for this thread's message-only window.
+                if unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) }
+                    == 0
+                {
+                    let err = std::io::Error::last_os_error();
+                    // SAFETY: this thread owns the timer and window.
+                    unsafe {
+                        KillTimer(hwnd, RAW_OWNER_TIMER);
+                        DestroyWindow(hwnd);
+                    }
+                    let _ = tx.send(Err(format!("RegisterRawInputDevices failed: {err}")));
+                    return;
+                }
+                RAW_THREAD_ACTIVE.store(true, Ordering::Release);
+                let _ = tx.send(Ok(()));
+                let mut msg: MSG = unsafe { std::mem::zeroed() };
+                // SAFETY: blocking message loop dedicated solely to our hidden raw-input window.
+                while unsafe { GetMessageW(&mut msg, hwnd, 0, 0) } > 0 {
+                    if msg.message == WM_TIMER && msg.wParam == RAW_OWNER_TIMER {
+                        if !raw_mouse_still_ours(hwnd) {
+                            break;
+                        }
+                        continue;
+                    }
+                    unsafe { DispatchMessageW(&msg) };
+                }
+                // Atomically hand raw-input registration back to the game window path
+                // so the next window message (triggered immediately if captured) re-registers.
+                {
+                    let mut guard = RAW_INPUT_HWND.lock().unwrap_or_else(|e| e.into_inner());
+                    RAW_THREAD_ACTIVE.store(false, Ordering::Release);
+                    *guard = 0;
+                }
+                let cap = CAPTURE_HWND.load(Ordering::Acquire);
+                if cap != 0 {
+                    os_post_cursor_sync(cap);
+                }
+                // SAFETY: our own timer and window, on the thread that made them.
+                unsafe {
+                    KillTimer(hwnd, RAW_OWNER_TIMER);
+                    DestroyWindow(hwnd);
+                }
+            });
+        match spawned {
+            Ok(_) => match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                Ok(Ok(())) => {
+                    tracing::info!(
+                        "mouse: dedicated raw-input thread active (HWND_MESSAGE + RIDEV_INPUTSINK)"
+                    );
+                }
+                Ok(Err(why)) => {
+                    tracing::warn!(
+                        why,
+                        "mouse: dedicated raw-input thread unavailable; falling back to game window pump"
+                    );
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        "mouse: dedicated raw-input thread timed out starting; falling back to game window pump"
+                    );
+                }
+            },
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "mouse: could not spawn raw-input thread; falling back to game window pump"
+                );
+            }
+        }
+    });
+}
+
+#[cfg(windows)]
 pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
     let _ = register_raw_mouse_if_unset(hwnd as usize);
 }
@@ -2268,6 +2676,7 @@ fn register_raw_mouse_inner(hwnd: usize, force_retarget: bool) -> bool {
         return false;
     }
     let _ = load_config();
+    start_raw_input_thread();
     let raw_hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
     let outcome = {
         let mut guard = RAW_INPUT_HWND.lock().unwrap_or_else(|e| e.into_inner());
@@ -2277,6 +2686,13 @@ fn register_raw_mouse_inner(hwnd: usize, force_retarget: bool) -> bool {
         }
         if !needs_raw_input_registration(current, hwnd, force_retarget) {
             return false;
+        }
+        if raw_thread_active() {
+            // The dedicated HWND_MESSAGE thread owns process-wide mouse Raw Input;
+            // track the focused game/presenter HWND without re-registering and
+            // stealing raw input away from the background raw-input thread.
+            *guard = hwnd;
+            return true;
         }
         if os_register_raw_mouse(raw_hwnd) {
             *guard = hwnd;
@@ -2770,20 +3186,11 @@ pub fn handle_window_message(
             false
         }
         wm::WM_INPUT => {
-            if !owns_capture(target) {
+            if raw_thread_active() || !owns_capture(target) {
                 return false;
             }
             if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
-                // Relative motion
-                RAW_DX.fetch_add(dx, Ordering::Relaxed);
-                RAW_DY.fetch_add(dy, Ordering::Relaxed);
-                if dx != 0 || dy != 0 {
-                    crate::vehicle::note_mouse_motion();
-                }
-                // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
-                if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
-                    crate::mousehook::add_motion(dx, dy);
-                }
+                record_raw_mouse_delta(dx, dy);
             }
             false
         }
@@ -3048,6 +3455,234 @@ fn advance_drag(slot: &mut Option<(f32, f32)>, held: bool, dx: f32, dy: f32, ran
     Some(drag_output(pos))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct SteerState {
+    raw: f32,
+    last_us: u64,
+}
+
+static STEER: Mutex<SteerState> = Mutex::new(SteerState { raw: 0.0, last_us: 0 });
+
+/// Parses `smooth_steering` / `LARP_SMOOTH_STEERING`:
+/// blank values explicitly disable (`None`), switch words (`0`/`off`/`false`/`no` -> `None`;
+/// `1`/`on`/`true`/`yes` -> default `120 ms`), and any other finite number `> 0.0` clamps to
+/// `30..=500 ms`. Quoted values are not unquoted.
+fn parse_smooth_steering_ms(raw: &str) -> Option<f32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => None,
+        "1" | "on" | "true" | "yes" => Some(DEFAULT_STEERING_RAMP_MS),
+        _ => trimmed
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.clamp(MIN_STEERING_RAMP_MS, MAX_STEERING_RAMP_MS)),
+    }
+}
+
+fn smooth_steering_ms() -> Option<f32> {
+    match SMOOTH_STEERING_MS_BITS.load(Ordering::Acquire) {
+        0 => None,
+        bits => Some(f32::from_bits(bits)),
+    }
+}
+
+fn set_smooth_steering_ms(ms: Option<f32>) {
+    let mut s = STEER.lock().unwrap_or_else(|e| e.into_inner());
+    SMOOTH_STEERING_MS_BITS.store(ms.map_or(0, f32::to_bits), Ordering::Release);
+    if ms.is_none() {
+        *s = SteerState::default();
+    }
+}
+
+fn poll_smooth_steering_with_hook(
+    left_x: f32,
+    now_us: impl FnOnce() -> u64,
+    driving: bool,
+    wheel_open: bool,
+    map_open: bool,
+    left_drag_active: bool,
+    after_outer_read: impl FnOnce(),
+) -> f32 {
+    if smooth_steering_ms().is_none() {
+        return left_x;
+    }
+    after_outer_read();
+    let mut s = STEER.lock().unwrap_or_else(|e| e.into_inner());
+    // Re-check under STEER so a concurrent disable cannot be repopulated by an in-flight poll.
+    let Some(ramp_ms) = smooth_steering_ms() else {
+        *s = SteerState::default();
+        return left_x;
+    };
+    apply_smooth_steering_gate(&mut s, left_x, now_us(), ramp_ms, driving, wheel_open, map_open, left_drag_active)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_smooth_steering_gate(
+    state: &mut SteerState,
+    left_x: f32,
+    now_us: u64,
+    ramp_ms: f32,
+    driving: bool,
+    wheel_open: bool,
+    map_open: bool,
+    left_drag_active: bool,
+) -> f32 {
+    if driving && !wheel_open && !map_open && !left_drag_active {
+        step_smooth_steering(state, left_x, now_us, ramp_ms)
+    } else {
+        *state = SteerState::default();
+        left_x
+    }
+}
+
+/// First-order exponential steering filter for keyboard driving (`Seat::Driver`):
+/// smooth attack ramp (tau = `ramp_ms`), faster self-centering on release,
+/// natural fast zero-cross on counter-steer, and dead-zone lift (`DRAG_DEAD_ZONE`).
+fn step_smooth_steering(state: &mut SteerState, target: f32, now_us: u64, ramp_ms: f32) -> f32 {
+    let target = target.clamp(-1.0, 1.0);
+    let dt_s = if state.last_us == 0 || now_us.saturating_sub(state.last_us) > STEER_GAP_RESET_US {
+        state.raw = 0.0;
+        if target == 0.0 { 0.0 } else { STEER_FIRST_TICK_S }
+    } else {
+        (now_us.saturating_sub(state.last_us) as f32) * 1e-6
+    };
+    state.last_us = now_us;
+
+    if dt_s > 0.0 {
+        let base_tau_s = (ramp_ms.clamp(MIN_STEERING_RAMP_MS, MAX_STEERING_RAMP_MS)) * 1e-3;
+        let tau_s = if target == 0.0 {
+            base_tau_s * STEER_RELEASE_SCALE
+        } else {
+            base_tau_s
+        };
+        let alpha = 1.0 - (-dt_s / tau_s).exp();
+        state.raw = (state.raw + (target - state.raw) * alpha).clamp(-1.0, 1.0);
+        if target == 0.0 && state.raw.abs() < STEER_REST {
+            state.raw = 0.0;
+        }
+    }
+
+    let mag = state.raw.abs();
+    if mag < STEER_REST {
+        0.0
+    } else {
+        state.raw.signum() * (DRAG_DEAD_ZONE + (1.0 - DRAG_DEAD_ZONE) * mag.min(1.0))
+    }
+}
+
+/// Positional unit-disc mouse selector for the radial weapon / equipment / radio
+/// wheel (`hud_quick_select`, #3172). Unlike `smooth_mouse_stick` (velocity
+/// filtered with a 40 ms decay to center), this holds the pointer's position on
+/// the unit circle while the mouse rests and lets circular sweeps glide around
+/// all slots without fighting velocity tangents.
+const RADIAL_WHEEL_BASE_COUNTS: f32 = 140.0;
+const RADIAL_WHEEL_DEADZONE: f32 = 0.20;
+const RADIAL_WHEEL_STICK_MIN: f32 = 0.35;
+
+static RADIAL_WHEEL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static RADIAL_WHEEL_GEN: AtomicU64 = AtomicU64::new(0);
+static RADIAL_WHEEL: Mutex<Option<(f32, f32)>> = Mutex::new(None);
+
+fn poll_radial_wheel(active: bool, clear_gen: u64, dx: f32, dy: f32) -> (Option<(f32, f32)>, bool) {
+    poll_radial_wheel_with_hook(active, clear_gen, dx, dy, || {})
+}
+
+fn poll_radial_wheel_with_hook(
+    active: bool,
+    clear_gen: u64,
+    dx: f32,
+    dy: f32,
+    before_lock: impl FnOnce(),
+) -> (Option<(f32, f32)>, bool) {
+    if !active && !RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire) {
+        return (None, false);
+    }
+    let range = if active {
+        radial_wheel_range(look_sensitivity())
+    } else {
+        RADIAL_WHEEL_BASE_COUNTS
+    };
+    before_lock();
+    let mut w = RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner());
+    if active && RADIAL_WHEEL_GEN.load(Ordering::Acquire) != clear_gen {
+        // A concurrent `clear_radial_wheel()` ran after the caller snapshotted
+        // `active = true`; refuse to resurrect the selector from stale state.
+        return (None, false);
+    }
+    let (stick, just_closed) = advance_radial_wheel(&mut w, active, dx, dy, range);
+    RADIAL_WHEEL_ACTIVE.store(w.is_some(), Ordering::Release);
+    (stick, just_closed)
+}
+
+fn clear_radial_wheel() {
+    // Always acquire `RADIAL_WHEEL` before clearing and bump `RADIAL_WHEEL_GEN`
+    // while holding the lock: `discard_motion()` can run on `WndProc`
+    // concurrently with `poll_radial_wheel()` on the input polling thread, so
+    // both in-flight activations and polls carrying a pre-clear `active = true`
+    // snapshot are serialized and cannot resurrect `Some`/true after a clear.
+    let mut w = RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner());
+    RADIAL_WHEEL_GEN.fetch_add(1, Ordering::AcqRel);
+    *w = None;
+    RADIAL_WHEEL_ACTIVE.store(false, Ordering::Release);
+}
+
+fn radial_wheel_range(sens: f32) -> f32 {
+    (RADIAL_WHEEL_BASE_COUNTS / sens.clamp(0.2, 5.0)).clamp(35.0, 500.0)
+}
+
+fn radial_wheel_output(pos: (f32, f32)) -> (f32, f32) {
+    let len = pos.0.hypot(pos.1);
+    if len < RADIAL_WHEEL_DEADZONE {
+        return (0.0, 0.0);
+    }
+    let frac = ((len - RADIAL_WHEEL_DEADZONE) / (1.0 - RADIAL_WHEEL_DEADZONE)).min(1.0);
+    let out = RADIAL_WHEEL_STICK_MIN + (1.0 - RADIAL_WHEEL_STICK_MIN) * frac;
+    (pos.0 / len * out, pos.1 / len * out)
+}
+
+fn radial_wheel_selector_active(
+    wheel_open: bool,
+    captured: bool,
+    map_open: bool,
+    right_drag_held: bool,
+    left_drag_held: bool,
+    flight_mouse: bool,
+    rs_mouse_held: bool,
+) -> bool {
+    wheel_open
+        && captured
+        && !map_open
+        && !right_drag_held
+        && !left_drag_held
+        && !flight_mouse
+        && !rs_mouse_held
+}
+
+/// Advances the radial wheel selector: while `active`, starts at center `(0, 0)`
+/// and integrates raw mouse counts `(dx, -dy)` (never Y-inverted) onto the unit
+/// circle; when `active` becomes `false`, resets to `None` and reports whether
+/// the wheel just closed so callers can clear stale look motion.
+fn advance_radial_wheel(
+    slot: &mut Option<(f32, f32)>,
+    active: bool,
+    dx: f32,
+    dy: f32,
+    range: f32,
+) -> (Option<(f32, f32)>, bool) {
+    if !active {
+        let was_active = slot.take().is_some();
+        return (None, was_active);
+    }
+    let cur = slot.unwrap_or((0.0, 0.0));
+    let pos = normalize_unit_circle(cur.0 + dx / range, cur.1 - dy / range);
+    *slot = Some(pos);
+    (Some(radial_wheel_output(pos)), false)
+}
+
 fn drag_range() -> f32 {
     match DRAG_RANGE_BITS.load(Ordering::Relaxed) {
         0 => DEFAULT_DRAG_RANGE,
@@ -3129,6 +3764,11 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         }
     };
 
+    // Snapshot the clear generation before reading `CAPTURED` / `wheel_open`:
+    // `clear_radial_wheel()` bumps `RADIAL_WHEEL_GEN` after `CAPTURED` drops on
+    // capture loss / F10 transitions, so a stale `wheel_active = true` snapshot
+    // cannot resurrect the selector after a concurrent clear.
+    let wheel_gen = RADIAL_WHEEL_GEN.load(Ordering::Acquire);
     let direct_active = crate::mousehook::active();
     let captured = CAPTURED.load(Ordering::Relaxed);
     let map_open = crate::mapmouse::is_map_active();
@@ -3262,8 +3902,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         Ordering::Relaxed,
     );
 
-    let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
-    let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
+    let (pending_dx, pending_dy) = take_raw_motion();
+    let dx = pending_dx as f32;
+    let dy = pending_dy as f32;
     let sens = camera_look_sensitivity();
     let invert_y = INVERT_Y.load(Ordering::Relaxed);
     let (left_drag, right_drag) = {
@@ -3274,9 +3915,28 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             advance_drag(&mut d.right, right_drag_held, dx, dy, range, invert_y),
         )
     };
+    let wheel_active = radial_wheel_selector_active(
+        wheel_open,
+        captured,
+        map_open,
+        right_drag_held,
+        left_drag_held,
+        flight_mouse,
+        rs_mouse_held,
+    );
+    let (wheel_stick, wheel_just_closed) = poll_radial_wheel(wheel_active, wheel_gen, dx, dy);
+    if wheel_just_closed {
+        crate::mousehook::clear_motion();
+        let mut f = LOOK_FILTER.lock().unwrap_or_else(|e| e.into_inner());
+        f.vx = 0.0;
+        f.vy = 0.0;
+        f.last = None;
+        f.last_motion = None;
+    }
     // With the direct camera (LARP_MOUSE_CAMERA=direct) live, the mouse turns the camera
-    // itself (`mousehook`), not the stick; in menus, the map, the weapon wheel, and while
-    // holding `right_stick_mouse` (Alt) for minigames it stays here.
+    // itself (`mousehook`), not the stick; on the radial wheel a positional unit-disc
+    // selector holds the chosen slot without snapping back to center (#3172); in menus,
+    // the map, and while holding `right_stick_mouse` (Alt) for minigames it uses the stick.
     let (mut rx, mut ry) = if let Some(r) = right_drag {
         r
     } else if left_drag.is_some() {
@@ -3286,6 +3946,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         left_x = stronger(left_x, mx);
         left_y = stronger(left_y, my);
         (0.0, 0.0)
+    } else if let Some(w) = wheel_stick {
+        w
     } else if !rs_mouse_held && crate::mousehook::camera_live() {
         (0.0, 0.0)
     } else if crate::mapmouse::wheel_only() && MAP_OPEN_HINT.load(Ordering::Relaxed) {
@@ -3308,6 +3970,15 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         };
         (left_x, left_y) = walk_stick(left_x, left_y, scale);
     }
+    left_x = poll_smooth_steering_with_hook(
+        left_x,
+        super::now,
+        driving,
+        wheel_open,
+        map_open,
+        left_drag.is_some(),
+        || {},
+    );
     if let Some(l) = left_drag {
         (left_x, left_y) = l;
     }
@@ -4227,6 +4898,7 @@ mod tests {
         install_presenter: bool,
         captured: bool,
         raw_input_hwnd: usize,
+        raw_thread_active: bool,
         capture_hwnd: usize,
         thread_hidden_by_hwnd: usize,
         mnk_live_enabled: bool,
@@ -4236,8 +4908,7 @@ mod tests {
         menu_capture: u8,
         mouse_buttons: u32,
         right_stick_mouse_active: bool,
-        raw_dx: i32,
-        raw_dy: i32,
+        raw_motion: u64,
         wheel_accum: i32,
     }
 
@@ -4255,6 +4926,7 @@ mod tests {
                 install_presenter,
                 captured: CAPTURED.load(Ordering::Relaxed),
                 raw_input_hwnd: raw_input_hwnd(),
+                raw_thread_active: RAW_THREAD_ACTIVE.load(Ordering::Acquire),
                 capture_hwnd: CAPTURE_HWND.load(Ordering::Relaxed),
                 thread_hidden_by_hwnd: thread_hidden_by_hwnd(),
                 mnk_live_enabled: MNK_LIVE_ENABLED.load(Ordering::Relaxed),
@@ -4264,8 +4936,7 @@ mod tests {
                 menu_capture: MENU_CAPTURE.load(Ordering::Relaxed),
                 mouse_buttons: MOUSE_BUTTONS.load(Ordering::Relaxed),
                 right_stick_mouse_active: RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed),
-                raw_dx: RAW_DX.load(Ordering::Relaxed),
-                raw_dy: RAW_DY.load(Ordering::Relaxed),
+                raw_motion: RAW_MOTION.load(Ordering::Relaxed),
                 wheel_accum: WHEEL_ACCUM.load(Ordering::Relaxed),
             };
             MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
@@ -4274,13 +4945,13 @@ mod tests {
             crate::settings::set_menu_open_for_test(false);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             CAPTURED.store(false, Ordering::Relaxed);
+            RAW_THREAD_ACTIVE.store(false, Ordering::Release);
             *RAW_INPUT_HWND.lock().unwrap_or_else(|e| e.into_inner()) = 0;
             CAPTURE_HWND.store(0, Ordering::Relaxed);
             set_thread_hidden_by_hwnd_for_test(0);
             MOUSE_BUTTONS.store(0, Ordering::Relaxed);
             RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
-            RAW_DX.store(0, Ordering::Relaxed);
-            RAW_DY.store(0, Ordering::Relaxed);
+            RAW_MOTION.store(0, Ordering::Relaxed);
             WHEEL_ACCUM.store(0, Ordering::Relaxed);
             saved
         }
@@ -4293,6 +4964,7 @@ mod tests {
                 let _ = larp_gpu::on_presenter_message(self.prev_presenter_handler);
             }
             CAPTURED.store(self.captured, Ordering::Relaxed);
+            RAW_THREAD_ACTIVE.store(self.raw_thread_active, Ordering::Release);
             *RAW_INPUT_HWND.lock().unwrap_or_else(|e| e.into_inner()) = self.raw_input_hwnd;
             CAPTURE_HWND.store(self.capture_hwnd, Ordering::Relaxed);
             set_thread_hidden_by_hwnd_for_test(self.thread_hidden_by_hwnd);
@@ -4303,8 +4975,7 @@ mod tests {
             MENU_CAPTURE.store(self.menu_capture, Ordering::Relaxed);
             MOUSE_BUTTONS.store(self.mouse_buttons, Ordering::Relaxed);
             RIGHT_STICK_MOUSE_ACTIVE.store(self.right_stick_mouse_active, Ordering::Relaxed);
-            RAW_DX.store(self.raw_dx, Ordering::Relaxed);
-            RAW_DY.store(self.raw_dy, Ordering::Relaxed);
+            RAW_MOTION.store(self.raw_motion, Ordering::Relaxed);
             WHEEL_ACCUM.store(self.wheel_accum, Ordering::Relaxed);
         }
     }
@@ -4943,8 +5614,7 @@ mod tests {
 
         // WM_INPUT arriving on non-owner hwnd_b (or null HWND) is ignored while hwnd_a owns capture.
         MockOsGuard::set_raw_mouse_delta(Some((18, -11)));
-        RAW_DX.store(0, Ordering::Relaxed);
-        RAW_DY.store(0, Ordering::Relaxed);
+        RAW_MOTION.store(0, Ordering::Relaxed);
 
         assert!(!handle_window_message(hwnd_b, wm::WM_INPUT, 0, 0xCAFE));
         assert!(!handle_window_message(
@@ -4953,13 +5623,11 @@ mod tests {
             0,
             0xCAFE,
         ));
-        assert_eq!(RAW_DX.load(Ordering::Relaxed), 0);
-        assert_eq!(RAW_DY.load(Ordering::Relaxed), 0);
+        assert_eq!(pending_motion(), (0, 0));
 
         // WM_INPUT arriving on owning hwnd_a accumulates relative motion normally.
         assert!(!handle_window_message(hwnd_a, wm::WM_INPUT, 0, 0xCAFE));
-        assert_eq!(RAW_DX.load(Ordering::Relaxed), 18);
-        assert_eq!(RAW_DY.load(Ordering::Relaxed), -11);
+        assert_eq!(pending_motion(), (18, -11));
 
         // Also verify uncaptured click when RegisterRawInputDevices fails falls through unhandled.
         assert!(!set_capture(hwnd_a, false));
@@ -5015,5 +5683,546 @@ mod tests {
             MockOsGuard::take_ops(),
             vec![MockOsOp::Unclip, MockOsOp::ShowCursor]
         );
+    }
+
+    #[test]
+    fn a_raw_packet_is_taken_together_not_split() {
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        RAW_MOTION.store(0, Ordering::Relaxed);
+        assert_eq!(take_raw_motion(), (0, 0));
+        add_raw_motion(18, -11);
+        assert_eq!(take_raw_motion(), (18, -11));
+        assert_eq!(take_raw_motion(), (0, 0));
+        add_raw_motion(1, 2);
+        add_raw_motion(3, 4);
+        assert_eq!(take_raw_motion(), (4, 6));
+        const PRODUCERS: i32 = 4;
+        const PACKETS: i32 = 250;
+        let producers: Vec<_> = (0..PRODUCERS)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    for _ in 0..PACKETS {
+                        add_raw_motion(1, -1);
+                    }
+                })
+            })
+            .collect();
+        let mut taken = (0i32, 0i32);
+        while producers.iter().any(|p| !p.is_finished()) {
+            let (x, y) = take_raw_motion();
+            taken.0 += x;
+            taken.1 += y;
+        }
+        for p in producers {
+            p.join().unwrap();
+        }
+        let (x, y) = take_raw_motion();
+        taken.0 += x;
+        taken.1 += y;
+        assert_eq!(taken, (PRODUCERS * PACKETS, -PRODUCERS * PACKETS));
+        assert_eq!(take_raw_motion(), (0, 0));
+    }
+
+    #[test]
+    fn radial_wheel_holds_sector_when_mouse_rests_and_never_snaps_to_center() {
+        let mut slot = None;
+        let range = radial_wheel_range(1.0);
+        let (out, closed) = advance_radial_wheel(&mut slot, true, 0.0, 0.0, range);
+        assert_eq!(out, Some((0.0, 0.0)));
+        assert!(!closed);
+
+        let (out, _) = advance_radial_wheel(&mut slot, true, 10.0, -5.0, range);
+        assert_eq!(out, Some((0.0, 0.0)));
+
+        let (out, _) = advance_radial_wheel(&mut slot, true, 120.0, -120.0, range);
+        let (rx, ry) = out.expect("active wheel stick");
+        assert!(rx > 0.5 && ry > 0.5, "expected NE sector, got ({rx}, {ry})");
+        let len = rx.hypot(ry);
+        assert!(len >= RADIAL_WHEEL_STICK_MIN && len <= 1.001, "len={len}");
+
+        for _ in 0..50 {
+            let (held, closed) = advance_radial_wheel(&mut slot, true, 0.0, 0.0, range);
+            assert_eq!(held, Some((rx, ry)));
+            assert!(!closed);
+        }
+
+        let (out, closed) = advance_radial_wheel(&mut slot, false, 0.0, 0.0, range);
+        assert_eq!(out, None);
+        assert!(closed);
+        assert_eq!(slot, None);
+        let (out, closed) = advance_radial_wheel(&mut slot, false, 0.0, 0.0, range);
+        assert_eq!(out, None);
+        assert!(!closed);
+    }
+
+    #[test]
+    fn radial_wheel_circular_sweep_glides_through_all_four_quadrants() {
+        let mut slot = None;
+        let range = radial_wheel_range(1.0);
+
+        let (out, _) = advance_radial_wheel(&mut slot, true, range, 0.0, range);
+        let (rx, ry) = out.unwrap();
+        assert!(rx > 0.95 && ry.abs() < 0.05, "East: ({rx}, {ry})");
+
+        let (out, _) = advance_radial_wheel(&mut slot, true, -range, -range, range);
+        let (rx, ry) = out.unwrap();
+        assert!(rx.abs() < 0.05 && ry > 0.95, "North: ({rx}, {ry})");
+
+        let (out, _) = advance_radial_wheel(&mut slot, true, -range, range, range);
+        let (rx, ry) = out.unwrap();
+        assert!(rx < -0.95 && ry.abs() < 0.05, "West: ({rx}, {ry})");
+
+        let (out, _) = advance_radial_wheel(&mut slot, true, range, range, range);
+        let (rx, ry) = out.unwrap();
+        assert!(rx.abs() < 0.05 && ry < -0.95, "South: ({rx}, {ry})");
+    }
+
+    #[test]
+    fn radial_wheel_range_scales_inversely_with_sensitivity_and_clamps() {
+        assert!((radial_wheel_range(1.0) - RADIAL_WHEEL_BASE_COUNTS).abs() < 0.01);
+        assert!(radial_wheel_range(2.0) < radial_wheel_range(1.0));
+        assert!(radial_wheel_range(0.5) > radial_wheel_range(1.0));
+        assert!(radial_wheel_range(100.0) >= 35.0);
+        assert!(radial_wheel_range(0.01) <= 500.0);
+    }
+
+    #[test]
+    fn radial_wheel_selector_yields_to_flight_mouse_and_rs_mouse_override() {
+        assert!(radial_wheel_selector_active(true, true, false, false, false, false, false));
+        assert!(!radial_wheel_selector_active(true, true, false, false, false, true, false));
+        assert!(!radial_wheel_selector_active(true, true, false, false, false, false, true));
+        assert!(!radial_wheel_selector_active(false, true, false, false, false, false, false));
+        assert!(!radial_wheel_selector_active(true, false, false, false, false, false, false));
+        assert!(!radial_wheel_selector_active(true, true, true, false, false, false, false));
+    }
+
+    static RADIAL_WHEEL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn radial_wheel_inactive_fast_path_skips_mutex_and_clears_once_on_close() {
+        let _test_guard = RADIAL_WHEEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_radial_wheel();
+        assert!(!RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire));
+
+        let clear_gen = RADIAL_WHEEL_GEN.load(Ordering::Acquire);
+        {
+            let _held = RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(poll_radial_wheel(false, clear_gen, 12.0, -8.0), (None, false));
+        }
+
+        let (stick, closed) = poll_radial_wheel(true, clear_gen, 100.0, 0.0);
+        assert!(stick.is_some());
+        assert!(!closed);
+        assert!(RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire));
+
+        assert_eq!(poll_radial_wheel(false, clear_gen, 0.0, 0.0), (None, true));
+        assert!(!RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire));
+
+        {
+            let _held = RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(poll_radial_wheel(false, clear_gen, 0.0, 0.0), (None, false));
+        }
+    }
+
+    #[test]
+    fn radial_wheel_concurrent_clear_prevents_stale_poll_resurrection() {
+        use std::sync::{Arc, Barrier};
+
+        let _test_guard = RADIAL_WHEEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_radial_wheel();
+        let stale_gen = RADIAL_WHEEL_GEN.load(Ordering::Acquire);
+
+        let paused_before_lock = Arc::new(Barrier::new(2));
+        let cleared = Arc::new(Barrier::new(2));
+        let paused_worker = Arc::clone(&paused_before_lock);
+        let cleared_worker = Arc::clone(&cleared);
+
+        let worker = std::thread::spawn(move || {
+            poll_radial_wheel_with_hook(true, stale_gen, 120.0, 0.0, || {
+                paused_worker.wait();
+                cleared_worker.wait();
+            })
+        });
+
+        paused_before_lock.wait();
+        clear_radial_wheel();
+        cleared.wait();
+
+        let (stick, just_closed) = worker.join().expect("poller thread panicked");
+        assert_eq!((stick, just_closed), (None, false));
+        assert!(!RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire));
+        assert!(RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+
+        let fresh_gen = RADIAL_WHEEL_GEN.load(Ordering::Acquire);
+        let (stick, closed) = poll_radial_wheel(true, fresh_gen, 120.0, 0.0);
+        assert!(stick.is_some());
+        assert!(!closed);
+        assert!(RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire));
+        clear_radial_wheel();
+    }
+
+    #[test]
+    fn discard_motion_clears_smooth_steering_state() {
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = *STEER.lock().unwrap_or_else(|e| e.into_inner());
+        *STEER.lock().unwrap_or_else(|e| e.into_inner()) = SteerState { raw: 0.85, last_us: 1_000_000 };
+        discard_motion();
+        assert_eq!(*STEER.lock().unwrap_or_else(|e| e.into_inner()), SteerState::default());
+        *STEER.lock().unwrap_or_else(|e| e.into_inner()) = prev;
+    }
+
+    #[test]
+    fn smooth_steering_ramps_progressively_and_reaches_full_lock() {
+        let mut s = SteerState::default();
+        let first = step_smooth_steering(&mut s, 1.0, 1_000_000, 120.0);
+        assert!(first > DRAG_DEAD_ZONE && first < 0.45, "first tick should be gentle: {first}");
+
+        let mut prev = first;
+        let mut t = 1_000_000;
+        for _ in 0..35 {
+            t += 16_000;
+            let cur = step_smooth_steering(&mut s, 1.0, t, 120.0);
+            assert!(cur >= prev && cur <= 1.0);
+            prev = cur;
+        }
+        assert!(prev > 0.98, "holding key should reach near full lock: {prev}");
+    }
+
+    #[test]
+    fn smooth_steering_releases_faster_than_attack_and_snaps_to_zero() {
+        let mut attack = SteerState::default();
+        let _ = step_smooth_steering(&mut attack, 1.0, 1_000_000, 120.0);
+        let _ = step_smooth_steering(&mut attack, 1.0, 1_066_000, 120.0);
+        let attack_delta = attack.raw;
+
+        let mut release = SteerState { raw: 1.0, last_us: 1_000_000 };
+        let _ = step_smooth_steering(&mut release, 0.0, 1_066_000, 120.0);
+        let release_delta = 1.0 - release.raw;
+        assert!(release_delta > attack_delta, "release ({release_delta}) should outpace attack ({attack_delta})");
+
+        let mut t = 1_066_000;
+        let mut out = 1.0;
+        for _ in 0..30 {
+            t += 16_000;
+            out = step_smooth_steering(&mut release, 0.0, t, 120.0);
+        }
+        assert_eq!(out, 0.0);
+        assert_eq!(release.raw, 0.0);
+    }
+
+    #[test]
+    fn smooth_steering_counter_steer_crosses_zero_quickly() {
+        let mut s = SteerState { raw: 0.85, last_us: 1_000_000 };
+        let mut t = 1_000_000;
+        let mut out = 1.0;
+        for _ in 0..5 {
+            t += 16_000;
+            out = step_smooth_steering(&mut s, -1.0, t, 120.0);
+        }
+        assert!(out < 0.0, "counter-steer should cross zero within 80 ms: {out}");
+    }
+
+    #[test]
+    fn smooth_steering_resets_after_idle_gap_and_preserves_profile() {
+        let mut s = SteerState { raw: 0.9, last_us: 1_000_000 };
+        let out = step_smooth_steering(&mut s, 0.0, 1_500_000, 120.0);
+        assert_eq!(out, 0.0);
+        assert_eq!(s.raw, 0.0);
+
+        let entries = parse_ini_text("profile = modern\nsmooth_steering = 1\n");
+        assert_eq!(infer_profile(&entries), Profile::Modern);
+        let mut classic_entries: HashMap<String, String> = CLASSIC_PRESET
+            .iter()
+            .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        classic_entries.insert("profile".to_owned(), "classic".to_owned());
+        classic_entries.insert("smooth_steering".to_owned(), "1".to_owned());
+        assert_eq!(infer_profile(&classic_entries), Profile::Classic);
+
+        for blank in ["", "   ", "\t\r\n"] {
+            assert_eq!(parse_smooth_steering_ms(blank), None, "{blank:?}");
+        }
+        for quoted in ["\"1\"", "\"on\"", "\"0\"", "\"off\"", "\"160\"", "\"\""] {
+            assert_eq!(parse_smooth_steering_ms(quoted), None, "{quoted:?}");
+        }
+        assert_eq!(parse_smooth_steering_ms(" 0 "), None);
+        assert_eq!(parse_smooth_steering_ms("0\r"), None);
+        assert_eq!(parse_smooth_steering_ms("OFF"), None);
+        assert_eq!(parse_smooth_steering_ms("false"), None);
+        assert_eq!(parse_smooth_steering_ms("no"), None);
+        assert_eq!(parse_smooth_steering_ms(" 1 "), Some(DEFAULT_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("1\r"), Some(DEFAULT_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("on"), Some(DEFAULT_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("YES"), Some(DEFAULT_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("true"), Some(DEFAULT_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("160"), Some(160.0));
+        assert_eq!(parse_smooth_steering_ms("10"), Some(MIN_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("0.5"), Some(MIN_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("900"), Some(MAX_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("-5"), None);
+        assert_eq!(parse_smooth_steering_ms("garbage"), None);
+    }
+
+    #[test]
+    fn smooth_steering_gate_applies_only_while_driving_and_resets_otherwise() {
+        let mut s = SteerState::default();
+        let out = apply_smooth_steering_gate(&mut s, 1.0, 1_000_000, 120.0, true, false, false, false);
+        assert!(out > DRAG_DEAD_ZONE && out < 1.0, "expected ramped output, got {out}");
+        assert!(s.raw > 0.0);
+
+        let out = apply_smooth_steering_gate(&mut s, 1.0, 1_016_000, 120.0, false, false, false, false);
+        assert_eq!(out, 1.0);
+        assert_eq!(s.raw, 0.0);
+        assert_eq!(s.last_us, 0);
+
+        for (wheel, map, drag) in [(true, false, false), (false, true, false), (false, false, true)] {
+            s = SteerState { raw: 0.75, last_us: 1_000_000 };
+            let out = apply_smooth_steering_gate(&mut s, -1.0, 1_016_000, 120.0, true, wheel, map, drag);
+            assert_eq!(out, -1.0);
+            assert_eq!(s.raw, 0.0);
+            assert_eq!(s.last_us, 0);
+        }
+
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = SMOOTH_STEERING_MS_BITS.swap(0, Ordering::Relaxed);
+        assert_eq!(smooth_steering_ms(), None);
+        let mut clock_called = false;
+        let out = poll_smooth_steering_with_hook(
+            0.75,
+            || {
+                clock_called = true;
+                1_000_000
+            },
+            true,
+            false,
+            false,
+            false,
+            || {},
+        );
+        assert_eq!(out, 0.75);
+        assert!(!clock_called);
+        SMOOTH_STEERING_MS_BITS.store(prev, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn smooth_steering_disable_clears_stale_filter_state() {
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev_bits = SMOOTH_STEERING_MS_BITS.load(Ordering::Relaxed);
+        let prev_steer = *STEER.lock().unwrap_or_else(|e| e.into_inner());
+
+        set_smooth_steering_ms(Some(DEFAULT_STEERING_RAMP_MS));
+        *STEER.lock().unwrap_or_else(|e| e.into_inner()) = SteerState { raw: 0.85, last_us: 1_000_000 };
+
+        set_smooth_steering_ms(None);
+        assert_eq!(smooth_steering_ms(), None);
+        assert_eq!(*STEER.lock().unwrap_or_else(|e| e.into_inner()), SteerState::default());
+
+        set_smooth_steering_ms(Some(DEFAULT_STEERING_RAMP_MS));
+        let mut s = STEER.lock().unwrap_or_else(|e| e.into_inner());
+        let out = apply_smooth_steering_gate(&mut s, 0.0, 1_016_000, DEFAULT_STEERING_RAMP_MS, true, false, false, false);
+        assert_eq!(out, 0.0);
+        assert_eq!(s.raw, 0.0);
+
+        *s = prev_steer;
+        drop(s);
+        SMOOTH_STEERING_MS_BITS.store(prev_bits, Ordering::Release);
+    }
+
+    #[test]
+    fn smooth_steering_concurrent_disable_during_poll_keeps_state_reset() {
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev_bits = SMOOTH_STEERING_MS_BITS.load(Ordering::Relaxed);
+        let prev_steer = *STEER.lock().unwrap_or_else(|e| e.into_inner());
+
+        set_smooth_steering_ms(Some(DEFAULT_STEERING_RAMP_MS));
+        *STEER.lock().unwrap_or_else(|e| e.into_inner()) = SteerState { raw: 0.85, last_us: 1_000_000 };
+
+        let paused = Arc::new(std::sync::Barrier::new(2));
+        let resume = Arc::new(std::sync::Barrier::new(2));
+        let paused_worker = Arc::clone(&paused);
+        let resume_worker = Arc::clone(&resume);
+
+        let handle = std::thread::spawn(move || {
+            poll_smooth_steering_with_hook(1.0, || 1_016_000, true, false, false, false, move || {
+                paused_worker.wait();
+                resume_worker.wait();
+            })
+        });
+
+        paused.wait();
+        set_smooth_steering_ms(None);
+        resume.wait();
+
+        let out = handle.join().expect("poll worker should not panic");
+        assert_eq!(out, 1.0);
+        assert_eq!(*STEER.lock().unwrap_or_else(|e| e.into_inner()), SteerState::default());
+
+        *STEER.lock().unwrap_or_else(|e| e.into_inner()) = prev_steer;
+        SMOOTH_STEERING_MS_BITS.store(prev_bits, Ordering::Release);
+    }
+
+    #[test]
+    fn raw_thread_env_switch_defaults_on_and_honors_kill_switches() {
+        assert!(parse_raw_thread_enabled(None));
+        for val in ["", "1", "on", "ON", "true", "yes", "dedicated"] {
+            assert!(parse_raw_thread_enabled(Some(val)), "{val:?}");
+        }
+        for val in ["0", "off", "OFF", "false", "FALSE", "no", "NO", " 0 ", " off\r"] {
+            assert!(!parse_raw_thread_enabled(Some(val)), "{val:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mouse_owner_tells_ours_from_another_window_or_none() {
+        use windows_sys::Win32::UI::Input::RAWINPUTDEVICE;
+        let dev = |usage: u16, hwnd: usize| RAWINPUTDEVICE {
+            usUsagePage: 0x01,
+            usUsage: usage,
+            dwFlags: 0,
+            hwndTarget: hwnd as windows_sys::Win32::Foundation::HWND,
+        };
+        let ours = 0x1230 as windows_sys::Win32::Foundation::HWND;
+        assert_eq!(mouse_owner(&[], ours), MouseOwner::Unregistered);
+        assert_eq!(
+            mouse_owner(&[dev(0x06, 0x9990), dev(0x02, 0x1230)], ours),
+            MouseOwner::Ours
+        );
+        assert_eq!(
+            mouse_owner(&[dev(0x06, 0x1230)], ours),
+            MouseOwner::Unregistered
+        );
+        assert_eq!(
+            mouse_owner(&[dev(0x02, 0x4560)], ours),
+            MouseOwner::Other(0x4560)
+        );
+        assert_eq!(mouse_owner(&[dev(0x02, 0)], ours), MouseOwner::Other(0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn raw_thread_active_tracks_focus_window_without_stealing_raw_registration() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const HWND_A: usize = 0x7101;
+        let hwnd_a = HWND_A as windows_sys::Win32::Foundation::HWND;
+
+        // While the dedicated raw-input thread owns mouse Raw Input, capturing on
+        // the game window must not call RegisterRawInputDevices and must not
+        // double-consume WM_INPUT on the window pump.
+        RAW_THREAD_ACTIVE.store(true, Ordering::Release);
+        MockOsGuard::set_raw_mouse_delta(Some((12, -9)));
+        assert!(handle_window_message(hwnd_a, wm::WM_LBUTTONDOWN, 1, 0));
+        assert!(owns_capture(HWND_A));
+        assert_eq!(raw_input_hwnd(), HWND_A);
+        assert_eq!(
+            MockOsGuard::take_ops(),
+            vec![MockOsOp::ClipCenter(HWND_A), MockOsOp::HideCursor]
+        );
+        assert!(!handle_window_message(hwnd_a, wm::WM_INPUT, 0, 0xCAFE));
+        assert_eq!(pending_motion(), (0, 0));
+
+        // Simulate raw-input thread handback on takeover: clearing RAW_THREAD_ACTIVE
+        // and RAW_INPUT_HWND lets the game window seamlessly register and receive WM_INPUT.
+        {
+            let mut guard = RAW_INPUT_HWND.lock().unwrap_or_else(|e| e.into_inner());
+            RAW_THREAD_ACTIVE.store(false, Ordering::Release);
+            *guard = 0;
+        }
+        assert!(!handle_window_message(hwnd_a, wm::WM_NULL, 0, 0));
+        assert_eq!(raw_input_hwnd(), HWND_A);
+        assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::RegisterRaw(HWND_A)]);
+
+        assert!(!handle_window_message(hwnd_a, wm::WM_INPUT, 0, 0xCAFE));
+        assert_eq!(pending_motion(), (12, -9));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn raw_thread_hands_over_when_another_component_takes_the_mouse() {
+        use windows_sys::Win32::UI::Input::{
+            RAWINPUTDEVICE, RIDEV_INPUTSINK, RIDEV_REMOVE, RegisterRawInputDevices,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HWND_MESSAGE,
+        };
+
+        if !raw_thread_enabled() {
+            return;
+        }
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        start_raw_input_thread();
+        assert!(
+            RAW_THREAD_ACTIVE.load(Ordering::Acquire),
+            "dedicated raw-input thread did not start"
+        );
+
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        // SAFETY: NUL-terminated system class name; message-only parent.
+        let theirs = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!theirs.is_null());
+
+        let register_mouse = |hwnd, flags| {
+            let rid = RAWINPUTDEVICE {
+                usUsagePage: 0x01,
+                usUsage: 0x02,
+                dwFlags: flags,
+                hwndTarget: hwnd,
+            };
+            // SAFETY: single valid RAWINPUTDEVICE entry.
+            unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0 }
+        };
+
+        assert!(register_mouse(theirs, RIDEV_INPUTSINK));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while RAW_THREAD_ACTIVE.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "raw-input thread kept RAW_THREAD_ACTIVE after takeover"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(
+            mouse_owner(&registered_raw_devices().unwrap(), theirs),
+            MouseOwner::Ours
+        );
+        assert!(register_mouse(std::ptr::null_mut(), RIDEV_REMOVE));
+        // SAFETY: window created on this thread above.
+        unsafe { DestroyWindow(theirs) };
     }
 }

@@ -476,10 +476,31 @@ fn retained_cap_reads_megabytes_with_a_default() {
 fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
     assert!(blobs_switch(None));
     assert!(blobs_switch(Some("1")));
-    assert!(blobs_switch(Some("")));
+    assert!(blobs_switch(Some("on")));
+    assert!(blobs_switch(Some("true")));
+    assert!(blobs_switch(Some("yes")));
+    assert!(!blobs_switch(Some("")));
     assert!(!blobs_switch(Some("0")));
     assert!(!blobs_switch(Some(" 0 ")));
     assert!(!blobs_switch(Some("OFF")));
+    assert!(!blobs_switch(Some("false")));
+    assert!(!blobs_switch(Some("no")));
+}
+
+#[test]
+fn raw_blob_bytes_handles_null_empty_oversize_and_valid_slices() {
+    let payload = b"vkd3d-cached-pso";
+    // SAFETY: null, zero and oversize inputs return `&[]` without dereferencing `ptr`; the
+    // last call reads `payload`, a static of `payload.len()` bytes.
+    unsafe {
+        assert!(raw_blob_bytes(std::ptr::null(), 0).is_empty());
+        assert!(raw_blob_bytes(std::ptr::null(), 64).is_empty());
+        assert!(raw_blob_bytes(payload.as_ptr(), 0).is_empty());
+        assert!(raw_blob_bytes(payload.as_ptr(), usize::MAX).is_empty());
+        // The first length over the bound: the bound is `isize::MAX`, not anything above it.
+        assert!(raw_blob_bytes(payload.as_ptr(), isize::MAX as usize + 1).is_empty());
+        assert_eq!(raw_blob_bytes(payload.as_ptr(), payload.len()), payload);
+    }
 }
 
 /// The only user of [`in_play`] among the tests, so no other test writes
@@ -492,9 +513,9 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     let (before_from_blob, before_compiled) = in_play_counts();
 
     // No entry yet: compiled without one, its blob kept for the next.
-    in_play(|| driver.request(&store, BLOB_A, false));
+    in_play(|| true, || driver.request(&store, BLOB_A, false));
     // The kept blob: created from it.
-    in_play(|| driver.request(&store, BLOB_A, false));
+    in_play(|| true, || driver.request(&store, BLOB_A, false));
     driver.assert_calls(&[Call::Compiled, Call::Accepted(BLOB_A)]);
 
     let (from_blob, compiled) = in_play_counts();
@@ -503,10 +524,27 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     assert!(compiled.total_ms >= before_compiled.total_ms);
     assert!(from_blob.total_ms >= before_from_blob.total_ms);
 
-    // Outside `in_play` a creation is not counted.
+    // Nobody waited for it: not counted, inside `in_play` or outside.
+    in_play(|| false, || driver.request(&store, BLOB_A, false));
     driver.request(&store, BLOB_A, false);
-    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+    driver.assert_calls(&[Call::Accepted(BLOB_A), Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
+
+    // A title thread started waiting while the creation was under way (a
+    // worker in the driver's call): asked after it, so counted.
+    let waited = std::cell::Cell::new(false);
+    in_play(
+        || waited.get(),
+        || {
+            let made = driver.request(&store, BLOB_A, false);
+            waited.set(true);
+            made
+        },
+    );
+    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+    let (after_from_blob, after_compiled) = in_play_counts();
+    assert_eq!(after_from_blob.n, from_blob.n + 1);
+    assert_eq!(after_compiled.n, compiled.n);
 }
 
 #[test]
@@ -704,9 +742,14 @@ fn flush_limit_is_a_bounded_number_of_seconds() {
 #[test]
 fn blob_writer_keeps_up_switch_defaults_on_and_respects_opt_out() {
     assert!(writer_keeps_up_switch(None));
-    assert!(writer_keeps_up_switch(Some("")));
     assert!(writer_keeps_up_switch(Some("1")));
+    assert!(writer_keeps_up_switch(Some("on")));
+    assert!(writer_keeps_up_switch(Some("true")));
+    assert!(writer_keeps_up_switch(Some("yes")));
+    assert!(!writer_keeps_up_switch(Some("")));
     assert!(!writer_keeps_up_switch(Some("0")));
     assert!(!writer_keeps_up_switch(Some(" 0 ")));
     assert!(!writer_keeps_up_switch(Some("OFF")));
+    assert!(!writer_keeps_up_switch(Some("false")));
+    assert!(!writer_keeps_up_switch(Some("no")));
 }

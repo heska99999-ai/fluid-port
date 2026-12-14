@@ -64,7 +64,9 @@
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT,
+};
 
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.
@@ -72,14 +74,67 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// The type of host queue [`COMPUTE`]. A second direct queue takes the
-/// host lists as they are made (all direct) and every resource state the
-/// layer moves textures to. A compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`)
-/// would need the compute queues' host lists and their preludes made of
-/// that type, and no move to or from a state of the graphics stages
-/// (targets, depth, pixel-shader reads) on them. The waits between the
-/// queues are fence waits, which a compute queue takes as they are.
-pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
+/// What a switch that is on unless turned off reads as: off for `0`,
+/// `off`, `false` and `no` (any case, spaces around ignored).
+fn switch_on(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// `LARP_ASYNC_COMPUTE=1` (default ON when `!one()`, opt-out `0|off|false|no`):
+/// run the title's compute queues on a true hardware D3D12
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue so compute work overlaps graphics.
+pub(crate) fn async_compute() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !one() && switch_on(std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref());
+        if on {
+            tracing::info!("host queues: true async compute queue enabled (LARP_ASYNC_COMPUTE=1)");
+        }
+        on
+    })
+}
+
+/// `LARP_ASYNC_DEP_SCHED` (default ON, opt-out `0|off|false|no`):
+/// cut coalesced layer sends ahead of a graphics submission with their own
+/// fence signal ([`sends_boundary`]) so async compute waits only for those
+/// sends and not the graphics draws behind them.
+pub(crate) fn dep_sched() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = switch_on(std::env::var("LARP_ASYNC_DEP_SCHED").ok().as_deref());
+        if !on {
+            tracing::info!(
+                "host queues: compute lists wait for a graphics submission's first mark where its sends ride with it (LARP_ASYNC_DEP_SCHED=0)"
+            );
+        }
+        on
+    })
+}
+
+/// Where a graphics submission whose `prelude` first lists are the layer's
+/// sends, of `lists` in all, is cut so that a signal stands right behind
+/// the sends.
+pub(crate) fn sends_boundary(wanted: bool, prelude: usize, lists: usize) -> Option<usize> {
+    (wanted && prelude > 0 && prelude < lists).then_some(prelude)
+}
+
+/// The D3D12 command queue type for host queue [`COMPUTE`].
+pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
+    if async_compute() {
+        D3D12_COMMAND_LIST_TYPE_COMPUTE
+    } else {
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+    }
+}
+
+/// The `crate::allocators` kind for a list submitted to `compute_queue`.
+pub(crate) fn allocator_kind(compute_queue: bool) -> usize {
+    if compute_queue && async_compute() {
+        crate::allocators::COMPUTE
+    } else {
+        crate::allocators::DIRECT
+    }
+}
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.
@@ -457,7 +512,7 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_one_queue;
+    use super::*;
 
     #[test]
     fn one_queue_flag_trims_environment_whitespace() {
@@ -466,5 +521,23 @@ mod tests {
         assert!(!parse_one_queue(None));
         assert!(!parse_one_queue(Some("0 ")));
         assert!(!parse_one_queue(Some("true")));
+    }
+
+    #[test]
+    fn a_switch_is_on_unless_turned_off() {
+        for on in [None, Some(""), Some("1"), Some("on"), Some("yes"), Some("2")] {
+            assert!(switch_on(on), "{on:?}");
+        }
+        for off in ["0", "off", "OFF", "false", "False", "no", " 0 "] {
+            assert!(!switch_on(Some(off)), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn the_sends_are_cut_off_only_where_lists_follow_them() {
+        assert_eq!(sends_boundary(true, 3, 7), Some(3));
+        assert_eq!(sends_boundary(false, 3, 7), None);
+        assert_eq!(sends_boundary(true, 0, 4), None);
+        assert_eq!(sends_boundary(true, 3, 3), None);
     }
 }

@@ -2177,17 +2177,17 @@ fn signed(v: i64) -> u64 {
 /// The bitstream: little-endian 32-bit words filled from bit 0.
 #[derive(Default)]
 struct Writer {
-    words: Vec<u32>,
+    bytes: Vec<u8>,
     cur: u64,
     bits: u32,
-    /// Per open block: abbreviation width, index of its length word.
+    /// Per open block: abbreviation width, byte offset after its length word.
     stack: Vec<(u32, usize)>,
 }
 
 impl Writer {
     fn with_capacity(words: usize) -> Self {
         Self {
-            words: Vec::with_capacity(words),
+            bytes: Vec::with_capacity(words * 4),
             cur: 0,
             bits: 0,
             stack: Vec::with_capacity(4),
@@ -2205,7 +2205,7 @@ impl Writer {
         self.cur |= v << self.bits;
         self.bits += width;
         if self.bits >= 32 {
-            self.words.push(self.cur as u32);
+            self.bytes.extend_from_slice(&(self.cur as u32).to_le_bytes());
             self.cur >>= 32;
             self.bits -= 32;
         }
@@ -2227,7 +2227,7 @@ impl Writer {
 
     fn align(&mut self) {
         if self.bits > 0 {
-            self.words.push(self.cur as u32);
+            self.bytes.extend_from_slice(&(self.cur as u32).to_le_bytes());
             self.cur = 0;
             self.bits = 0;
         }
@@ -2244,15 +2244,16 @@ impl Writer {
         self.vbr(id, 8);
         self.vbr(u64::from(width), 4);
         self.align();
-        self.words.push(0);
-        self.stack.push((width, self.words.len()));
+        self.bytes.extend_from_slice(&0u32.to_le_bytes());
+        self.stack.push((width, self.bytes.len()));
     }
 
     fn exit(&mut self) {
         self.emit(0, self.width()); // END_BLOCK
         self.align();
         let (_, start) = self.stack.pop().expect("open block");
-        self.words[start - 1] = (self.words.len() - start) as u32;
+        let words = ((self.bytes.len() - start) / 4) as u32;
+        self.bytes[start - 4..start].copy_from_slice(&words.to_le_bytes());
     }
 
     /// An unabbreviated record.
@@ -2281,11 +2282,7 @@ impl Writer {
 
     fn finish(mut self) -> Vec<u8> {
         self.align();
-        let mut out = Vec::with_capacity(self.words.len() * 4);
-        for &w in &self.words {
-            out.extend_from_slice(&w.to_le_bytes());
-        }
-        out
+        self.bytes
     }
 }
 
@@ -2294,7 +2291,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn writer_record_bytes_and_finish_match_reference() {
+    fn writer_record_bytes_matches_record() {
         let payloads: &[(&[u64], &[u8])] = &[
             (&[], b""),
             (&[], b"dxil-ms-dx"),
@@ -2318,10 +2315,33 @@ mod tests {
             ops.extend(bytes.iter().map(|&b| u64::from(b)));
             w_ref.record(6, &ops);
             w_ref.exit();
-            w_ref.align();
-            let expected: Vec<u8> = w_ref.words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            assert_eq!(got, expected);
+            assert_eq!(got, w_ref.finish());
         }
+    }
+
+    #[test]
+    fn writer_preserves_nested_block_lengths_and_tail_padding() {
+        let mut writer = Writer::default();
+        writer.bytes(b"BC\xc0\xde");
+        writer.enter(8, 3);
+        writer.record(2, &[0, 31, 32, u64::MAX]);
+        writer.enter(12, 4);
+        writer.record_bytes(6, &[7], b"dx.op");
+        writer.exit();
+        writer.record(4, &[17, 63, 64]);
+        writer.exit();
+        writer.emit(5, 3);
+
+        assert_eq!(
+            writer.finish(),
+            [
+                0x42, 0x43, 0xc0, 0xde, 0x21, 0x0c, 0x00, 0x00, 0x0b, 0x00, 0x00, 0x00,
+                0x13, 0x08, 0xe0, 0x03, 0x83, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0x27, 0x0c, 0x04, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x63,
+                0x18, 0x07, 0x39, 0xe0, 0x83, 0x1b, 0xbc, 0x03, 0x3c, 0x00, 0x00, 0x23,
+                0x86, 0xe8, 0x0f, 0x40, 0x01, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00,
+            ],
+        );
     }
 
     #[test]
@@ -2447,4 +2467,81 @@ mod tests {
         m.lower_negated_lds_adds();
         assert_eq!(m.atomic_add_and_cmpxchg_counts(), (0, 1));
     }
+}
+
+#[cfg(test)]
+impl Module {
+    #[cfg(windows)]
+    pub(crate) fn blocks_and_phis(&self) -> (usize, usize) {
+        (self.blocks.len(), self.blocks.iter().map(|b| b.phis.len()).sum())
+    }
+
+    /// The instructions of the blocks reached from the entry, one per line,
+    /// with results numbered in order and constants and functions written
+    /// out: two modules that compute the same thing the same way list the
+    /// same, whatever constants or dead code each made on the way.
+    pub(crate) fn listing(&self) -> String {
+        use std::fmt::Write;
+        let reached = self.reached();
+        let mut num = FxHashMap::default();
+        let mut out = String::new();
+        for (b, block) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            let _ = writeln!(out, "block {b}:");
+            for &i in block.phis.iter().chain(&block.body) {
+                let n = num.len();
+                num.insert(i, n);
+                let op = self.rename(&format!("{:?}", self.insts[i as usize].op), &num);
+                let _ = writeln!(out, "  %{n} = {op}");
+            }
+            let _ = writeln!(out, "  {}", self.rename(&format!("{:?}", block.term), &num));
+        }
+        out
+    }
+
+    /// Constant `id` written out, an aggregate's elements included.
+    fn const_text(&self, id: u32) -> String {
+        match &self.consts[id as usize].1 {
+            Const::Aggregate(all) => {
+                let all: Vec<String> = all.iter().map(|&e| self.const_text(e)).collect();
+                format!("{{{}}}", all.join(", "))
+            }
+            k => format!("{k:?}"),
+        }
+    }
+
+    /// `text` (an operation's `Debug`) with its values named as [`Self::listing`] names them.
+    fn rename(&self, text: &str, num: &FxHashMap<u32, usize>) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some((at, key)) = ["Inst(", "Const(", "Func(", "Global("]
+            .iter()
+            .filter_map(|&k| rest.find(k).map(|at| (at, k)))
+            .min()
+        {
+            let end = at + key.len() + rest[at + key.len()..].find(')').expect("a closing parenthesis");
+            out.push_str(&rest[..at]);
+            let id: u32 = rest[at + key.len()..end].parse().expect("an index");
+            match key {
+                "Inst(" => match num.get(&id) {
+                    Some(n) => write_into(&mut out, format_args!("%{n}")),
+                    None => write_into(&mut out, format_args!("%later{id}")),
+                },
+                "Const(" => out.push_str(&self.const_text(id)),
+                "Func(" => out.push_str(&self.funcs[id as usize].name),
+                _ => out.push_str(&self.globals[id as usize].name),
+            }
+            rest = &rest[end + 1..];
+        }
+        out.push_str(rest);
+        out
+    }
+}
+
+#[cfg(test)]
+fn write_into(out: &mut String, args: std::fmt::Arguments) {
+    use std::fmt::Write;
+    let _ = out.write_fmt(args);
 }

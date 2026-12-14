@@ -1083,8 +1083,7 @@ extern "system" fn hook_update_dynamic() {
 // ---------------------------------------------------------------------------
 
 fn env_disabled() -> bool {
-    std::env::var("LARP_WEATHER_FIX")
-        .map_or(true, |s| matches!(s.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "false" | "no"))
+    !larp_core::switch::on("LARP_WEATHER_FIX")
 }
 
 /// Installs the dynamic weather and season fixes in the mapped image at `base`

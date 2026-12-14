@@ -31,7 +31,7 @@ static FELL_BACK: AtomicU64 = AtomicU64::new(0);
 static LAST_TAKEN: AtomicU8 = AtomicU8::new(0);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
 static HIT: Mutex<Option<(usize, u64)>> = Mutex::new(None);
-static VIEW: Mutex<Option<View>> = Mutex::new(None);
+static VIEW: Mutex<Option<(View, u64)>> = Mutex::new(None);
 
 fn env_flag(name: &str) -> Option<bool> {
     let v = std::env::var(name).ok()?;
@@ -331,7 +331,7 @@ pub(crate) fn note_view(words: &[u32]) {
         if !SAID.swap(true, Relaxed) {
             tracing::info!(forward = ?view.view_to_world[2], position = ?view.position, "Ray Reconstruction: captured camera view");
         }
-        *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some(view);
+        *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some((view, crate::queue::presented() + 1));
     }
 }
 
@@ -339,12 +339,36 @@ pub(crate) fn note_hit_distance(resource: usize) {
     *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((resource, crate::queue::presented() + 1));
 }
 
-pub(crate) fn view() -> Option<View> {
-    if env_flag("LARP_RR_CAMERA") == Some(false) {
+/// Whether `LARP_RR_<name>` turns a part of the guides off: read once,
+/// as the environment is the launch's.
+fn turned_off(cell: &OnceLock<bool>, name: &str) -> bool {
+    *cell.get_or_init(|| env_flag(name) == Some(false))
+}
+
+fn camera_off() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    turned_off(&OFF, "LARP_RR_CAMERA")
+}
+
+fn translation_off() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    turned_off(&OFF, "LARP_RR_TRANSLATION")
+}
+
+fn hit_off() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    turned_off(&OFF, "LARP_RR_HIT")
+}
+
+fn view(fresh: &std::ops::RangeInclusive<u64>) -> Option<View> {
+    if camera_off() {
         return None;
     }
-    let mut v = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
-    if env_flag("LARP_RR_TRANSLATION") == Some(false) {
+    let (mut v, frame) = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
+    if !fresh.contains(&frame) {
+        return None;
+    }
+    if translation_off() {
         v.world_to_view[3] = [0.0, 0.0, 0.0, 1.0];
     }
     Some(v)
@@ -376,7 +400,16 @@ pub(crate) fn creation_failed() {
     let _ = fallback("NGX could not create the Ray Reconstruction feature");
 }
 
+// The dispatch reset arrives after this frame's bindings. Keep them on
+// a camera cut, but discard every address before a target rebuild.
+pub(crate) fn reset_guides(keep_frame: Option<u64>) {
+    gbuffer::reset(keep_frame);
+    let _ = HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
+    let _ = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
+}
+
 pub(crate) fn release_guides() {
+    reset_guides(None);
     convert::release_targets();
 }
 
@@ -468,15 +501,16 @@ pub(crate) fn gather(
     } else {
         return fallback(&format!("G-buffer {} not yet seen", gbuffer::pass_key(&map.pass)));
     };
-    if now.saturating_sub(bound.frame) > FRESH_FRAMES {
+    let fresh = now.saturating_sub(FRESH_FRAMES)..=now;
+    if !fresh.contains(&bound.frame) {
         return fallback(&format!("G-buffer {} not bound in the last {FRESH_FRAMES} frames", gbuffer::pass_key(&map.pass)));
     }
     let mut held = Vec::new();
     let mut hit_tex = None;
-    if env_flag("LARP_RR_HIT") != Some(false) {
+    if !hit_off() {
         let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((res, frame)) = noted
-            && now.saturating_sub(frame) <= FRESH_FRAMES
+            && fresh.contains(&frame)
             && let Ok(tex) = prepared_texture(list, res, "specular hit distance", &mut held, [1, 1])
         {
             // SAFETY: live D3D12 resource.
@@ -487,10 +521,10 @@ pub(crate) fn gather(
         }
     }
     let mut slot_tex = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
-        let &addr = bound.slots.get(slot).ok_or_else(|| format!("{name}: slot {slot} missing"))?;
+        let &addr = bound.slots().get(slot).ok_or_else(|| format!("{name}: slot {slot} missing"))?;
         prepared_texture(list, addr, name, &mut held, render)
     };
-    let view = view();
+    let view = view(&fresh);
     if map.converts() {
         let mut cache: Vec<(usize, ID3D12Resource)> = Vec::new();
         let mut get_slot = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
@@ -538,14 +572,15 @@ pub(crate) fn gather(
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };
-        let [albedo, specular, normals, hit_out, reactive_out] = made;
+        // The hit distance and reactive mask are made only where their input is.
+        let convert::Outputs { albedo, specular, normals, hit, reactive } = made;
         return Some(Guides {
             albedo,
             specular,
             normals,
             roughness: None,
-            hit: hit_tex.map(|_| hit_out),
-            reactive: color.map(|_| reactive_out),
+            hit,
+            reactive,
             specular_mv,
             packed: true,
             converted: true,
@@ -663,5 +698,38 @@ mod tests {
         for (actual, expected) in transformed.iter().zip([0.0f32, 0.0, 0.0, 1.0]) {
             assert!((actual - expected).abs() < 1e-5, "got {transformed:?}");
         }
+    }
+
+    #[test]
+    fn invalid_mapped_slots_are_rejected_including_optional_inputs() {
+        for (suffix, expected) in [
+            ("roughness:1", "roughness:1: null slot"),
+            ("roughness:3gloss", "roughness:3: slot past pass length 3"),
+            ("roughness:0a,specmv:1", "specmv:1: null slot"),
+            ("roughness:0a,specmv:3", "specmv:3: slot past pass length 3"),
+        ] {
+            let spec = format!("pass:10/_/28,albedo:2,specular:2,normals:0,{suffix}");
+            assert_eq!(Map::parse(&spec).unwrap_err(), expected);
+        }
+    }
+
+    #[test]
+    fn reset_guides_keeps_only_current_frame_and_clears_all_on_rebuild() {
+        let identity = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let sample = View { world_to_view: identity, view_to_world: identity, position: [0.0; 3], scale: [1.0, 1.0] };
+        *HIT.lock().unwrap() = Some((0x1234, 12));
+        *VIEW.lock().unwrap() = Some((sample, 13));
+        reset_guides(Some(13));
+        assert!(HIT.lock().unwrap().is_none(), "stale hit distance discarded on cut");
+        assert_eq!(VIEW.lock().unwrap().map(|(_, f)| f), Some(13), "current-frame view kept on cut");
+        assert!(view(&(14..=18)).is_none(), "view outside fresh window ignored");
+        assert_eq!(view(&(9..=13)), Some(sample), "view inside fresh window returned");
+        reset_guides(None);
+        assert!(VIEW.lock().unwrap().is_none(), "all cached guide state cleared on target rebuild");
     }
 }

@@ -188,6 +188,20 @@ pub(crate) enum By {
     Drain,
 }
 
+/// Whether a making of a title slot takes the slot's record for changed
+/// ([`HostHeap::make_from`]).
+#[derive(Clone, Copy)]
+enum Again<'a> {
+    /// Only if the record is not the one the slot was last made from.
+    No,
+    /// Whether it is or not ([`HostHeap::remake`]).
+    Yes,
+    /// As `Yes`, for a slot that has to let go of a resource placed in one
+    /// of these heaps of replaced layouts of the alias pool
+    /// ([`HostHeap::lets_go`]); nothing is made of any other.
+    Placed(&'a [usize]),
+}
+
 /// Whether `view` is of a texture the title may fill itself: a texture it
 /// placed in memory, or a texture object.
 pub(crate) fn is_texture_view(view: &View) -> bool {
@@ -199,6 +213,39 @@ pub(crate) fn is_texture_view(view: &View) -> bool {
                 && crate::resource::buffer_bytes(*r as crate::object::This).is_none()
         }
         _ => false,
+    }
+}
+
+/// Whether a slot made from a record that names `view`, and has not changed
+/// since, shows what `view` names now. A view of an object does until the
+/// title releases the object, which ends the view. One of an address never
+/// ends, whatever comes to lie there: `copied` and `written` tell whether the
+/// resource the slot shows is still the host copy of a title buffer at an
+/// address, and of the texture the host writes there.
+fn still_shows(view: &View, copied: impl FnOnce(u64) -> bool, written: impl FnOnce(u64) -> bool) -> bool {
+    const BUFFER: u32 = 1;
+    match view {
+        View::Shader(..) | View::Unordered(..) => true,
+        &View::Constant(address, _) => copied(address),
+        View::Placed(_, resource, _) if resource[0] == BUFFER => {
+            buffer_range(view).is_some_and(|(address, _)| copied(address))
+        }
+        View::Placed(_, _, desc) => written(u64::from(desc[10]) | u64::from(desc[11]) << 32),
+        View::Sampler(_) | View::ConsoleSampler(_) => false,
+    }
+}
+
+/// Whether the making of a slot from `view` looks at an object of the
+/// title's: a view of an object, or of a texture placed in memory, which is
+/// made as a view of the title texture that lies there (`placed_texture`).
+/// Such a making is safe only where the title cannot release the object
+/// meanwhile (its own write of the record, a draw that reads the slot).
+fn names_title_texture(view: &View) -> bool {
+    const BUFFER: u32 = 1;
+    match view {
+        View::Shader(..) | View::Unordered(..) => true,
+        View::Placed(_, resource, _) => resource[0] != BUFFER,
+        View::Constant(..) | View::Sampler(_) | View::ConsoleSampler(_) => false,
     }
 }
 
@@ -1097,6 +1144,39 @@ pub(crate) mod drawstat {
     }
 }
 
+/// The slots a search for a free run of `n` looks at, in order: from `next` to
+/// the end of the ring, then from the start up to `n - 1` slots past `next`,
+/// so a free run that lies across `next` is found too. From `next == 0` the
+/// first part is the whole ring and there is nothing before `next` to come
+/// back for.
+fn search_order(len: usize, next: usize, n: usize) -> impl Iterator<Item = usize> {
+    let next = next.min(len);
+    let back = if next == 0 { 0 } else { (next + n - 1).min(len) };
+    (next..len).chain(0..back)
+}
+
+/// The first of `n` free slots in a row in `taken` (a ring of `taken.len()`
+/// slots), searched from `next` ([`search_order`]). A run does not wrap past
+/// the end of the ring.
+fn free_run(taken: &[bool], next: usize, n: usize) -> Option<usize> {
+    let len = taken.len();
+    if n == 0 || n > len {
+        return None;
+    }
+    let (mut run, mut last) = (0, usize::MAX);
+    for at in search_order(len, next, n) {
+        if at != last.wrapping_add(1) {
+            run = 0;
+        }
+        last = at;
+        run = if taken[at] { 0 } else { run + 1 };
+        if run == n {
+            return Some(at + 1 - n);
+        }
+    }
+    None
+}
+
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
@@ -1114,23 +1194,10 @@ impl HostHeap {
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let n = n as usize;
-        // Search from `next` on, then from the start.
-        let starts = (*next as usize..self.dynamic as usize).chain(0..*next as usize);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { self.dynamic as usize } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+        // From `next` to the end, then back to `n - 1` slots past `next`: a
+        // free run that lies across `next` is found too, and a run never wraps
+        // past the end.
+        let found = if enough { free_run(taken, *next as usize, n) } else { None };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
@@ -1381,6 +1448,79 @@ impl HostHeap {
     /// Whether title slot `index` holds a host resource for what it shows.
     pub(crate) fn keeps(&self, index: u32) -> bool {
         self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+    }
+
+    /// What title slot `index` keeps alive.
+    #[cfg(test)]
+    pub(crate) fn kept_by(&self, index: u32) -> Option<ID3D12Resource> {
+        self.kept[index as usize].lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The title slots that have to let go of a resource placed in one of
+    /// `heaps` ([`HostHeap::lets_go`]). Reads every slot: for a pass made
+    /// after the title replaced its alias pool (`crate::poolheap`).
+    pub(crate) fn slots_placed_in(&self, heaps: &[usize], handle: impl Fn(u32) -> u64) -> Vec<u32> {
+        if self.sampler {
+            return Vec::new();
+        }
+        // Many slots show the same few resources: each is asked about once.
+        // (An address another resource has by the time it is met again gives
+        // a wrong answer, which the next look, or the making, sets right.)
+        let mut asked: std::collections::HashMap<usize, bool> = Default::default();
+        let mut slots = Vec::new();
+        for index in 0..self.count {
+            let placed = self.kept[index as usize].lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| {
+                *asked
+                    .entry(windows::core::Interface::as_raw(kept) as usize)
+                    .or_insert_with(|| crate::poolheap::heap_of(kept).is_some_and(|heap| heaps.contains(&heap)))
+            });
+            if !placed {
+                continue;
+            }
+            let _stripe = self.made_locks[self.stripes.at(index)].0.lock().unwrap_or_else(|e| e.into_inner());
+            let made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+            let [tag, i, generation] = super::read_record::<3>(handle(index));
+            let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+            if self.lets_go(index, made == u64::from(generation) << 32 | u64::from(i), view.as_ref(), heaps).is_some() {
+                slots.push(index);
+            }
+        }
+        slots
+    }
+
+    /// Makes title slot `index` again from its record at `handle`, if it
+    /// still has to let go of a resource placed in one of `heaps`
+    /// ([`HostHeap::lets_go`]): which heap's it let go of. No submission in
+    /// flight may read the slot.
+    pub(crate) fn remake_placed_in(&self, index: u32, handle: u64, heaps: &[usize]) -> Option<usize> {
+        let shown = || self.kept[index as usize].lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let before = shown()?;
+        let heap = crate::poolheap::heap_of(&before)?;
+        let which = heaps.iter().position(|&h| h == heap)?;
+        let _ = self.make_from(index, handle, By::Drain, Again::Placed(heaps));
+        (shown().as_ref() != Some(&before)).then_some(which)
+    }
+
+    /// Whether title slot `index`, whose record names `view` (none: no view,
+    /// or one that has ended), has to let go of the resource it shows: one
+    /// placed in one of `heaps`, those of replaced layouts of the alias pool
+    /// (`crate::poolheap`), that the record no longer names. Which heap it
+    /// is. `unchanged`: the slot was made from this very record. Called under
+    /// the slot's stripe; of the title's objects only those are looked at
+    /// that cannot end meanwhile, for the title may release one on any thread.
+    fn lets_go(&self, index: u32, unchanged: bool, view: Option<&View>, heaps: &[usize]) -> Option<usize> {
+        let kept = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+        let heap = crate::poolheap::heap_of(&kept)?;
+        let which = heaps.iter().position(|&h| h == heap)?;
+        let stays = unchanged
+            && view.is_some_and(|view| {
+                still_shows(
+                    view,
+                    |address| crate::shadow::copies(address, &kept),
+                    |address| crate::resource::written_is(address, &kept),
+                )
+            });
+        (!stays).then_some(which)
     }
 
     /// Runs `f`, a write of a slot's record, under the lock every making
@@ -1801,7 +1941,7 @@ impl HostHeap {
     pub(crate) fn remake(&self, index: u32, handle: u64, by: By) {
         #[cfg(feature = "diagnostics")]
         super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.make_from(index, handle, by, true);
+        let _ = self.make_from(index, handle, by, Again::Yes);
     }
 
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
@@ -1833,11 +1973,11 @@ impl HostHeap {
     /// views are made only for draws ([`By::Draw`]), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror_by(&self, index: u32, handle: u64, by: By) -> Option<View> {
-        self.make_from(index, handle, by, false)
+        self.make_from(index, handle, by, Again::No)
     }
 
-    /// [`HostHeap::mirror_by`]; `again`: the record is taken for changed
-    /// whether it is or not ([`HostHeap::remake`]).
+    /// [`HostHeap::mirror_by`]; `again`: whether the record is taken for
+    /// changed though it is not ([`Again`]).
     ///
     /// The record is read under the lock over `made` and judged under it
     /// to the end: a making that read it before the lock could make the
@@ -1851,7 +1991,7 @@ impl HostHeap {
     /// another texture now (kept on it by a hold, `crate::texevents::hold`):
     /// any making of the record makes the slot, and a record of no view
     /// makes it null.
-    fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
+    fn make_from(&self, index: u32, handle: u64, by: By, again: Again) -> Option<View> {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
         let for_draw = by == By::Draw;
         // Diagnostics: the title slots device calls write (they must lie
@@ -1883,7 +2023,7 @@ impl HostHeap {
         // and direct-table writes complete. Ended views (`view_at == None`)
         // fall through to the locked slow path so the host slot is nulled.
         #[cfg(not(feature = "diagnostics"))]
-        if for_draw && !again {
+        if for_draw && matches!(again, Again::No) {
             let [tag, i, generation] = super::read_record::<3>(handle);
             if fast_draw_made_hit(&self.made[index as usize], tag, i, generation)
                 && let Some(view) = view_at(i, generation)
@@ -1913,7 +2053,23 @@ impl HostHeap {
         let [tag, i, generation] = super::read_record::<3>(handle);
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
-        let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        let mut view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        if let Again::Placed(heaps) = again {
+            // (Asked under the lock: the slot may have been made again, by
+            // the title's write or a draw, since it was found.)
+            self.lets_go(index, prev_made == key, view.as_ref(), heaps)?;
+            // No slot is made here of a record that names a texture of the
+            // title's ([`names_title_texture`]): the title may release it on
+            // another thread meanwhile, which a draw that reads the slot
+            // rules out and this pass does not. The slot is made null and
+            // left, as one not made yet, for what reads it next.
+            view = view.filter(|view| !names_title_texture(view));
+        }
+        // (The pass after a replaced pool: no draw or write of the title's
+        // stands behind it, so what it says names no object of the title's.)
+        #[cfg(feature = "diagnostics")]
+        let pass = matches!(again, Again::Placed(_));
+        let again = !matches!(again, Again::No);
         // A slot the title freed while it showed a texture of
         // `crate::texevents`' registry keeps showing it until the title's
         // pool has it back, for the lists that may pick it by an index from
@@ -1938,7 +2094,9 @@ impl HostHeap {
                         Some(View::Shader(0, _)) | Some(View::Unordered(0, _, _)) => {
                             "a view of no resource (a null view of the title's)".to_string()
                         }
-                        // (A view in the table is of a resource the title has not released.)
+                        // (A view in the table is of a resource the title has not released;
+                        // it may release it under the pass, which does not look at it.)
+                        Some(View::Shader(..)) | Some(View::Unordered(..)) if pass => "a view of an object".to_string(),
                         Some(View::Shader(r, _)) | Some(View::Unordered(r, _, _)) => {
                             format!("a view of an object, {}", crate::resource::shape(r as crate::object::This))
                         }
@@ -3938,12 +4096,13 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
             };
+            let desc = crate::mip_bias::adjust(crate::sampler::adjust_host_anisotropy(desc));
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::sampler::console(words);
+            let desc = crate::mip_bias::adjust_console(words);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))
@@ -4579,6 +4738,57 @@ fn give_back<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A view of an object shows it until it ends; one of an address only
+    /// while the slot's resource is still the copy of what lies there.
+    #[test]
+    fn a_slot_shows_what_its_view_names_by_the_kind_of_the_view() {
+        let shows = |view: &View, copied: Option<u64>, written: Option<u64>| {
+            still_shows(view, |at| copied == Some(at), |at| written == Some(at))
+        };
+        // Views of objects: no address is asked about.
+        let object = [View::Shader(0x10, None), View::Unordered(0x10, 0, None)];
+        assert!(object.iter().all(|view| shows(view, None, None)));
+
+        let constant = View::Constant(0x9000, 256);
+        assert!(shows(&constant, Some(0x9000), None));
+        assert!(!shows(&constant, None, Some(0x9000)));
+
+        // A texture placed at an address above 4 GiB: the host texture written there.
+        let mut desc = [0; 16];
+        (desc[10], desc[11]) = (0x9000, 0x2);
+        let mut resource = [0; 14];
+        resource[0] = 3;
+        let texture = View::Placed(false, resource, desc);
+        assert!(shows(&texture, None, Some(0x2_0000_9000)));
+        assert!(!shows(&texture, Some(0x2_0000_9000), None));
+    }
+
+    /// The pass that lets go of a replaced alias pool's resources makes no
+    /// slot of a record that names a title texture: only buffer views, which
+    /// a pass that is no draw leaves null, go on to the making.
+    #[test]
+    fn a_view_of_a_title_texture_is_told_from_one_of_buffer_memory() {
+        let (mut texture, mut buffer) = ([0; 14], [0; 14]);
+        (texture[0], buffer[0]) = (3, 1);
+        let of_textures = [
+            View::Shader(0x10, None),
+            View::Unordered(0x10, 0, None),
+            View::Placed(false, texture, [0; 16]),
+            View::Placed(true, texture, [0; 16]),
+        ];
+        assert!(of_textures.iter().all(names_title_texture));
+        let others = [
+            View::Constant(0x9000, 256),
+            View::Placed(false, buffer, [0; 16]),
+            View::Placed(true, buffer, [0; 16]),
+            View::Sampler([0; 13]),
+            View::ConsoleSampler([0; 27]),
+        ];
+        assert!(!others.iter().any(names_title_texture));
+        // What is left to the making is left for a draw.
+        assert!(others[..3].iter().all(View::is_buffer));
+    }
 
     #[test]
     fn only_a_view_the_title_made_empty_has_no_elements_on_the_host() {
@@ -5545,7 +5755,7 @@ mod tests {
             assert!(super::super::write_record(handle, view.clone()));
             for by in [By::Write, By::Draw, By::Drain] {
                 // (It gives the record's view, whatever the slot got.)
-                let read = heap.make_from(index + 8, handle, by, false);
+                let read = heap.make_from(index + 8, handle, by, Again::No);
                 assert!(matches!(read, Some(View::Sampler(_) | View::ConsoleSampler(_))), "{read:?}");
                 assert_eq!(host.log_messages(), None, "make_from by {by:?} of {view:?}");
             }
@@ -5917,5 +6127,51 @@ mod pack12b_descriptor_tests {
         assert!(!fast_draw_made_hit(&made_arc, VIEW_TAG, 42, 6));
         assert!(!fast_draw_made_hit(&made_arc, VIEW_TAG, 43, 5));
         writer.join().unwrap();
+    }
+}
+
+/// The free-run search of [`super::HostHeap::dynamic`], on its own.
+#[cfg(test)]
+mod free_run_tests {
+    use super::{free_run, search_order};
+
+    fn ring(taken: &str) -> Vec<bool> {
+        taken.bytes().map(|b| b == b'x').collect()
+    }
+
+    /// A run that begins before `next` and runs past it is found: the first
+    /// part of the search (from `next` to the end) cannot see it.
+    #[test]
+    fn a_run_that_lies_across_next_is_found() {
+        let t = ring("xx....xx");
+        assert_eq!(free_run(&t, 2, 4), Some(2));
+        // The same ring with `next` past the run's end: found from the start.
+        assert_eq!(free_run(&t, 6, 4), Some(2));
+        // One free slot short of a run: none.
+        assert_eq!(free_run(&t, 2, 5), None);
+        // A run never wraps past the end of the ring: the free slots 6, 7, 0 and 1
+        // are four, but not in a row on the ring.
+        assert_eq!(free_run(&ring("..xxxx.."), 6, 4), None);
+        // From the start the first fit is the run at 0, not the wrap.
+        assert_eq!(free_run(&ring("..xxxx.."), 0, 2), Some(0));
+    }
+
+    /// From 0 each slot is looked at once: a failed search on a fragmented
+    /// ring does not go over its first slots again under the lock.
+    #[test]
+    fn from_zero_each_slot_is_looked_at_once() {
+        assert!(search_order(8, 0, 3).eq(0..8));
+        assert_eq!(free_run(&ring(".x.x.x.x"), 0, 3), None);
+        // From elsewhere the search comes back n - 1 slots past `next`.
+        assert!(search_order(8, 5, 3).eq((5..8).chain(0..7)));
+        assert!(search_order(8, 9, 3).eq(0..8));
+    }
+
+    #[test]
+    fn nothing_free_or_too_long() {
+        assert_eq!(free_run(&ring("xxxx"), 1, 1), None);
+        assert_eq!(free_run(&ring("...."), 0, 5), None);
+        assert_eq!(free_run(&ring("...."), 0, 0), None);
+        assert_eq!(free_run(&ring("...."), 9, 4), Some(0));
     }
 }

@@ -47,8 +47,7 @@ pub(crate) fn wanted() -> bool {
     static OFF: AtomicBool = AtomicBool::new(false);
     static CHECKED: AtomicBool = AtomicBool::new(false);
     if !CHECKED.load(Ordering::Relaxed) {
-        let off = std::env::var("LARP_FG_HUDLESS")
-            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
+        let off = larp_core::switch::off("LARP_FG_HUDLESS");
         OFF.store(off, Ordering::Relaxed);
         CHECKED.store(true, Ordering::Relaxed);
         if off {
@@ -210,7 +209,9 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     let Some(copy) = hudless_texture(texture, id) else { return };
     crate::cardzones::own(list, CARD_COPY);
     // To a layout that holds the copy's read, the copy, back to the layout
-    // the draw's own preparation finds it in.
+    // the draw uses (`before_shown_target` runs inside `if ran` after `prepare`
+    // and before the draw call; `targets_used` emits no barriers for
+    // title-owned presented textures, so `layout_now` is unchanged).
     let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
     crate::barriers::record_textures7(&list.list7, std::slice::from_ref(&to));
     // SAFETY: an open list; the source is in a copy-source layout in it,

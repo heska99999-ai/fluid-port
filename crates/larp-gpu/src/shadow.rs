@@ -155,6 +155,16 @@ pub(crate) struct Shadow {
     /// but its truth is title memory, whose bytes go up to it at its first
     /// use and at each close of a write lock on it.
     uploaded: Option<Arc<crate::bufobj::Object>>,
+    /// Of such a copy: its buffer is a piece of a card heap
+    /// ([`uploaded_buffer`]), which was not made zeroed: it holds what a
+    /// former buffer left there until the object's bytes go up to it. A
+    /// committed buffer and a slab-placed one (`crate::ownedslab`) start as
+    /// zeros.
+    unzeroed: bool,
+    /// Of an `unzeroed` copy: zeros for its bytes past the object's (from
+    /// `len` to the buffer's 64 KiB) have gone out with an upload
+    /// ([`OwnedSend::tail`]), the first one.
+    tail_zeroed: AtomicBool,
     /// Of such a copy, with `LARP_OBJECT_DIRECT`: in card memory the CPU
     /// maps, written in place at closes ([`objdirect`]); `None` otherwise.
     object_direct: Option<Box<objdirect::Direct>>,
@@ -2078,51 +2088,81 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
+    let_go_idle_from(&LOOSE, &CARDED, idle_window_test, retire_idle);
+}
+
+fn idle_window_test() -> impl Fn(&Shadow) -> bool {
     const IDLE_FRAMES: u64 = 4;
-    let gone: Vec<Arc<Shadow>> = {
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    // With the card's memory at its target, a window whose copy is in
+    // it goes after the shortest wait, whatever the PC's memory says.
+    let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
+    let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
+    move |s| {
+        let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
+        !s.owned
+            && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
+            && crate::host::references(&s.buffer) == 1
+    }
+}
+
+fn let_go_idle_from<T, F: Fn(&T) -> bool>(
+    loose: &Mutex<BTreeMap<(u64, u64), Arc<T>>>,
+    carded: &Mutex<Vec<std::sync::Weak<T>>>,
+    prepare: impl FnOnce() -> F,
+    retire: impl FnOnce(Vec<Arc<T>>),
+) {
+    // Skip memory queries on an empty sweep and keep them outside the map lock.
+    if loose.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        return;
+    }
+    let idle = prepare();
+    let gone: Vec<_> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
-        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-        if map.is_empty() {
-            return;
-        }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        // With the card's memory at its target, a window whose copy is in
-        // it goes after the shortest wait, whatever the PC's memory says.
-        let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
-        let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
-        let idle: Vec<(u64, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                // A window of memory the GPU owns holds its bytes alone:
-                // kept.
-                let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
-                !s.owned
-                    && Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
-            .map(|(key, _)| *key)
-            .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        let mut map = loose.lock().unwrap_or_else(|e| e.into_inner());
+        map.extract_if(.., |_, s| Arc::strong_count(s) == 1 && idle(s))
+            .map(|(_, s)| s)
+            .collect()
     };
     if !gone.is_empty() {
-        let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
-        crate::host::trail(|| {
-            format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
-        });
+        retire(gone);
     }
-    for shadow in gone {
-        LET_GO[0].fetch_add(1, Ordering::Relaxed);
-        LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
-        // Hand off release-only Shadow drop to bounded larp-reaper once
-        // in-flight submissions complete (never blocks the submit thread).
-        crate::host::retire_release(shadow.len as usize, shadow);
-    }
-    // Periodically reap dropped Weak<Shadow> entries from CARDED even when
-    // card_dirty takes its lock-free O(1) fast path.
-    if let Ok(mut carded) = CARDED.try_lock() {
+    // Even a sweep with no evictions may find dead entries skipped by card_dirty.
+    if let Ok(mut carded) = carded.try_lock() {
         carded.retain(|weak| weak.strong_count() > 0);
+    }
+}
+
+fn retire_idle(gone: Vec<Arc<Shadow>>) {
+    let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
+    crate::host::trail(|| {
+        format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
+    });
+    LET_GO[0].fetch_add(went as u64, Ordering::Relaxed);
+    LET_GO[1].fetch_add(bytes, Ordering::Relaxed);
+    batch_shadow_chunks(gone, |s| s.len, |bytes, batch| {
+        crate::host::retire_release_many(batch.len(), bytes, batch);
+    });
+}
+
+const IDLE_SHADOW_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// Keep oversized windows intact in their own batch.
+fn batch_shadow_chunks<T>(items: Vec<T>, len_of: impl Fn(&T) -> u64, mut emit: impl FnMut(usize, Vec<T>)) {
+    let mut batch = Vec::new();
+    let mut bytes = 0usize;
+    for item in items {
+        let len = usize::try_from(len_of(&item)).unwrap_or(usize::MAX);
+        if !batch.is_empty() && bytes.saturating_add(len) > IDLE_SHADOW_BATCH_BYTES {
+            emit(bytes, std::mem::take(&mut batch));
+            bytes = 0;
+        }
+        bytes = bytes.saturating_add(len);
+        batch.push(item);
+    }
+    if !batch.is_empty() {
+        emit(bytes, batch);
     }
 }
 
@@ -2493,6 +2533,8 @@ impl Shadow {
             fed: false,
             lines: None,
             uploaded: None,
+            unzeroed: false,
+            tail_zeroed: AtomicBool::new(false),
             object_direct: None,
             bufobj_mirror: Mutex::new(None),
             readback: None,
@@ -2602,6 +2644,11 @@ impl Shadow {
     /// their bytes too, and the layer's readers read them there.
     pub(crate) fn owned(&self) -> bool {
         self.owned && self.uploaded.is_none() && !self.fed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_fed(bytes: &'static [u8]) -> Arc<Shadow> {
+        Arc::new(Self::fed_copy(bytes.as_ptr() as u64, bytes.len() as u64).unwrap())
     }
 
     /// The title's graphics heap fed (`crate::heapfeed`): a buffer in the
@@ -2753,14 +2800,16 @@ impl Shadow {
         self.uploaded.as_ref()
     }
 
-    /// The copy of the buffer object `object` (`crate::bufobj`): as
-    /// [`Shadow::owned_copy`]'s, a buffer in the card's memory of the
-    /// object's size on 64 KiB that no CPU maps; counted apart from the copies
-    /// of memory the GPU owns. Placed in a shared `ownedslab` heap for copies
-    /// up to 1 MiB, in pooled `heaps::Kind::Card` for 1–16 MiB (immediately
-    /// overwritten by `Upload::First` before GPU read), else committed.
-    fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
-        const UPLOADED_POOLED_MAX: u64 = 16 << 20;
+    /// The copy of the buffer object `object` (`crate::bufobj`): a buffer in
+    /// the card's memory of the object's size on 64 KiB that no CPU maps;
+    /// counted apart from the copies of memory the GPU owns. Placed in a
+    /// shared `ownedslab` heap for copies up to 1 MiB (never-used zeroed
+    /// range), in pooled `heaps::Kind::Card` up to 32 MiB (`uploaded_buffer`,
+    /// with its tail zeroed on the first upload via [`OwnedSend::tail`]),
+    /// else committed and zeroed. When `zeroed` is true (first upload could
+    /// not be made) or `Host::zeros()` is unavailable, an unzeroed card-heap
+    /// piece is never taken.
+    fn uploaded_copy(object: Arc<crate::bufobj::Object>, zeroed: bool) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
         let host = host()?;
@@ -2768,13 +2817,13 @@ impl Shadow {
         let mut object_direct = None;
         // `LARP_OBJECT_DIRECT`: in card memory the CPU maps, written in place
         // at closes ([`objdirect`]); else, or where it cannot be made, fall
-        // back to pooled / committed card memory as before.
-        let buffer = if let Some((buffer, map)) = crate::bufobj::direct_wanted()
+        // back to slab / card-heap / committed card memory.
+        let (buffer, made_zeroed) = if let Some((buffer, map)) = crate::bufobj::direct_wanted()
             .then(|| host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true))
             .flatten()
         {
             object_direct = Some(Box::new(objdirect::Direct::new(map)));
-            buffer
+            (buffer, true)
         } else {
             let placed = crate::ownedslab::place(size).and_then(|(heap, offset, placed)| {
                 let buffer = host
@@ -2785,27 +2834,11 @@ impl Shadow {
                 Some(buffer)
             });
             match placed {
-                Some(buffer) => buffer,
+                Some(buffer) => (buffer, true),
                 None => {
-                    let pooled = (size <= UPLOADED_POOLED_MAX)
-                        .then(|| {
-                            crate::heaps::buffer(
-                                &host.device,
-                                crate::heaps::Kind::Card,
-                                crate::hostmem::Pool::Copies,
-                                size,
-                                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
-                                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                            )
-                        })
-                        .flatten();
-                    match pooled {
-                        Some(buffer) => {
-                            crate::host::note_buffer("unordered access", &buffer, size);
-                            buffer
-                        }
-                        None => host.uav_buffer(crate::hostmem::Pool::Copies, size)?,
-                    }
+                    let committed = || host.uav_buffer(crate::hostmem::Pool::Copies, size);
+                    // No piece without the zeros its tail takes.
+                    uploaded_buffer(&host.device, size, zeroed || host.zeros().is_none(), committed)?
                 }
             }
         };
@@ -2816,6 +2849,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        shadow.unzeroed = !made_zeroed;
         shadow.object_direct = object_direct;
         shadow.slab = slab;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
@@ -4666,6 +4700,10 @@ pub(crate) struct OwnedSend {
     pub(crate) copy: Arc<Shadow>,
     pub(crate) upload: ID3D12Resource,
     pub(crate) spans: OwnedSpans,
+    /// Bytes of `copy` past `copy.len` the caller fills with zeros in the same
+    /// submission (`Host::zeros`): the tail of a copy that was not made
+    /// zeroed, with its first upload. 0 otherwise.
+    pub(crate) tail: u64,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
     arena: Option<usize>,
@@ -5032,6 +5070,7 @@ fn reserve_owned_send(
         copy: shadow.clone(),
         upload,
         spans: owned_spans,
+        tail: 0,
         arena,
     });
     objdirect::queued(shadow);
@@ -5186,6 +5225,66 @@ fn no_upload(shadow: &Shadow) {
     }
 }
 
+/// What stands for an uploaded copy whose first upload cannot be made
+/// ([`lookup`]). A copy that is not `unzeroed` (a committed or a slab-placed
+/// buffer: zeros) stands for itself, as it always did: nothing is let go
+/// and nothing is made. For an `unzeroed` one (a piece of a card heap) it
+/// is the copy `zeroed` makes (a committed buffer, zeros), or none when it
+/// makes none: the piece is let go either way and is never the answer, as
+/// it holds a former buffer's bytes. It is let go first, so that it is back
+/// in its heap before the committed buffer is asked for (memory is short on
+/// this path).
+fn in_place_of_unfilled<T>(
+    copy: T,
+    unzeroed: bool,
+    zeroed: impl FnOnce() -> Option<T>,
+    let_go: impl FnOnce(T),
+) -> Option<T> {
+    if !unzeroed {
+        return Some(copy);
+    }
+    let_go(copy);
+    zeroed()
+}
+
+/// The buffer of an uploaded copy of `size` bytes
+/// ([`Shadow::uploaded_copy`]): a piece of one of the layer's card heaps,
+/// and `committed`'s when it has to be `zeroed` or no piece is to be had
+/// (a copy past the largest piece, or a device that refuses to place it).
+/// With it, whether it was made zeroed: `committed`'s is, a piece is not.
+fn uploaded_buffer(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    size: u64,
+    zeroed: bool,
+    committed: impl FnOnce() -> Option<ID3D12Resource>,
+) -> Option<(ID3D12Resource, bool)> {
+    if zeroed {
+        return committed().map(|buffer| (buffer, true));
+    }
+    let placed = crate::heaps::buffer(
+        device,
+        crate::heaps::Kind::Card,
+        crate::hostmem::Pool::Copies,
+        size,
+        windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
+        windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    );
+    match placed {
+        Some(buffer) => {
+            // As `Host::uav_buffer` notes the committed ones.
+            crate::host::note_buffer("unordered access, placed", &buffer, size);
+            Some((buffer, false))
+        }
+        None => committed().map(|buffer| (buffer, true)),
+    }
+}
+
+/// The bytes of a buffer of `width` bytes that an upload of `len` bytes to
+/// its start leaves as they were.
+fn unfilled_tail(width: u64, len: u64) -> u64 {
+    width.saturating_sub(len)
+}
+
 /// [`owned_upload`] with [`OWNED_SENDS`] held already (`sends`) and the
 /// piece of upload memory cut in that same section (`piece`, of
 /// `shadow.len` bytes at least).
@@ -5245,10 +5344,15 @@ fn owned_upload_held(
             }
         }
     }
+    // Once: under `OWNED_SENDS`, with the upload that is ahead of the
+    // copy's first use.
+    let first = shadow.unzeroed && !shadow.tail_zeroed.swap(true, Ordering::Relaxed);
+    let tail = if first { unfilled_tail(shadow.host_shape().0, len) } else { 0 };
     sends.sends.push(OwnedSend {
         copy: shadow.clone(),
         upload,
         spans: OwnedSpans::Single { at: 0, offset, len },
+        tail,
         arena,
     });
     objdirect::queued(shadow);
@@ -5347,6 +5451,16 @@ pub(crate) fn unregister(resource: usize, start: u64) {
         crate::descriptor::stage::changed,
         crate::host::retire,
     );
+}
+
+/// Whether `buffer` is the copy of a title buffer that holds `address`. Makes
+/// none.
+pub(crate) fn copies(address: u64, buffer: &ID3D12Resource) -> bool {
+    buffers()
+        .range(..=(address, usize::MAX))
+        .rev()
+        .take(64)
+        .any(|(_, e)| e.end > address && e.shadow.as_ref().is_some_and(|s| s.buffer == *buffer))
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -5864,8 +5978,8 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         };
         let bytes = seen.end - key.0;
         // Made with no lock held.
-        let copy = match plan {
-            Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
+        let mut copy = match plan {
+            Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object, false)?),
             Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),
             Plan::Fed(from, to) => match fed_for(key.0, bytes, from, to) {
                 Some(fed) => fed,
@@ -5920,7 +6034,21 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                         drop(upload.take());
                         match want.make() {
                             Some(made) => upload = Some(made),
-                            None => no_memory = true,
+                            None => {
+                                no_memory = true;
+                                // Nothing will fill a buffer object's copy.
+                                // One made zeroed stays, as it always did.
+                                // One that is a piece of a card heap is
+                                // not zeros: a committed one takes its
+                                // place (not stored yet: no list has it),
+                                // and without that one there is no copy: a
+                                // piece is never stored unfilled.
+                                if let Some(object) = copy.uploaded.clone() {
+                                    let unzeroed = copy.unzeroed;
+                                    let zeroed = || Shadow::uploaded_copy(object, true).map(Arc::new);
+                                    copy = in_place_of_unfilled(copy, unzeroed, zeroed, lost)?;
+                                }
+                            }
                         }
                         continue;
                     }
@@ -6288,6 +6416,97 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A placed copy with no first upload is never the answer: the zeroed
+    /// copy stands for it, or nothing does, and it is let go in both cases.
+    #[test]
+    fn an_unfilled_placed_copy_is_never_stored() {
+        // What happened, in order: the placed copy goes before the zeroed
+        // one is asked for.
+        let did = std::cell::RefCell::new(Vec::new());
+        let make = |made: Option<&'static str>| {
+            did.borrow_mut().push("zeroed asked for");
+            made
+        };
+        let let_go = |copy: &'static str| did.borrow_mut().push(copy);
+        let stored = in_place_of_unfilled("placed", true, || make(Some("zeroed")), let_go);
+        assert_eq!(stored, Some("zeroed"));
+        assert_eq!(*did.borrow(), ["placed", "zeroed asked for"]);
+        did.borrow_mut().clear();
+        let stored = in_place_of_unfilled("placed", true, || make(None), let_go);
+        assert_eq!(stored, None, "no committed buffer: no copy, not the placed one");
+        assert_eq!(*did.borrow(), ["placed", "zeroed asked for"]);
+    }
+
+    /// What an upload leaves of a copy: the tail past the object's bytes,
+    /// none where the object fills its buffer or (never made so) is longer.
+    #[test]
+    fn the_unfilled_tail_is_the_buffer_past_the_upload() {
+        assert_eq!(unfilled_tail(1 << 16, 1024), (1 << 16) - 1024);
+        assert_eq!(unfilled_tail(3 << 16, (2 << 16) + 1), (1 << 16) - 1);
+        assert_eq!(unfilled_tail(1 << 16, 1 << 16), 0);
+        assert_eq!(unfilled_tail(1 << 16, (1 << 16) + 1), 0);
+    }
+
+    /// A copy made zeroed (committed, or slab-placed) with no first upload stays
+    /// the answer, as before the placed copies: it is not let go and no
+    /// second buffer is asked for, where memory is short already.
+    #[test]
+    fn an_unfilled_zeroed_copy_is_kept_and_nothing_else_is_made() {
+        let did = std::cell::RefCell::new(Vec::new());
+        let make = || {
+            did.borrow_mut().push("zeroed asked for");
+            None
+        };
+        let let_go = |copy: &'static str| did.borrow_mut().push(copy);
+        let stored = in_place_of_unfilled("committed", false, make, let_go);
+        assert_eq!(stored, Some("committed"));
+        assert!(did.borrow().is_empty(), "nothing let go, nothing made: {:?}", did.borrow());
+    }
+
+    /// What [`Shadow::uploaded_copy`] takes its buffer through: a copy that
+    /// fits a piece is placed and nothing is committed for it; only a copy
+    /// past the largest piece (32 MiB) falls to the committed buffer.
+    /// Skipped without a D3D12 device.
+    #[test]
+    fn an_uploaded_copy_is_placed_and_committed_only_past_the_largest_piece() {
+        let _guard = crate::heaps::CARD_HEAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            eprintln!("no D3D12 device: skipped");
+            return;
+        }
+        let device = device.expect("a device");
+        for size in [1u64 << 16, 3 << 16, 32 << 20] {
+            let mut committed = false;
+            let buffer = uploaded_buffer(&device, size, false, || {
+                committed = true;
+                None
+            });
+            let (buffer, made_zeroed) = buffer.expect("a placed copy");
+            assert!(!committed, "a copy of {size} bytes is placed, not committed");
+            assert!(!made_zeroed, "a piece is not made zeroed");
+            // SAFETY: a live buffer.
+            assert_eq!(unsafe { buffer.GetDesc() }.Width, size);
+            // The copy with no first upload: the committed, zeroed buffer,
+            // and no piece is taken for it.
+            let mut committed = false;
+            let none = uploaded_buffer(&device, size, true, || {
+                committed = true;
+                None
+            });
+            assert!(committed && none.is_none(), "a copy of {size} bytes that must be zeroed is the committed one");
+        }
+        let mut committed = false;
+        let none = uploaded_buffer(&device, (32 << 20) + (1 << 16), false, || {
+            committed = true;
+            None
+        });
+        assert!(committed && none.is_none(), "past the largest piece the copy is the committed one");
+    }
 
     #[test]
     fn snapshot_pool_caps_at_kept_and_rejects_oversized_single_buffers() {
@@ -7346,11 +7565,69 @@ mod carded_tests {
     use std::sync::{Arc, Mutex, RwLock, Weak};
     use std::thread;
 
-    use super::{Entry, card_dirty_from, note_carded_in};
+    use super::{Entry, batch_shadow_chunks, card_dirty_from, let_go_idle_from, note_carded_in};
 
     #[derive(Default)]
     struct MockCard {
         dirty: Mutex<Vec<(usize, usize)>>,
+        len: u64,
+    }
+
+    #[test]
+    fn let_go_idle_empty_skips_memory_queries_and_retirement() {
+        let loose = Mutex::new(BTreeMap::<_, Arc<MockCard>>::new());
+        let carded = Mutex::new(Vec::new());
+        let mut queried = false;
+        let_go_idle_from(&loose, &carded, || {
+            queried = true;
+            |_| true
+        }, |_| panic!("empty sweep retired a window"));
+        assert!(!queried);
+        assert!(carded.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn let_go_idle_prunes_dead_cards_without_evictions() {
+        let live = Arc::new(MockCard::default());
+        let dead = Arc::new(MockCard::default());
+        let loose = Mutex::new(BTreeMap::from([((1, 1), live.clone())]));
+        let carded = Mutex::new(vec![Arc::downgrade(&dead), Arc::downgrade(&live)]);
+        drop(dead);
+
+        let_go_idle_from(&loose, &carded, || {
+            assert!(loose.try_lock().is_ok(), "memory query held the map lock");
+            |_| true
+        }, |_| panic!("a second owner still holds the window"));
+
+        assert!(Arc::ptr_eq(&loose.lock().unwrap()[&(1, 1)], &live));
+        let cards = carded.lock().unwrap();
+        assert_eq!(cards.len(), 1);
+        assert!(cards[0].ptr_eq(&Arc::downgrade(&live)));
+    }
+
+    #[test]
+    fn let_go_idle_batches_evictions_and_keeps_oversized_windows_whole() {
+        const MIB: u64 = 1024 * 1024;
+        let mut map = BTreeMap::new();
+        for (i, size) in [4, 12, 8, 20, 4].into_iter().enumerate() {
+            let len = size * MIB;
+            map.insert((i as u64, len), Arc::new(MockCard { len, ..Default::default() }));
+        }
+        let loose = Mutex::new(map);
+        let carded = Mutex::new(Vec::new());
+        let mut batches = Vec::new();
+        let_go_idle_from(&loose, &carded, || |_| true, |gone| {
+            assert!(loose.try_lock().unwrap().is_empty());
+            batch_shadow_chunks(gone, |s| s.len, |bytes, batch| {
+                batches.push((bytes, batch.iter().map(|s| s.len / MIB).collect::<Vec<_>>()));
+            });
+        });
+        assert_eq!(batches, [
+            (16 << 20, vec![4, 12]),
+            (8 << 20, vec![8]),
+            (20 << 20, vec![20]),
+            (4 << 20, vec![4]),
+        ]);
     }
 
     fn take_mock_dirty(card: &MockCard) -> Vec<(usize, usize)> {

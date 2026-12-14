@@ -395,7 +395,7 @@ fn should_area_filter(src: [u64; 2], dst: [f32; 2]) -> bool {
 
 pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     static STRETCH: OnceLock<bool> = OnceLock::new();
-    if *STRETCH.get_or_init(|| std::env::var("LARP_STRETCH").is_ok_and(|v| v.trim() == "1")) {
+    if *STRETCH.get_or_init(|| larp_core::switch::on("LARP_STRETCH")) {
         return None;
     }
     let win = crate::host::shown_client_size()?;

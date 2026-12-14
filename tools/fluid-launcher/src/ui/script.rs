@@ -7,9 +7,10 @@ pub const APP_JS: &str = r##"
     "larp_exe", "game_dir", "game_exe", "cache_dir", "data_dir",
     "console", "stream_budget_mb", "card_budget_mb",
     "resolution", "display_mode", "frame_rate", "upscaler", "upscaler_scale",
-    "dlss_preset", "frame_generation", "frame_generator", "fg_backend",
-    "reflex", "sharpening", "perf_overlay",
+    "dlss_preset", "ray_reconstruction", "rr_preset", "anisotropy", "mip_bias", "frame_generation", "frame_generator", "fg_backend",
+    "reflex", "frame_warp", "sharpening", "perf_overlay",
     "card_reserve", "upload_prereserve", "snapshot_pool_cap", "kept_mips_mb", "card_heap_mb",
+    "heap_direct", "object_direct",
     "pipeline_wait_ms", "preload_threads", "dstorage_workers", "dstorage_staging_mb",
     "defer_lists", "controls_mode", "game_lang"
   ];
@@ -19,7 +20,7 @@ pub const APP_JS: &str = r##"
     "send_as_prepared", "driver_cache_trim", "rt_fast_trace", "residency_priority",
     "committed_rt_placed_test", "alias_direct", "arena_keep", "share_pool", "stream_small_reserve",
     "record_priority", "audio_async", "audio_lock", "audio_priority", "denormals",
-    "short_spin", "weather_fix", "cull_first", "async_pipelines", "stage_profile", "card_times", "lds_meet_all"
+    "short_spin", "weather_fix", "cull_first", "async_pipelines", "submit_ahead", "stage_profile", "card_times", "lds_meet_all"
   ];
 
   let state = {
@@ -30,11 +31,13 @@ pub const APP_JS: &str = r##"
     pid: null,
     saveTimer: null,
     logBuffer: [],
+    consoleFilter: "",
     lastPreviewText: "",
     lastMaintenance: null,
     lastNvStatus: null,
     lastPcCheck: null,
-    pcCheckBusy: false
+    pcCheckBusy: false,
+    initialPcCheckDone: false
   };
 
   function post(payload) {
@@ -54,16 +57,27 @@ pub const APP_JS: &str = r##"
       const key = el.getAttribute("data-i18n");
       if (key) el.textContent = t(key);
     });
+    document.querySelectorAll("[data-i18n-placeholder]").forEach((el) => {
+      const key = el.getAttribute("data-i18n-placeholder");
+      if (key) el.setAttribute("placeholder", t(key));
+    });
+    document.querySelectorAll("[data-i18n-title]").forEach((el) => {
+      const key = el.getAttribute("data-i18n-title");
+      if (key) el.setAttribute("title", t(key));
+    });
     document.getElementById("lang-it").classList.toggle("active", state.lang === "it");
     document.getElementById("lang-en").classList.toggle("active", state.lang === "en");
     updateTopbarTitle();
     updateRunStatusUi();
     updatePresetUi();
+    updatePathsBadge(false);
     if (state.lastMaintenance) renderMaintenance(state.lastMaintenance);
     if (state.lastNvStatus) renderNvStatus(state.lastNvStatus);
     if (state.lastPcCheck) renderPcCheck(state.lastPcCheck);
     if (state.logBuffer.length === 0) {
       renderConsolePlaceholder();
+    } else {
+      updateConsoleCount();
     }
     renderExtraEnv();
   }
@@ -133,6 +147,24 @@ pub const APP_JS: &str = r##"
     applyI18n();
   }
 
+  function updatePathsBadge(autoToggleAccordion) {
+    const badge = document.getElementById("paths-status-badge");
+    const acc = document.getElementById("acc-paths");
+    const cfg = state.config;
+    if (!cfg) return;
+    const hasLarp = Boolean(cfg.larp_exe && cfg.larp_exe.trim());
+    const hasGameDir = Boolean(cfg.game_dir && cfg.game_dir.trim());
+    const hasGameExe = Boolean(cfg.game_exe && cfg.game_exe.trim());
+    const ready = hasLarp && (hasGameDir || hasGameExe);
+    if (badge) {
+      badge.className = "badge " + (ready ? "badge-ok" : "badge-amber");
+      badge.textContent = ready ? "✓ " + t("paths_badge_ok") : t("paths_badge_setup");
+    }
+    if (autoToggleAccordion && acc) {
+      acc.open = !hasGameDir && !hasGameExe;
+    }
+  }
+
   function collectConfig() {
     const cfg = Object.assign({}, state.config || {});
     cfg.ui_lang = state.lang;
@@ -156,6 +188,7 @@ pub const APP_JS: &str = r##"
       updatePresetUi();
     }
     updateFgWarning();
+    updatePathsBadge(false);
     clearTimeout(state.saveTimer);
     state.saveTimer = setTimeout(() => {
       post({ cmd: "save_config", config: collectConfig() });
@@ -217,6 +250,9 @@ pub const APP_JS: &str = r##"
     const txt = document.getElementById("run-status-text");
     const btn = document.getElementById("btn-launch-stop");
     const precache = document.getElementById("btn-precache");
+    const heroBtn = document.getElementById("btn-hero-launch");
+    const heroLabel = document.getElementById("btn-hero-launch-label");
+    const heroPrecache = document.getElementById("btn-hero-precache");
     const dot = document.getElementById("nav-live-dot");
     if (state.running) {
       pill.classList.add("running");
@@ -225,6 +261,9 @@ pub const APP_JS: &str = r##"
       btn.classList.remove("btn-primary");
       btn.classList.add("btn-danger");
       precache.disabled = true;
+      if (heroBtn) heroBtn.classList.add("running");
+      if (heroLabel) heroLabel.textContent = t("btn_hero_stop");
+      if (heroPrecache) heroPrecache.disabled = true;
       dot.classList.add("running");
     } else {
       pill.classList.remove("running");
@@ -233,7 +272,79 @@ pub const APP_JS: &str = r##"
       btn.classList.remove("btn-danger");
       btn.classList.add("btn-primary");
       precache.disabled = false;
+      if (heroBtn) heroBtn.classList.remove("running");
+      if (heroLabel) heroLabel.textContent = t("btn_hero_launch");
+      if (heroPrecache) heroPrecache.disabled = false;
       dot.classList.remove("running");
+    }
+  }
+
+  function setHeroTile(id, status, valText, subText) {
+    const tile = document.getElementById(id);
+    const valEl = document.getElementById(id + "-val");
+    const subEl = document.getElementById(id + "-sub");
+    if (tile) {
+      tile.classList.remove("st-ok", "st-warn", "st-fail");
+      if (status === "ok" || status === "warn" || status === "fail") {
+        tile.classList.add("st-" + status);
+      }
+    }
+    if (valEl && valText !== undefined) valEl.textContent = valText;
+    if (subEl && subText !== undefined) subEl.textContent = subText;
+  }
+
+  function updateHeroHardwareTiles() {
+    const isEn = state.lang === "en";
+    const report = state.lastPcCheck;
+    const byId = {};
+    if (report && Array.isArray(report.checks)) {
+      report.checks.forEach((c) => { byId[c.id] = c; });
+    }
+
+    if (byId.gpu_vram) {
+      const detail = isEn ? byId.gpu_vram.detail_en : byId.gpu_vram.detail_it;
+      const parts = detail.split(" · ");
+      const gpuName = parts[0] || detail;
+      const vramPart = parts.slice(1).join(" · ") || "DXGI";
+      setHeroTile("hero-gpu", byId.gpu_vram.status, gpuName, vramPart);
+    }
+
+    if (byId.cpu_avx2) {
+      const detail = isEn ? byId.cpu_avx2.detail_en : byId.cpu_avx2.detail_it;
+      const parts = detail.split(" · ");
+      const cpuName = parts[0] || detail;
+      const cpuMeta = parts.slice(1).join(" · ") || "x86-64-v3";
+      setHeroTile("hero-cpu", byId.cpu_avx2.status, cpuName, cpuMeta);
+    }
+
+    const nv = state.lastNvStatus;
+    const nvCheck = byId.nvidia_profile;
+    const rebarCheck = byId.rebar;
+    if (nv || nvCheck || rebarCheck) {
+      const nvStatus =
+        (nvCheck && nvCheck.status === "fail") || (rebarCheck && rebarCheck.status === "fail") ? "fail" :
+        (nvCheck && nvCheck.status === "warn") || (rebarCheck && rebarCheck.status === "warn") ? "warn" :
+        (nvCheck && nvCheck.status === "ok") || (nv && nv.shader_heap_ok) ? "ok" : "";
+      const heapVal = nv && nv.shader_heap_label
+        ? nv.shader_heap_label
+        : (nvCheck ? (isEn ? nvCheck.detail_en : nvCheck.detail_it).split(" · ")[0] : t("hero_tile_unknown"));
+      const subParts = [];
+      if (nv) {
+        subParts.push(nv.dxcache_isolated ? t("lbl_nv_dxcache_on") : (nv.dxcache_label || t("lbl_nv_dxcache_off")));
+      }
+      if (rebarCheck) {
+        const rd = isEn ? rebarCheck.detail_en : rebarCheck.detail_it;
+        subParts.push(rd.split(" (")[0]);
+      }
+      setHeroTile("hero-nv", nvStatus, heapVal, subParts.join(" · ") || "—");
+    }
+
+    const m = state.lastMaintenance;
+    if (m) {
+      const psoSize = formatBytes(m.pipeline_cache.bytes);
+      const totalSize = formatBytes(m.cache_total.bytes);
+      const sub = m.pipeline_cache.files + " files · " + totalSize;
+      setHeroTile("hero-cache", m.pipeline_cache.files > 0 ? "ok" : "", psoSize, sub);
     }
   }
 
@@ -331,6 +442,7 @@ pub const APP_JS: &str = r##"
       if (dxPathEl) dxPathEl.textContent = "";
     }
     rawEl.textContent = nv.raw_output || nv.error || "—";
+    updateHeroHardwareTiles();
   }
 
   function renderMaintenance(m) {
@@ -344,6 +456,7 @@ pub const APP_JS: &str = r##"
     document.getElementById("stat-data-path").textContent = m.data_saves.files + " files · " + m.data_saves.path;
     document.getElementById("stat-logs-val").textContent = formatBytes(m.logs_dir.bytes);
     document.getElementById("stat-logs-path").textContent = m.logs_dir.files + " files · " + m.logs_dir.path;
+    updateHeroHardwareTiles();
 
     const listEl = document.getElementById("backup-list");
     listEl.innerHTML = "";
@@ -367,6 +480,7 @@ pub const APP_JS: &str = r##"
       row.appendChild(right);
       listEl.appendChild(row);
     });
+    updateHeroHardwareTiles();
   }
 
   function renderPcCheck(report) {
@@ -423,7 +537,7 @@ pub const APP_JS: &str = r##"
 
       const icon = document.createElement("span");
       icon.className = "check-icon";
-      icon.textContent = item.status === "ok" ? "✓" : item.status === "warn" ? "!" : "×";
+      icon.textContent = item.status === "ok" ? "✓" : item.status === "info" ? "i" : item.status === "warn" ? "!" : "×";
 
       const meta = document.createElement("div");
       const title = document.createElement("div");
@@ -469,6 +583,7 @@ pub const APP_JS: &str = r##"
 
       listEl.appendChild(row);
     });
+    updateHeroHardwareTiles();
   }
 
   function triggerPcCheck() {
@@ -482,6 +597,48 @@ pub const APP_JS: &str = r##"
     post({ cmd: "run_pc_check", config: collectConfig() });
   }
 
+  function classifyLogLine(text, stream) {
+    if (stream === "sys") return "log-sys";
+    if (stream === "stderr" || /\b(ERROR|FATAL|PANIC|EXCEPTION|0x887A|0xc0000005)\b/i.test(text)) {
+      return "log-error";
+    }
+    if (/\bWARN(ING)?\b/i.test(text)) return "log-warn";
+    if (/\b(fps|sessionwatch|frame\s*time|frametime)\b/i.test(text)) return "log-telemetry";
+    return "log-" + (stream || "stdout");
+  }
+
+  function updateConsoleCount() {
+    const countEl = document.getElementById("console-count");
+    if (!countEl) return;
+    const total = state.logBuffer.length;
+    const filter = state.consoleFilter;
+    if (!filter) {
+      countEl.textContent = total + " " + t("console_lines_suffix");
+      return;
+    }
+    const out = document.getElementById("console-output");
+    const visible = out ? out.querySelectorAll(".log-line:not(.filtered-out)").length : 0;
+    countEl.textContent = visible + " / " + total + " " + t("console_lines_suffix");
+  }
+
+  function applyConsoleFilter() {
+    const out = document.getElementById("console-output");
+    if (!out || state.logBuffer.length === 0) {
+      updateConsoleCount();
+      return;
+    }
+    const needle = state.consoleFilter;
+    out.querySelectorAll(".log-line").forEach((el) => {
+      if (!needle) {
+        el.classList.remove("filtered-out");
+      } else {
+        const matches = el.textContent.toLowerCase().includes(needle);
+        el.classList.toggle("filtered-out", !matches);
+      }
+    });
+    updateConsoleCount();
+  }
+
   function renderConsolePlaceholder() {
     const out = document.getElementById("console-output");
     if (!out) return;
@@ -490,6 +647,7 @@ pub const APP_JS: &str = r##"
     line.className = "log-line log-sys";
     line.textContent = t("console_ready");
     out.appendChild(line);
+    updateConsoleCount();
   }
 
   function appendLogLine(entry) {
@@ -506,9 +664,14 @@ pub const APP_JS: &str = r##"
       if (out.firstChild) out.removeChild(out.firstChild);
     }
     const div = document.createElement("div");
-    div.className = "log-line log-" + (entry.stream || "stdout");
+    const cls = classifyLogLine(entry.text || "", entry.stream || "stdout");
+    div.className = "log-line " + cls;
+    if (state.consoleFilter && !text.toLowerCase().includes(state.consoleFilter)) {
+      div.classList.add("filtered-out");
+    }
     div.textContent = text;
     out.appendChild(div);
+    updateConsoleCount();
     const auto = document.getElementById("chk-autoscroll");
     if (auto && auto.checked) {
       out.scrollTop = out.scrollHeight;
@@ -527,6 +690,11 @@ pub const APP_JS: &str = r##"
         updateRunStatusUi();
         renderNvStatus(msg.nv_status);
         renderMaintenance(msg.maintenance);
+        updatePathsBadge(true);
+        if (!state.initialPcCheckDone) {
+          state.initialPcCheckDone = true;
+          triggerPcCheck();
+        }
         break;
       case "config_saved":
         if (msg.preview) renderPreview(msg.preview);
@@ -641,17 +809,35 @@ pub const APP_JS: &str = r##"
       el.addEventListener("change", () => scheduleSave(true));
     });
 
-    document.getElementById("btn-autodetect").addEventListener("click", () => {
+    document.getElementById("btn-autodetect").addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
       post({ cmd: "auto_detect", config: collectConfig() });
     });
 
+    const toggleEnvBtn = document.getElementById("btn-toggle-env");
+    if (toggleEnvBtn) {
+      toggleEnvBtn.addEventListener("click", () => {
+        const shown = document.body.classList.toggle("show-env-tags");
+        toggleEnvBtn.classList.toggle("active", shown);
+      });
+    }
+
     const pcBtn = document.getElementById("btn-pc-check");
     if (pcBtn) {
-      pcBtn.addEventListener("click", triggerPcCheck);
+      pcBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const acc = document.getElementById("acc-pccheck");
+        if (acc) acc.open = true;
+        triggerPcCheck();
+      });
     }
     const recBtn = document.getElementById("pc-check-rec-preset");
     if (recBtn) {
-      recBtn.addEventListener("click", () => {
+      recBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
         const preset = recBtn.getAttribute("data-rec-preset");
         if (preset) {
           post({ cmd: "apply_preset", preset, config: collectConfig() });
@@ -686,21 +872,27 @@ pub const APP_JS: &str = r##"
       scheduleSave(false);
     });
 
-    document.getElementById("btn-launch-stop").addEventListener("click", () => {
+    const triggerLaunchStop = () => {
       if (state.running) {
         post({ cmd: "stop" });
       } else {
         switchTab("console");
         post({ cmd: "launch", config: collectConfig(), preload: false });
       }
-    });
-
-    document.getElementById("btn-precache").addEventListener("click", () => {
+    };
+    const triggerPrecache = () => {
       if (!state.running) {
         switchTab("console");
         post({ cmd: "launch", config: collectConfig(), preload: true });
       }
-    });
+    };
+
+    document.getElementById("btn-launch-stop").addEventListener("click", triggerLaunchStop);
+    document.getElementById("btn-precache").addEventListener("click", triggerPrecache);
+    const heroLaunch = document.getElementById("btn-hero-launch");
+    if (heroLaunch) heroLaunch.addEventListener("click", triggerLaunchStop);
+    const heroPrecache = document.getElementById("btn-hero-precache");
+    if (heroPrecache) heroPrecache.addEventListener("click", triggerPrecache);
 
     document.getElementById("btn-nv-check").addEventListener("click", () => {
       post({ cmd: "check_nv_profile", config: collectConfig() });
@@ -734,11 +926,21 @@ pub const APP_JS: &str = r##"
       });
     });
 
-    document.getElementById("btn-copy-preview").addEventListener("click", () => {
+    document.getElementById("btn-copy-preview").addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
       if (navigator.clipboard && state.lastPreviewText) {
         navigator.clipboard.writeText(state.lastPreviewText).then(() => showToast(t("toast_copied")));
       }
     });
+
+    const filterInput = document.getElementById("console-filter");
+    if (filterInput) {
+      filterInput.addEventListener("input", () => {
+        state.consoleFilter = filterInput.value.trim().toLowerCase();
+        applyConsoleFilter();
+      });
+    }
 
     document.getElementById("btn-clear-log").addEventListener("click", () => {
       state.logBuffer = [];

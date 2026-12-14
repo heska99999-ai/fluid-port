@@ -134,22 +134,20 @@ fn session(t: u32) -> u32 {
     t / 3
 }
 
-/// Frame generation now: frames shown for each of the title's (0: off), its name, whether it is
-/// AMD's (one added to each), and whether Streamline presents the generated frames (our presents
-/// then count only the title's).
-pub(super) fn generation() -> (u32, &'static str, bool, bool) {
+/// Frame generation now: frames shown for each of the title's (0: off), its name, and whether it
+/// is AMD's (one added to each).
+pub(super) fn generation() -> (u32, &'static str, bool) {
     if crate::slfg::live() {
         let n = crate::slfg::shown_per_frame().max(crate::slfg::asked_per_frame());
-        return if n > 1 { (n, "DLSS", false, true) } else { (0, "", false, true) };
+        return if n > 1 { (n, "DLSS", false) } else { (0, "", false) };
     }
     match crate::dlssfg::running() {
         Some(g) => (
             crate::dlssfg::generated_each() + 1,
             g.name(),
             matches!(g, crate::dlssfg::Generator::Fsr | crate::dlssfg::Generator::Ditto),
-            false,
         ),
-        None => (0, "", false, false),
+        None => (0, "", false),
     }
 }
 
@@ -160,6 +158,18 @@ static PRESENTS: AtomicU64 = AtomicU64::new(0);
 /// A swap chain present was made.
 pub(crate) fn presented() {
     PRESENTS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Additional swap chain presents made by a frame generator (such as
+/// Streamline DLSS-G) on top of the title's own present.
+pub(crate) fn presented_more(count: u64) {
+    add_generated(&PRESENTS, count);
+}
+
+fn add_generated(counter: &AtomicU64, count: u64) {
+    if count > 0 {
+        counter.fetch_add(count, Ordering::Relaxed);
+    }
 }
 
 /// The frame line's figures of its last second, as f32 bits (NaN before
@@ -178,6 +188,7 @@ pub(crate) fn second(busy_percent: Option<f64>, copied_mb: f64) {
 }
 
 pub(crate) use sampler::frame;
+pub(super) use sampler::PresentCount;
 
 /// Frame times (ms) for the 1% low, 0.1% low, and longest frame. Both F9
 /// panels use the mean duration of the slowest fraction of title frames.
@@ -220,6 +231,39 @@ mod sampler {
     use super::super::{Band, Panel, Row, Span, Tone};
     use crate::hostmem::{Place, Pool};
     use super::{BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, session, toggles};
+    use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in super::super) enum PresentCount {
+        Layer(u64),
+        Proxy(u32),
+    }
+
+    impl PresentCount {
+        pub(in super::super) fn sample(proxy_chain: Option<&IDXGISwapChain3>) -> Self {
+            // FidelityFX forwards this to the underlying DXGI swap chain,
+            // whose count includes the proxy's internally paced presents.
+            if let Some(chain) = proxy_chain {
+                // SAFETY: the presenter holds the live swap chain.
+                if let Ok(count) = unsafe { chain.GetLastPresentCount() } {
+                    return Self::Proxy(count);
+                }
+            }
+            Self::Layer(PRESENTS.load(Ordering::Relaxed))
+        }
+
+        pub(in super::super) fn since(self, previous: Self) -> Option<u64> {
+            match (self, previous) {
+                (Self::Layer(now), Self::Layer(before)) => now.checked_sub(before),
+                (Self::Proxy(now), Self::Proxy(before)) => {
+                    let delta = now.wrapping_sub(before);
+                    // Accept a counter wrap, and discard samples across a reset.
+                    (delta <= i32::MAX as u32).then_some(u64::from(delta))
+                }
+                _ => None,
+            }
+        }
+    }
 
     /// The panel's width in characters with English labels: its values are
     /// laid against it, and [`Panel::fit`] widens the panel when a
@@ -253,7 +297,7 @@ mod sampler {
         minute_ms: f32,
         refreshed: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
-        presents: VecDeque<(Instant, u64)>,
+        presents: VecDeque<(Instant, PresentCount)>,
         /// The widest the panel was made while it shows: it does not
         /// narrow again as a row comes and goes or a figure loses a digit,
         /// which would move every value at the refresh.
@@ -268,7 +312,7 @@ mod sampler {
 
     /// One of the title's frames reached the host's present (on either
     /// path).
-    pub(crate) fn frame() {
+    pub(crate) fn frame(proxy_chain: Option<&IDXGISwapChain3>) {
         super::poll_key();
         let size = Size::of(toggles());
         if size == Size::Off {
@@ -276,7 +320,7 @@ mod sampler {
         }
         if size == Size::Small {
             // (The small panel is painted: its record is `painted`'s.)
-            super::super::painted::frame(PRESENTS.load(Ordering::Relaxed));
+            super::super::painted::frame(PresentCount::sample(proxy_chain));
             return;
         }
         let mut held = lock();
@@ -315,7 +359,12 @@ mod sampler {
             return;
         }
         s.refreshed = Some(now);
-        s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
+        let count = PresentCount::sample(proxy_chain);
+        // Start a new measurement when AMD's proxy takes or releases presentation.
+        if s.presents.back().is_some_and(|&(_, last)| count.since(last).is_none()) {
+            s.presents.clear();
+        }
+        s.presents.push_back((now, count));
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
@@ -497,17 +546,12 @@ mod sampler {
                 }
                 (n, sum) = (n + 1, sum + ms);
             }
-            let (each, _, _, streamline) = super::generation();
-            let shown = if streamline {
-                // (Streamline presents the generated frames itself: the title's rate times them.)
-                (each > 1 && n > 0).then(|| f64::from(n) * 1000.0 / f64::from(sum) * f64::from(each))
-            } else {
-                match (self.presents.front(), self.presents.back()) {
-                    (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
-                        Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
-                    }
-                    _ => None,
+            let (each, _, _) = super::generation();
+            let shown = match (self.presents.front(), self.presents.back()) {
+                (Some(&(t0, c0)), Some(&(t1, c1))) if each > 1 && t1 > t0 => {
+                    c1.since(c0).map(|count| count as f64 / t1.duration_since(t0).as_secs_f64())
                 }
+                _ => None,
             };
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
             let mut head = Vec::new();
@@ -528,6 +572,15 @@ mod sampler {
                 head.push(span(3, "fps", Tone::Dim));
             }
             let mut rows = vec![Row { band: Band::Head, spans: head }];
+            // The processor and the card, short, so a screenshot says what it was taken on.
+            let (cpu, gpu) = crate::overlay::sensors::hardware();
+            if !cpu.is_empty() || !gpu.is_empty() {
+                let fit = |s: String, n: usize| if s.chars().count() > n { s.chars().take(n).collect() } else { s };
+                let room = usize::from(COLUMNS) - 1;
+                let gpu = fit(gpu, room.saturating_sub(cpu.chars().count().min(room / 2)));
+                let cpu = fit(cpu, room - gpu.chars().count());
+                rows.push(Row { band: Band::Plain, spans: vec![span(0, cpu, Tone::Dim), right(gpu, Tone::Dim)] });
+            }
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.
@@ -559,20 +612,46 @@ mod sampler {
                     rows.push(line(larp_core::i18n::text(key), "-", Tone::Dim));
                 }
             }
-            // The card's last second, from the frame line.
+            // The processor and the card, as a hardware monitor shows them (`crate::overlay::sensors`):
+            // the processor's load and clock, its busiest logical processor, the game's share;
+            // the card's load (from the counters, else the frame line's busy share), clock and
+            // temperature, its memory clock, fan and power draw. A figure the system does not
+            // give is left out, a row with none of its figures too.
+            let text = larp_core::i18n::text;
+            let reading = crate::overlay::sensors::latest().unwrap_or_default();
+            let joined = |parts: &[Option<String>]| {
+                let parts: Vec<&str> = parts.iter().flatten().map(String::as_str).collect();
+                (!parts.is_empty()).then(|| parts.join("  "))
+            };
+            let pct = |v: Option<f32>| v.map(|v| format!("{v:.0}%"));
+            let mhz = |v: Option<f32>| v.map(|v| if v >= 1000.0 { format!("{:.2} GHz", v / 1000.0) } else { format!("{v:.0} MHz") });
+            if let Some(cpu) = joined(&[pct(reading.cpu), mhz(reading.cpu_mhz)]) {
+                rows.push(line("CPU", cpu, Tone::Value));
+            }
+            if let Some(core) = reading.cpu_core {
+                rows.push(line(text("perf.cpu_core"), format!("{core:.0}%"), if core >= 95.0 { Tone::Fixed } else { Tone::Value }));
+            }
+            if let Some(game) = reading.cpu_game {
+                rows.push(line(text("perf.cpu_game"), format!("{game:.0}%"), Tone::Value));
+            }
             let [busy, copied] =
                 [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
+            let load = reading.gpu.or((!busy.is_nan()).then_some(busy));
+            let celsius = reading.gpu_celsius.map(|c| format!("{c:.0} \u{b0}C"));
+            if let Some(gpu) = joined(&[pct(load), mhz(reading.gpu_mhz), celsius]) {
+                rows.push(line("GPU", gpu, if reading.gpu_hot { Tone::Fixed } else { Tone::Value }));
+            }
+            if let Some(clock) = mhz(reading.vram_mhz) {
+                rows.push(line(text("perf.vram_clock"), clock, Tone::Value));
+            }
+            if let Some(rpm) = reading.fan_rpm {
+                rows.push(line(text("perf.fan"), format!("{rpm} rpm"), Tone::Value));
+            }
+            if let Some(power) = pct(reading.power) {
+                rows.push(line(text("perf.power"), power, Tone::Value));
+            }
             if !copied.is_nan() {
-                let busy = if busy.is_nan() {
-                    "-".to_owned()
-                } else {
-                    format!("{busy:.0}%")
-                };
-                rows.push(line(
-                    "GPU",
-                    format!("{busy}  {copied:.0} MB/frame"),
-                    Tone::Value,
-                ));
+                rows.push(line(text("perf.copies"), format!("{copied:.0} MB/frame"), Tone::Value));
             }
             // Memory: the process's committed private memory, labelled
             // Commit, not RAM: it counts pages committed whether in the PC's
@@ -611,5 +690,34 @@ mod sampler {
             }
             Panel { columns: COLUMNS, rows }
         }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::PresentCount;
+
+        #[test]
+        fn present_count_handles_wrap_and_source_switch() {
+            assert_eq!(PresentCount::Layer(10).since(PresentCount::Layer(4)), Some(6));
+            assert_eq!(PresentCount::Layer(4).since(PresentCount::Layer(10)), None);
+            assert_eq!(PresentCount::Proxy(2).since(PresentCount::Proxy(u32::MAX - 1)), Some(4));
+            assert_eq!(PresentCount::Proxy(5).since(PresentCount::Proxy(10)), None);
+            assert_eq!(PresentCount::Proxy(5).since(PresentCount::Layer(5)), None);
+            assert_eq!(PresentCount::Layer(5).since(PresentCount::Proxy(5)), None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presented_more_tracks_generated_swapchain_presents() {
+        let counter = AtomicU64::new(1);
+        add_generated(&counter, 0);
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        add_generated(&counter, 2);
+        assert_eq!(counter.load(Ordering::Relaxed), 1 + 2);
     }
 }

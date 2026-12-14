@@ -40,11 +40,17 @@ const BUILTIN: &[u8] = include_bytes!("bcpack-tables.bin");
 
 // x86_64 only, like the rest of the workspace.
 mod avx2;
+mod bc7_fast;
 
 /// What decides this decoder's output: its source and its tables. The
 /// storage module's store of decoded results is valid only for the decoder
 /// that filled it, and is emptied when either changes.
-pub const IDENTITY: [&[u8]; 3] = [include_bytes!("bcpack.rs"), include_bytes!("bcpack/avx2.rs"), BUILTIN];
+pub const IDENTITY: [&[u8]; 4] = [
+    include_bytes!("bcpack.rs"),
+    include_bytes!("bcpack/avx2.rs"),
+    include_bytes!("bcpack/bc7_fast.rs"),
+    BUILTIN,
+];
 
 /// Bytes of the table file (see [`Tables::parse`]).
 pub const TABLES_SIZE: usize = MODELS * BUCKETS * 2
@@ -114,6 +120,8 @@ pub struct Tables {
     bc7: Vec<(Bc7Ep, Bc7Ix)>,
     /// The same per model in one block, for the AVX2 lanes.
     models: Box<[avx2::ModelTable; MODELS]>,
+    /// Precomputed control-word layouts and dictionary histories for BMI2 BC7.
+    packed_bc7: std::sync::OnceLock<bc7_fast::Packed>,
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -282,6 +290,7 @@ impl Tables {
             bc6,
             bc7,
             models,
+            packed_bc7: std::sync::OnceLock::new(),
         })
     }
 }
@@ -341,6 +350,7 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
                 4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
                 5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
                 6 => bc6(records, out, &t.bc6),
+                _ if bc7_fast::on() => bc7_fast::blocks(records, out, t),
                 _ => bc7(records, out, t),
             }
         })();

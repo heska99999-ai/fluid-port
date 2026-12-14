@@ -6,7 +6,7 @@ pub const BODY_HTML: &str = r##"
     <div class="brand">
       <div class="brand-logo">{{LOGO_SVG}}</div>
       <div class="brand-text">
-        <h1>Fluid Port <span class="badge badge-teal" style="font-size:10px;vertical-align:middle;">Pack 15</span></h1>
+        <h1>Fluid Port <span class="badge badge-teal" style="font-size:10px;vertical-align:middle;">Pack 25</span></h1>
         <div class="brand-sub" data-i18n="brand_sub">NVIDIA RTX 8–24 GB · Baseline: RTX 5070 + R7 5700X</div>
       </div>
     </div>
@@ -40,6 +40,10 @@ pub const BODY_HTML: &str = r##"
     </nav>
 
     <div class="sidebar-footer">
+      <div class="sidebar-status-card">
+        <span data-i18n="sidebar_lossless">100% Lossless · Cache NONE</span>
+        <strong>RTX</strong>
+      </div>
       <div class="lang-switch">
         <button id="lang-it" class="lang-btn active" type="button">IT</button>
         <button id="lang-en" class="lang-btn" type="button">EN</button>
@@ -55,6 +59,7 @@ pub const BODY_HTML: &str = r##"
         <span id="active-preset-pill" class="badge badge-teal">NVIDIA 12 GB Lossless</span>
       </div>
       <div class="topbar-right">
+        <button id="btn-toggle-env" class="btn btn-sm btn-env-toggle" type="button" data-i18n-title="btn_toggle_env_title">&lt;/&gt;</button>
         <div id="run-status-pill" class="status-pill">
           <span class="dot"></span>
           <span id="run-status-text" data-i18n="status_stopped">Fermo</span>
@@ -67,17 +72,87 @@ pub const BODY_HTML: &str = r##"
     <main class="workspace">
       <!-- TAB 1: DASHBOARD & PATHS -->
       <section id="tab-dashboard" class="tab-panel active">
-        <div class="card">
-          <div class="card-head">
-            <h3 class="card-title"><span data-i18n="pccheck_title">Controllo PC</span> <span id="pc-check-verdict" class="badge badge-indigo hidden"></span></h3>
-            <div style="display:flex;align-items:center;gap:8px;">
-              <button id="pc-check-rec-preset" class="btn btn-sm hidden" type="button"></button>
-              <button id="btn-pc-check" class="btn btn-teal btn-sm" type="button" data-i18n="btn_pc_check">Esegui Controllo PC</button>
+        <div class="hero-banner">
+          <div class="hero-grid-bg"></div>
+          <svg class="hero-svg" viewBox="0 0 640 260" preserveAspectRatio="none" fill="none" aria-hidden="true">
+            <defs>
+              <linearGradient id="heroWave1" x1="0" y1="60" x2="640" y2="210" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.45"/>
+                <stop offset="52%" stop-color="#6366f1" stop-opacity="0.32"/>
+                <stop offset="100%" stop-color="#ec4899" stop-opacity="0.38"/>
+              </linearGradient>
+              <linearGradient id="heroWave2" x1="80" y1="20" x2="620" y2="240" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.24"/>
+                <stop offset="60%" stop-color="#818cf8" stop-opacity="0.16"/>
+                <stop offset="100%" stop-color="#ec4899" stop-opacity="0.06"/>
+              </linearGradient>
+            </defs>
+            <path d="M0 185C110 120 210 215 340 148C455 88 545 145 640 92V260H0Z" fill="url(#heroWave2)"/>
+            <path d="M0 165C115 95 225 190 355 122C468 62 552 122 640 68" stroke="url(#heroWave1)" stroke-width="2.5"/>
+            <path d="M40 210C155 148 265 225 395 162C502 110 572 152 640 118" stroke="url(#heroWave1)" stroke-width="1.5" opacity="0.65"/>
+            <circle cx="548" cy="64" r="44" fill="#ec4899" opacity="0.1"/>
+            <circle cx="468" cy="112" r="56" fill="#22d3ee" opacity="0.08"/>
+          </svg>
+          <div class="hero-inner">
+            <div class="hero-top">
+              <div class="hero-copy">
+                <div class="hero-eyebrow" data-i18n="hero_eyebrow">100% LOSSLESS · DIRECT3D 12 · WINDOWS 11</div>
+                <h2 class="hero-title">Fluid Port</h2>
+                <p class="hero-subtitle" data-i18n="hero_subtitle"></p>
+              </div>
+            </div>
+
+            <div class="hero-actions">
+              <button id="btn-hero-launch" class="btn btn-hero-play" type="button">
+                <svg viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+                <span id="btn-hero-launch-label" data-i18n="btn_hero_launch">AVVIA GIOCO</span>
+              </button>
+              <button id="btn-hero-precache" class="btn btn-hero-secondary" type="button">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                <span data-i18n="btn_hero_precache">Pre-cache Shaders</span>
+              </button>
+              <div class="hero-quick-links">
+                <button class="hero-pill" type="button" data-open-folder="game" data-i18n="hero_quick_game"></button>
+                <button class="hero-pill" type="button" data-open-folder="data" data-i18n="hero_quick_saves"></button>
+                <button class="hero-pill" type="button" data-open-folder="logs" data-i18n="hero_quick_logs"></button>
+              </div>
+            </div>
+
+            <div class="hero-specs-grid">
+              <div id="hero-gpu" class="hero-tile">
+                <div class="hero-tile-head">
+                  <span data-i18n="hero_tile_gpu"></span>
+                  <span class="hero-tile-dot"></span>
+                </div>
+                <div id="hero-gpu-val" class="hero-tile-val" data-i18n="hero_tile_scanning"></div>
+                <div id="hero-gpu-sub" class="hero-tile-sub">—</div>
+              </div>
+              <div id="hero-cpu" class="hero-tile">
+                <div class="hero-tile-head">
+                  <span data-i18n="hero_tile_cpu"></span>
+                  <span class="hero-tile-dot"></span>
+                </div>
+                <div id="hero-cpu-val" class="hero-tile-val" data-i18n="hero_tile_scanning"></div>
+                <div id="hero-cpu-sub" class="hero-tile-sub">—</div>
+              </div>
+              <div id="hero-nv" class="hero-tile">
+                <div class="hero-tile-head">
+                  <span data-i18n="hero_tile_nv"></span>
+                  <span class="hero-tile-dot"></span>
+                </div>
+                <div id="hero-nv-val" class="hero-tile-val" data-i18n="hero_tile_scanning"></div>
+                <div id="hero-nv-sub" class="hero-tile-sub">—</div>
+              </div>
+              <div id="hero-cache" class="hero-tile">
+                <div class="hero-tile-head">
+                  <span data-i18n="hero_tile_cache"></span>
+                  <span class="hero-tile-dot"></span>
+                </div>
+                <div id="hero-cache-val" class="hero-tile-val" data-i18n="hero_tile_scanning"></div>
+                <div id="hero-cache-sub" class="hero-tile-sub">—</div>
+              </div>
             </div>
           </div>
-          <p class="card-desc" data-i18n="pccheck_desc"></p>
-          <div id="pc-check-summary" class="verdict-bar hidden"></div>
-          <div id="pc-check-list" class="check-list hidden"></div>
         </div>
 
         <div class="card">
@@ -87,101 +162,149 @@ pub const BODY_HTML: &str = r##"
           <p class="card-desc" data-i18n="presets_desc"></p>
           <div class="grid-5">
             <button type="button" class="preset-card" data-preset="nvidia_12gb_lossless">
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-                <span class="preset-name" data-i18n="preset_nv12_name"></span>
+              <div class="preset-top">
+                <span class="preset-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="6" width="18" height="12" rx="2"/><circle cx="9" cy="12" r="2.5"/><path d="M15 10h3M15 14h3"/></svg></span>
                 <span class="badge badge-ok" data-i18n="preset_nv12_badge"></span>
               </div>
+              <span class="preset-name" data-i18n="preset_nv12_name"></span>
               <span class="preset-sub" data-i18n="preset_nv12_desc"></span>
             </button>
             <button type="button" class="preset-card" data-preset="nvidia_8gb">
+              <div class="preset-top">
+                <span class="preset-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3"/></svg></span>
+              </div>
               <span class="preset-name" data-i18n="preset_nv8_name"></span>
               <span class="preset-sub" data-i18n="preset_nv8_desc"></span>
             </button>
             <button type="button" class="preset-card" data-preset="nvidia_16_24gb_ultra">
+              <div class="preset-top">
+                <span class="preset-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg></span>
+              </div>
               <span class="preset-name" data-i18n="preset_nv16_name"></span>
               <span class="preset-sub" data-i18n="preset_nv16_desc"></span>
             </button>
             <button type="button" class="preset-card" data-preset="safe_diagnostic">
+              <div class="preset-top">
+                <span class="preset-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M12 8v4M12 16h.01"/></svg></span>
+              </div>
               <span class="preset-name" data-i18n="preset_safe_name"></span>
               <span class="preset-sub" data-i18n="preset_safe_desc"></span>
             </button>
             <button type="button" class="preset-card" data-preset="custom">
+              <div class="preset-top">
+                <span class="preset-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg></span>
+              </div>
               <span class="preset-name" data-i18n="preset_custom_name"></span>
               <span class="preset-sub" data-i18n="preset_custom_desc"></span>
             </button>
           </div>
         </div>
 
-        <div class="card">
-          <div class="card-head">
-            <h3 class="card-title" data-i18n="paths_title"></h3>
-            <button id="btn-autodetect" class="btn btn-teal btn-sm" type="button" data-i18n="btn_autodetect"></button>
+        <details id="acc-pccheck" class="glass-accordion">
+          <summary class="accordion-summary">
+            <div class="accordion-left">
+              <h3 class="card-title"><span data-i18n="pccheck_title">Controllo PC</span></h3>
+              <span id="pc-check-verdict" class="badge badge-indigo hidden"></span>
+            </div>
+            <div class="accordion-right">
+              <button id="pc-check-rec-preset" class="btn btn-sm hidden" type="button"></button>
+              <button id="btn-pc-check" class="btn btn-teal btn-sm" type="button" data-i18n="btn_pc_check">Esegui Controllo PC</button>
+              <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="6 9 12 15 18 9"/></svg>
+            </div>
+          </summary>
+          <div class="accordion-body">
+            <p class="card-desc" data-i18n="pccheck_desc"></p>
+            <div id="pc-check-summary" class="verdict-bar hidden"></div>
+            <div id="pc-check-list" class="check-list hidden"></div>
           </div>
-          <p class="card-desc" data-i18n="paths_desc"></p>
-          <div class="grid-2">
-            <div class="field">
-              <label class="field-label" data-i18n="lbl_larp_exe"></label>
-              <div class="input-row">
-                <input id="f-larp_exe" type="text" class="mono" data-path-field="true">
-                <button class="btn btn-sm" type="button" data-pick-file="larp_exe" data-i18n="btn_browse"></button>
-              </div>
-            </div>
-            <div class="field">
-              <label class="field-label" data-i18n="lbl_game_dir"></label>
-              <div class="input-row">
-                <input id="f-game_dir" type="text" class="mono" data-path-field="true">
-                <button class="btn btn-sm" type="button" data-pick-folder="game_dir" data-i18n="btn_browse"></button>
-              </div>
-            </div>
-            <div class="field">
-              <label class="field-label" data-i18n="lbl_game_exe"></label>
-              <div class="input-row">
-                <input id="f-game_exe" type="text" class="mono" data-path-field="true">
-                <button class="btn btn-sm" type="button" data-pick-file="game_exe" data-i18n="btn_browse"></button>
-              </div>
-            </div>
-            <div class="field">
-              <label class="field-label" data-i18n="lbl_cache_dir"></label>
-              <div class="input-row">
-                <input id="f-cache_dir" type="text" class="mono" data-path-field="true">
-                <button class="btn btn-sm" type="button" data-pick-folder="cache_dir" data-i18n="btn_browse"></button>
-              </div>
-            </div>
-            <div class="field">
-              <label class="field-label" data-i18n="lbl_data_dir"></label>
-              <div class="input-row">
-                <input id="f-data_dir" type="text" class="mono" data-path-field="true">
-                <button class="btn btn-sm" type="button" data-pick-folder="data_dir" data-i18n="btn_browse"></button>
-              </div>
-            </div>
-            <div class="grid-3">
-              <div class="field">
-                <label class="field-label" data-i18n="lbl_console_model"></label>
-                <select id="f-console">
-                  <option value="series-x">Series X</option>
-                  <option value="series-s">Series S</option>
-                  <option value="default">Default</option>
-                </select>
-              </div>
-              <div class="field">
-                <label class="field-label" data-i18n="lbl_stream_budget"></label>
-                <input id="f-stream_budget_mb" type="text" class="mono" placeholder="4800">
-              </div>
-              <div class="field">
-                <label class="field-label" data-i18n="lbl_card_budget"></label>
-                <input id="f-card_budget_mb" type="text" class="mono" placeholder="auto">
-              </div>
-            </div>
-          </div>
-        </div>
+        </details>
 
-        <div class="card">
-          <div class="card-head">
-            <h3 class="card-title"><span data-i18n="preview_title"></span> <span id="preview-env-count" class="badge badge-indigo">0 env</span></h3>
-            <button id="btn-copy-preview" class="btn btn-sm" type="button" data-i18n="btn_copy_preview"></button>
+        <details id="acc-paths" class="glass-accordion">
+          <summary class="accordion-summary">
+            <div class="accordion-left">
+              <h3 class="card-title" data-i18n="paths_title"></h3>
+              <span id="paths-status-badge" class="badge badge-amber" data-i18n="paths_badge_setup"></span>
+            </div>
+            <div class="accordion-right">
+              <button id="btn-autodetect" class="btn btn-teal btn-sm" type="button" data-i18n="btn_autodetect"></button>
+              <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="6 9 12 15 18 9"/></svg>
+            </div>
+          </summary>
+          <div class="accordion-body">
+            <p class="card-desc" data-i18n="paths_desc"></p>
+            <div class="grid-2">
+              <div class="field">
+                <label class="field-label" data-i18n="lbl_larp_exe"></label>
+                <div class="input-row">
+                  <input id="f-larp_exe" type="text" class="mono" data-path-field="true">
+                  <button class="btn btn-sm" type="button" data-pick-file="larp_exe" data-i18n="btn_browse"></button>
+                </div>
+              </div>
+              <div class="field">
+                <label class="field-label" data-i18n="lbl_game_dir"></label>
+                <div class="input-row">
+                  <input id="f-game_dir" type="text" class="mono" data-path-field="true">
+                  <button class="btn btn-sm" type="button" data-pick-folder="game_dir" data-i18n="btn_browse"></button>
+                </div>
+              </div>
+              <div class="field">
+                <label class="field-label" data-i18n="lbl_game_exe"></label>
+                <div class="input-row">
+                  <input id="f-game_exe" type="text" class="mono" data-path-field="true">
+                  <button class="btn btn-sm" type="button" data-pick-file="game_exe" data-i18n="btn_browse"></button>
+                </div>
+              </div>
+              <div class="field">
+                <label class="field-label" data-i18n="lbl_cache_dir"></label>
+                <div class="input-row">
+                  <input id="f-cache_dir" type="text" class="mono" data-path-field="true">
+                  <button class="btn btn-sm" type="button" data-pick-folder="cache_dir" data-i18n="btn_browse"></button>
+                </div>
+              </div>
+              <div class="field">
+                <label class="field-label" data-i18n="lbl_data_dir"></label>
+                <div class="input-row">
+                  <input id="f-data_dir" type="text" class="mono" data-path-field="true">
+                  <button class="btn btn-sm" type="button" data-pick-folder="data_dir" data-i18n="btn_browse"></button>
+                </div>
+              </div>
+              <div class="grid-3">
+                <div class="field">
+                  <label class="field-label" data-i18n="lbl_console_model"></label>
+                  <select id="f-console">
+                    <option value="series-x">Series X</option>
+                    <option value="series-s">Series S</option>
+                    <option value="default">Default</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label class="field-label" data-i18n="lbl_stream_budget"></label>
+                  <input id="f-stream_budget_mb" type="text" class="mono" placeholder="4200">
+                </div>
+                <div class="field">
+                  <label class="field-label" data-i18n="lbl_card_budget"></label>
+                  <input id="f-card_budget_mb" type="text" class="mono" placeholder="auto">
+                </div>
+              </div>
+            </div>
           </div>
-          <div id="cmd-preview" class="code-box"></div>
-        </div>
+        </details>
+
+        <details id="acc-preview" class="glass-accordion">
+          <summary class="accordion-summary">
+            <div class="accordion-left">
+              <h3 class="card-title"><span data-i18n="preview_title"></span></h3>
+              <span id="preview-env-count" class="badge badge-indigo">0 env</span>
+            </div>
+            <div class="accordion-right">
+              <button id="btn-copy-preview" class="btn btn-sm" type="button" data-i18n="btn_copy_preview"></button>
+              <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="6 9 12 15 18 9"/></svg>
+            </div>
+          </summary>
+          <div class="accordion-body">
+            <div id="cmd-preview" class="code-box" style="margin-top:10px;"></div>
+          </div>
+        </details>
       </section>
 
       <!-- TAB 2: DISPLAY & UPSCALING -->
@@ -336,6 +459,62 @@ pub const BODY_HTML: &str = r##"
             </div>
           </div>
 
+          <div class="grid-2" style="margin-bottom:14px;">
+            <div class="field">
+              <label class="field-label"><span data-i18n="lbl_rr"></span> <span class="env-tag">LARP_RR</span></label>
+              <select id="f-ray_reconstruction">
+                <option value="default">default (settings.ini / F10)</option>
+                <option value="on">on (DLSS RR — nvngx_dlssd.dll)</option>
+                <option value="off">off (DLSS SR)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field-label"><span data-i18n="lbl_rr_preset"></span> <span class="env-tag">LARP_RR_PRESET</span></label>
+              <select id="f-rr_preset">
+                <option value="default">default (F)</option>
+                <option value="F">F (Default RR)</option>
+                <option value="E">E</option>
+                <option value="D">D</option>
+                <option value="J">J</option>
+                <option value="K">K</option>
+                <option value="L">L</option>
+                <option value="M">M</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="grid-2" style="margin-bottom:14px;">
+            <div class="field">
+              <label class="field-label"><span data-i18n="lbl_anisotropy"></span> <span class="env-tag">LARP_ANISOTROPY</span></label>
+              <select id="f-anisotropy">
+                <option value="16" data-i18n="opt_aniso_16">16x PC Ultra — consigliato (~0 ms)</option>
+                <option value="8">8x</option>
+                <option value="4">4x</option>
+                <option value="default" data-i18n="opt_aniso_default">Default Console</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field-label"><span data-i18n="lbl_mip_bias"></span> <span class="env-tag">LARP_MIP_BIAS</span></label>
+              <select id="f-mip_bias">
+                <option value="auto-soft" data-i18n="opt_mip_auto_soft">Auto-Soft — Nitido &amp; Zero Shimmer</option>
+                <option value="auto" data-i18n="opt_mip_auto">Auto — NVIDIA Ultra-Sharp</option>
+                <option value="off" data-i18n="opt_mip_off">Off — Bias Console</option>
+                <option value="-0.5">-0.5</option>
+                <option value="-1.0">-1.0</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="field" style="margin-bottom:14px;">
+            <label class="field-label"><span data-i18n="lbl_frame_warp"></span> <span class="env-tag">LARP_FRAME_WARP</span></label>
+            <select id="f-frame_warp">
+              <option value="off" data-i18n="opt_fw_off">Off — Disattivato (default)</option>
+              <option value="on" data-i18n="opt_fw_on">On — Reflex 2 Frame Warp (solo senza FG)</option>
+              <option value="with_fg" data-i18n="opt_fw_with_fg">On + FG — Reflex 2 Frame Warp + Frame Generation</option>
+            </select>
+            <div class="field-hint" data-i18n="desc_frame_warp"></div>
+          </div>
+
           <div class="toggle-item" style="margin-bottom:10px;">
             <div class="toggle-meta">
               <div class="toggle-head"><span data-i18n="lbl_reflex_sleep"></span> <span class="env-tag">LARP_REFLEX_SLEEP</span></div>
@@ -350,7 +529,7 @@ pub const BODY_HTML: &str = r##"
         </div>
       </section>
 
-      <!-- TAB 3: VRAM 12 GB & GPU (PACK 8-12) -->
+      <!-- TAB 3: VRAM 8-24 GB & GPU (PACK 8-25) -->
       <section id="tab-vram" class="tab-panel">
         <div class="card">
           <div class="card-head">
@@ -439,10 +618,10 @@ pub const BODY_HTML: &str = r##"
 
         <div class="card card-pack12">
           <div class="card-head">
-            <h3 class="card-title"><span data-i18n="pack12_title"></span> <span class="badge badge-indigo">Pack 12–15</span></h3>
+            <h3 class="card-title"><span data-i18n="pack12_title"></span> <span class="badge badge-indigo">Pack 12–25</span></h3>
           </div>
           <p class="card-desc" data-i18n="pack12_desc"></p>
-          <div class="grid-2" style="margin-bottom:12px;">
+          <div class="grid-3" style="margin-bottom:12px;">
             <div class="field">
               <label class="field-label"><span data-i18n="lbl_card_heap_mb"></span> <span class="env-tag">LARP_CARD_HEAP_MB</span></label>
               <select id="f-card_heap_mb">
@@ -450,6 +629,22 @@ pub const BODY_HTML: &str = r##"
                 <option value="64">64 MiB</option>
                 <option value="96">96 MiB</option>
                 <option value="128">128 MiB</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field-label"><span data-i18n="lbl_heap_direct"></span> <span class="env-tag">LARP_HEAP_DIRECT</span></label>
+              <select id="f-heap_direct">
+                <option value="auto">auto (ON NVIDIA ReBAR)</option>
+                <option value="1">1 (on — GPU_UPLOAD)</option>
+                <option value="0">0 (off — copy queue)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field-label"><span data-i18n="lbl_object_direct"></span> <span class="env-tag">LARP_OBJECT_DIRECT</span></label>
+              <select id="f-object_direct">
+                <option value="auto">auto (ON NVIDIA ReBAR)</option>
+                <option value="1">1 (on — GPU_UPLOAD)</option>
+                <option value="0">0 (off — copy queue)</option>
               </select>
             </div>
           </div>
@@ -585,7 +780,11 @@ pub const BODY_HTML: &str = r##"
             </div>
             <div class="toggle-item">
               <div class="toggle-meta">
-                <div class="toggle-head"><span data-i18n="lbl_short_spin"></span> <span class="env-tag">LARP_SHORT_SPIN</span></div>
+                <div class="toggle-head">
+                  <span data-i18n="lbl_short_spin"></span>
+                  <span class="env-tag">LARP_SHORT_SPIN</span>
+                  <span class="badge badge-amber" data-i18n="badge_optin"></span>
+                </div>
                 <div class="toggle-desc" data-i18n="desc_short_spin"></div>
               </div>
               <label class="switch"><input id="f-short_spin" type="checkbox"><span class="slider"></span></label>
@@ -614,6 +813,17 @@ pub const BODY_HTML: &str = r##"
                 <div class="toggle-desc" data-i18n="desc_async_pipe"></div>
               </div>
               <label class="switch"><input id="f-async_pipelines" type="checkbox"><span class="slider"></span></label>
+            </div>
+            <div class="toggle-item">
+              <div class="toggle-meta">
+                <div class="toggle-head">
+                  <span data-i18n="lbl_submit_ahead"></span>
+                  <span class="env-tag">LARP_SUBMIT_AHEAD</span>
+                  <span class="badge badge-amber" data-i18n="badge_optin"></span>
+                </div>
+                <div class="toggle-desc" data-i18n="desc_submit_ahead"></div>
+              </div>
+              <label class="switch"><input id="f-submit_ahead" type="checkbox"><span class="slider"></span></label>
             </div>
             <div class="toggle-item caution" style="grid-column: 1 / -1;">
               <div class="toggle-meta">
@@ -743,8 +953,12 @@ pub const BODY_HTML: &str = r##"
       <section id="tab-console" class="tab-panel">
         <div class="card console-wrap">
           <div class="console-toolbar">
-            <h3 class="card-title" data-i18n="console_title"></h3>
             <div style="display:flex;align-items:center;gap:10px;">
+              <h3 class="card-title" data-i18n="console_title"></h3>
+              <span id="console-count" class="badge badge-indigo">0</span>
+            </div>
+            <div class="console-controls">
+              <input id="console-filter" type="text" class="console-filter-input" data-i18n-placeholder="ph_console_filter">
               <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-2);cursor:pointer;">
                 <input id="chk-autoscroll" type="checkbox" checked>
                 <span data-i18n="lbl_autoscroll"></span>

@@ -208,10 +208,10 @@ static RING: std::sync::Mutex<std::collections::VecDeque<String>> =
 #[cfg(feature = "diagnostics")]
 const RING_LINES: usize = 6000;
 
-/// Whether `LARP_CAPTURE_WORLD` is set.
+/// Whether `LARP_CAPTURE_WORLD` is enabled.
 fn world_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_CAPTURE_WORLD").is_some())
+    *ON.get_or_init(|| larp_core::switch::on("LARP_CAPTURE_WORLD"))
 }
 
 /// The first frame that ran 500 draws or more (`LARP_CAPTURE_WORLD`).
@@ -461,7 +461,7 @@ fn dumped(window: u64) -> bool {
     recorded(window).is_some_and(|frame| {
         folder().is_some()
             && (on_demand(frame)
-                || *ALL.get_or_init(|| std::env::var_os("LARP_DUMP_TARGETS").is_some()))
+                || *ALL.get_or_init(|| larp_core::switch::on("LARP_DUMP_TARGETS")))
     })
 }
 

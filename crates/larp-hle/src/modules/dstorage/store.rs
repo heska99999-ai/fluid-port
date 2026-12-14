@@ -44,7 +44,7 @@ use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
 pub(crate) fn check() -> bool {
     static CHECK: OnceLock<bool> = OnceLock::new();
     cfg!(feature = "diagnostics")
-        && *CHECK.get_or_init(|| std::env::var_os("LARP_DSTORAGE_CACHE_CHECK").is_some_and(|v| v == "1"))
+        && *CHECK.get_or_init(|| larp_core::switch::on("LARP_DSTORAGE_CACHE_CHECK"))
 }
 
 const MAGIC: &[u8; 16] = b"larp dstorage\0\0\0";
@@ -667,6 +667,16 @@ pub(crate) struct FileId {
 }
 
 impl FileId {
+    /// The title's path as it opened the file (lower case).
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// The file's size in bytes.
+    pub(crate) fn size(&self) -> u64 {
+        self.size
+    }
+
     pub(crate) fn of(path: &str, file: &std::fs::File) -> Option<FileId> {
         let meta = file.metadata().ok()?;
         let path: Box<str> = path.to_lowercase().into();

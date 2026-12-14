@@ -267,10 +267,15 @@ pub(crate) fn may_place(bytes: u64) -> bool {
 
 /// Parses `LARP_ALIAS_SHARE` (primary) and `LARP_SHARE_POOL` (fallback alias).
 fn parse_share_pool_env(alias_share: Option<&str>, share_pool: Option<&str>) -> Option<bool> {
-    let parse = |v: Option<&str>| match v.map(str::trim) {
-        Some("1") => Some(true),
-        Some("0") => Some(false),
-        _ => None,
+    let parse = |v: Option<&str>| {
+        let s = v?.trim();
+        if s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("yes") {
+            Some(true)
+        } else if s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("no") {
+            Some(false)
+        } else {
+            None
+        }
     };
     parse(alias_share).or_else(|| parse(share_pool))
 }
@@ -283,30 +288,178 @@ pub(crate) fn is_share_pool_budget(budget: u64) -> bool {
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
-/// title's resources share pages (`crate::poolheap`): on a card whose
-/// budget is at or under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
-/// so a card with room keeps a host copy of its own for each resource.
-/// `LARP_ALIAS_SHARE=1|0` (or `LARP_SHARE_POOL=1|0`) overrides it for the run.
+/// title's resources share pages (`crate::poolheap`), as far as is known
+/// now: on a UMA host (its card memory is the system's), on a card whose
+/// budget is at or under [`share_under`], and from the first placement of the
+/// pool whose members need it ([`share_pool_of`]). Sharing saves memory and
+/// nothing else, so a card with room keeps a host copy of its own for each
+/// resource. `LARP_ALIAS_SHARE=1|0` (or `LARP_SHARE_POOL=1|0`) overrides it
+/// for the run, whatever the card.
 pub(crate) fn share_pool() -> bool {
+    share_pool_why().is_some()
+}
+
+/// As [`share_pool`], with the reason.
+pub(crate) fn share_pool_why() -> Option<&'static str> {
+    by_card().or_else(|| BY_NEED.get().copied())
+}
+
+/// Why the pool shares by the card alone ([`share_decision`]), if it does.
+fn by_card() -> Option<&'static str> {
+    // By the first figures there are, and then for the run: the budget
+    // moves while the title runs, and a pool laid out is not taken apart.
+    static DECIDED: OnceLock<Option<&str>> = OnceLock::new();
+    if let Some(&why) = DECIDED.get() {
+        return why;
+    }
+    let asked = share_asked();
+    // The look at the system is taken only when nothing above it decides.
+    let uma = asked.is_none() && crate::host::is_uma_if_ready();
+    let budget = if asked.is_none() && !uma { figures().map(|f| f.budget) } else { None };
+    let decision = share_decision(asked, uma, budget, crate::host::on_wine())?;
+    *DECIDED.get_or_init(|| {
+        match decision.source {
+            ShareSource::Override => tracing::info!(
+                "alias pool: host memory sharing {} (LARP_ALIAS_SHARE)",
+                if decision.share { "on" } else { "off" }
+            ),
+            ShareSource::Uma => {
+                tracing::info!("alias pool: host memory sharing on (UMA host); LARP_ALIAS_SHARE=0 turns it off");
+            }
+            ShareSource::Budget { budget, threshold } => tracing::info!(
+                "alias pool: host memory sharing {} (card budget {} MB, threshold {} MB, wine {}){}; \
+                 LARP_ALIAS_SHARE=1 or 0 sets it",
+                if decision.share { "on" } else { "off" },
+                budget >> 20,
+                threshold >> 20,
+                crate::host::on_wine(),
+                // Whether a pool of any size would share here by its need:
+                // the line of its layout then says the opposite of "off".
+                if !decision.share && shares_by_need(may_share_by_need(), budget, u64::MAX).is_some() {
+                    format!("; a pool whose members would take over {SHARE_OVER}% of that budget still shares")
+                } else {
+                    String::new()
+                }
+            ),
+        }
+        decision.share.then(|| decision.source.why())
+    })
+}
+
+/// What `LARP_ALIAS_SHARE` (or `LARP_SHARE_POOL`) says, if anything.
+fn share_asked() -> Option<bool> {
     static ASKED: std::sync::LazyLock<Option<bool>> = std::sync::LazyLock::new(|| {
         parse_share_pool_env(
             std::env::var("LARP_ALIAS_SHARE").ok().as_deref(),
             std::env::var("LARP_SHARE_POOL").ok().as_deref(),
         )
     });
-    // By the first figures there are, and then for the run: the budget
-    // moves while the title runs, and a pool laid out is not taken apart.
-    static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
-        Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| is_share_pool_budget(f.budget))),
+    *ASKED
+}
+
+/// Whether [`share_pool`] may still become true by what a placement of the
+/// pool needs ([`share_pool_of`]): only there is a placement's need worked
+/// out before its members get memory of their own. A discrete NVIDIA card's
+/// on Windows' own driver: no other was measured sharing above
+/// [`share_under`]. Not before there are figures to go by.
+pub(crate) fn may_share_by_need() -> bool {
+    // Asked for every member placed while the pool does not share; the
+    // card is the same one for the run.
+    static NVIDIA: OnceLock<bool> = OnceLock::new();
+    share_asked().is_none()
+        && figures().is_some()
+        && !crate::host::on_wine()
+        && crate::host::host().is_some_and(|h| *NVIDIA.get_or_init(|| h.is_discrete_nvidia()))
+}
+
+/// Whether the members of a placement of the pool share memory, whose host
+/// copies come to `own` bytes with memory of their own each: the reason, if
+/// they do. Asked once for a placement, before any host copy of it is made.
+/// Once one shares, every later one does. `budget`: the card's
+/// ([`figures`]), as the caller read it for the line it logs, so the line
+/// and the decision go by one figure.
+pub(crate) fn share_pool_of(own: u64, budget: Option<u64>) -> Option<&'static str> {
+    share_pool_why().or_else(|| {
+        let why = shares_by_need(may_share_by_need(), budget?, own)?;
+        Some(*BY_NEED.get_or_init(|| why))
     })
+}
+
+/// Set by the first placement of the pool that shares by its need
+/// ([`share_pool_of`]).
+static BY_NEED: OnceLock<&'static str> = OnceLock::new();
+
+/// [`share_pool_of`]'s rule past the card's own ([`share_decision`]): why a
+/// pool shares whose members come to `own` bytes with memory of their own
+/// each, on a card with `budget`. `by_need`: the card is one whose pool
+/// shares by what it needs ([`may_share_by_need`]). Only under
+/// [`SHARE_BY_NEED_UNDER`]: a card above it has room for the pool.
+fn shares_by_need(by_need: bool, budget: u64, own: u64) -> Option<&'static str> {
+    (by_need && budget < SHARE_BY_NEED_UNDER && own > budget / 100 * SHARE_OVER)
+        .then_some("memory of their own each would take too much of the card's budget")
+}
+
+/// What decided [`share_pool`], for the log line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShareSource {
+    Override,
+    Uma,
+    Budget { budget: u64, threshold: u64 },
+}
+
+impl ShareSource {
+    /// The reason in words, for the line of the pool's layout
+    /// (`crate::poolheap`).
+    fn why(self) -> &'static str {
+        match self {
+            ShareSource::Override => "LARP_ALIAS_SHARE",
+            ShareSource::Uma => "the card's memory is the system's",
+            ShareSource::Budget { threshold: SHARE_UNDER_WINE, .. } => "the card's budget is under 16 GB",
+            ShareSource::Budget { .. } => "the card's budget is at or under 12 GB",
+        }
+    }
+}
+
+/// [`share_pool`]'s answer and what decided it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShareDecision {
+    share: bool,
+    source: ShareSource,
+}
+
+fn share_decision(asked: Option<bool>, uma: bool, budget: Option<u64>, wine: bool) -> Option<ShareDecision> {
+    if let Some(share) = asked {
+        return Some(ShareDecision { share, source: ShareSource::Override });
+    }
+    if uma {
+        return Some(ShareDecision { share: true, source: ShareSource::Uma });
+    }
+    let budget = budget?;
+    let threshold = share_under(wine);
+    let share = if wine { budget < threshold } else { is_share_pool_budget(budget) };
+    Some(ShareDecision { share, source: ShareSource::Budget { budget, threshold } })
 }
 
 /// The budget at or under which the alias pool's host copies share memory
 /// ([`share_pool`]): covers 8 GB, 10 GB, and 12 GB GPUs (Windows reports
-/// ~10.5–11.2 GiB on 12 GB cards, leaving 16 GB ~14.8 GiB+ unshared).
+/// ~10.5–11.2 GiB on 12 GB cards, leaving 16 GB ~14.8 GiB+ to share by need).
 const SHARE_UNDER: u64 = 12 << 30;
+/// Under Wine/Proton, share under 16 GiB.
+const SHARE_UNDER_WINE: u64 = 16 << 30;
+
+/// The percentage of the budget past which the members of the alias pool
+/// share memory on a larger card ([`shares_by_need`]).
+const SHARE_OVER: u64 = 25;
+
+/// The budget from which the alias pool no longer shares by what it needs
+/// ([`shares_by_need`]): cards of 12 and 16 GB keep it; cards of 20 GB+ never
+/// share by need.
+const SHARE_BY_NEED_UNDER: u64 = 16 << 30;
+
+/// The budget threshold under which the alias pool's host copies share memory.
+fn share_under(wine: bool) -> u64 {
+    if wine { SHARE_UNDER_WINE } else { SHARE_UNDER }
+}
 
 /// Local VRAM budget ceiling at or below which `LARP_TEXHEAP_PACK` uses
 /// compact 32 MiB top-tier texture heaps (covers 8 GB, 10 GB, and 12 GB GPUs:
@@ -475,13 +628,23 @@ fn reserve_bytes(asked: Reserve, target: u64, available: u64) -> u64 {
     }
 }
 
-/// Minimum change in OS budget before re-applying `SetVideoMemoryReservation`.
+/// Minimum change in OS budget before re-evaluating `SetVideoMemoryReservation`.
 const RESERVE_STEP: u64 = 256 << 20;
+/// Minimum delta between `CurrentReservation` and the wanted reservation before
+/// invoking `SetVideoMemoryReservation` again (avoids redundant WDDM syscalls
+/// when DXGI budget oscillates while the clamped reservation is unchanged).
+const RESERVE_DELTA: u64 = 16 << 20;
 
 /// Whether the reservation should be applied again: never set yet, or the OS budget moved
 /// by at least [`RESERVE_STEP`] (256 MiB) since the last reservation.
 fn sets_again(budget_at_last: u64, budget: u64) -> bool {
     budget_at_last == 0 || budget_at_last.abs_diff(budget) >= RESERVE_STEP
+}
+
+/// Whether `SetVideoMemoryReservation` needs to be called given `current`
+/// (`DXGI_QUERY_VIDEO_MEMORY_INFO::CurrentReservation`) and `wanted` bytes.
+fn reservation_needs_update(current: u64, wanted: u64) -> bool {
+    current.abs_diff(wanted) >= RESERVE_DELTA || (current == 0 && wanted > 0)
 }
 
 /// Cached `IDXGIAdapter3` for the host device, queried once by adapter LUID (as `crate::texheap` does).
@@ -540,6 +703,9 @@ fn reserve_looked(host: &crate::host::Host, system_budget: u64, target: u64) {
     }
     // `AvailableForReservation` is the strict upper bound accepted by `SetVideoMemoryReservation`.
     let bytes = reserve_bytes(asked, target, info.AvailableForReservation);
+    if !reservation_needs_update(info.CurrentReservation, bytes) {
+        return;
+    }
     // SAFETY: plain DXGI call on a live adapter.
     let set = unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, bytes) };
     let mut after = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
@@ -579,36 +745,52 @@ fn trim_on() -> bool {
     })
 }
 
-/// Submissions at which the kept mip cache was trimmed to 0 due to VRAM pressure.
+/// Submissions at which the kept mip cache was trimmed due to VRAM pressure.
 static TRIMMED: AtomicU64 = AtomicU64::new(0);
+
+/// Severe overshoot threshold above `target` (256 MiB) at which kept mip cache
+/// drops all the way to `0` to give headroom back to the OS budget.
+const KEPT_TRIM_SEVERE_EXCESS: u64 = 256 << 20;
+
+/// Hot floor (64 MiB, capped at `limit`) preserved during mild overshoots
+/// (`used - target < 256 MiB`) so kept mips trim proportionally instead of
+/// thrashing to zero.
+const KEPT_TRIM_HOT_FLOOR: u64 = 64 << 20;
 
 /// Pure limit calculation for [`kept_limit`] given whether trimming is enabled.
 fn kept_limit_for(limit: u64, _explicit: bool, trim_enabled: bool, used: u64, target: u64) -> u64 {
     if !trim_enabled || used <= target || limit == 0 {
-        limit
-    } else {
+        return limit;
+    }
+    let excess = used - target;
+    if excess >= KEPT_TRIM_SEVERE_EXCESS {
         0
+    } else {
+        limit.saturating_sub(excess).max(KEPT_TRIM_HOT_FLOOR.min(limit))
     }
 }
 
 /// The most bytes of streamed mip textures kept for later reuse (`crate::mips` `Store::trim`):
 /// returns `limit` unchanged while under target (or when `LARP_CARD_TRIM=0`/`off`),
-/// and `0` while `used > target` — even if `LARP_KEPT_MIPS_MB` (`_explicit`) is set —
-/// so empty 64 MiB texture heaps can be released back to the OS sooner.
+/// trims proportionally down to a 64 MiB hot floor for mild overshoots (`< 256 MiB` over target),
+/// and drops to `0` for severe overshoots (`>= 256 MiB` over target) — even if
+/// `LARP_KEPT_MIPS_MB` (`_explicit`) is set — so empty 32/64 MiB texture heaps can return to WDDM.
 pub(crate) fn kept_limit(limit: u64, _explicit: bool, used: u64, target: u64) -> u64 {
     if used <= target || limit == 0 || !trim_on() {
         return limit;
     }
+    let new_limit = kept_limit_for(limit, _explicit, true, used, target);
     let n = TRIMMED.fetch_add(1, Relaxed) + 1;
     if n == 1 || n.is_power_of_two() {
         tracing::info!(
             used_mb = used >> 20,
             target_mb = target >> 20,
+            new_limit_mb = new_limit >> 20,
             nth = n,
-            "card memory: VRAM usage over target, trimming kept mip cache to 0 (LARP_CARD_TRIM; logged at powers of two)"
+            "card memory: VRAM usage over target, trimming kept mip cache (LARP_CARD_TRIM; logged at powers of two)"
         );
     }
-    kept_limit_for(limit, _explicit, true, used, target)
+    new_limit
 }
 
 #[cfg(test)]
@@ -663,13 +845,40 @@ mod tests {
     }
 
     #[test]
-    fn kept_limit_drops_to_zero_when_over_target_unless_trim_disabled() {
+    fn reservation_skips_redundant_updates_within_16_mib_jitter() {
         let mb = |n: u64| n << 20;
+        // Identical or within 16 MiB jitter -> skip redundant WDDM syscall.
+        assert!(!reservation_needs_update(mb(5715), mb(5715)));
+        assert!(!reservation_needs_update(mb(5715), mb(5715) + mb(16) - 1));
+        assert!(!reservation_needs_update(mb(5715), mb(5715) - mb(16) + 1));
+        // >= 16 MiB delta in either direction -> update.
+        assert!(reservation_needs_update(mb(5715), mb(5715) + mb(16)));
+        assert!(reservation_needs_update(mb(5715), mb(5715) - mb(16)));
+        // Initial non-zero reservation from 0 -> always update (even below 16 MiB).
+        assert!(reservation_needs_update(0, mb(1)));
+        assert!(reservation_needs_update(0, 1));
+        // Zero to zero -> skip.
+        assert!(!reservation_needs_update(0, 0));
+    }
+
+    #[test]
+    fn kept_limit_trims_proportionally_for_mild_overshoot_and_zeroes_at_256_mib() {
+        let mb = |n: u64| n << 20;
+        // Under or at target: unchanged.
         assert_eq!(kept_limit_for(mb(400), false, true, mb(9000), mb(10_500)), mb(400));
         assert_eq!(kept_limit_for(mb(400), false, true, mb(10_500), mb(10_500)), mb(400));
-        assert_eq!(kept_limit_for(mb(400), false, true, mb(10_501), mb(10_500)), 0);
-        // Explicit LARP_KEPT_MIPS_MB still trims to 0 over target while LARP_CARD_TRIM is enabled.
+        // Mild overshoot (< 256 MiB): proportional trim with 64 MiB hot floor.
+        assert_eq!(kept_limit_for(mb(400), false, true, mb(10_501), mb(10_500)), mb(399));
+        assert_eq!(kept_limit_for(mb(400), false, true, mb(10_600), mb(10_500)), mb(300));
+        assert_eq!(kept_limit_for(mb(400), false, true, mb(10_755), mb(10_500)), mb(145));
+        // Mild overshoot saturates at the 64 MiB hot floor (or `limit` when `limit < 64 MiB`).
+        assert_eq!(kept_limit_for(mb(200), false, true, mb(10_700), mb(10_500)), mb(64));
+        assert_eq!(kept_limit_for(mb(32), false, true, mb(10_600), mb(10_500)), mb(32));
+        // Explicit LARP_KEPT_MIPS_MB follows the same proportional + severe curve.
         assert_eq!(kept_limit_for(mb(512), true, true, mb(10_500), mb(10_500)), mb(512));
+        assert_eq!(kept_limit_for(mb(512), true, true, mb(10_612), mb(10_500)), mb(400));
+        // Severe overshoot (>= 256 MiB): drops all the way to 0.
+        assert_eq!(kept_limit_for(mb(400), false, true, mb(10_756), mb(10_500)), 0);
         assert_eq!(kept_limit_for(mb(512), true, true, mb(11_000), mb(10_500)), 0);
         // Disabling LARP_CARD_TRIM preserves the limit (whether default or explicit).
         assert_eq!(kept_limit_for(mb(400), false, false, mb(11_000), mb(10_500)), mb(400));
@@ -712,5 +921,46 @@ mod tests {
         assert_eq!(parse_share_pool_env(None, Some("1")), Some(true));
         assert_eq!(parse_share_pool_env(None, Some(" 0 ")), Some(false));
         assert_eq!(parse_share_pool_env(Some("bad"), Some("1")), Some(true));
+    }
+
+    #[test]
+    fn a_larger_card_shares_its_pool_only_where_the_pool_takes_much_of_it() {
+        let mb = |n: u64| n << 20;
+        // A 12 GB NVIDIA card on Windows: at native 4K and at 1440p as a
+        // Series X, whatever the budget at the first placement, and at
+        // 1080p as a Series S.
+        assert!(shares_by_need(true, mb(11323), mb(5500)).is_some());
+        assert!(shares_by_need(true, mb(11323), mb(3400)).is_some());
+        assert!(shares_by_need(true, mb(12200), mb(3400)).is_some());
+        assert!(shares_by_need(true, mb(11323), mb(1800)).is_none());
+        // One of 24 GB has room for the pool at native 4K, on either side of
+        // the quarter of its budget that pool comes to.
+        assert!(shares_by_need(true, mb(23400), mb(5855)).is_none());
+        assert!(shares_by_need(true, mb(23500), mb(5855)).is_none());
+        // A card of 16 GB is under the line the rule stops at; from that
+        // line on, no pool shares by its need.
+        assert!(shares_by_need(true, mb(15200), mb(5855)).is_some());
+        assert!(shares_by_need(true, mb(16383), mb(5855)).is_some());
+        assert!(shares_by_need(true, mb(16384), mb(5855)).is_none());
+        assert!(shares_by_need(true, mb(16384), u64::MAX).is_none());
+        // Another vendor's card, or Wine: as before, by the budget alone.
+        assert!(shares_by_need(false, mb(11323), mb(5500)).is_none());
+        assert!(shares_by_need(false, mb(15500), mb(15000)).is_none());
+    }
+
+    #[test]
+    fn a_sharing_decision_gives_its_reason_in_words() {
+        let gib = |n: u64| n << 30;
+        let why = |asked, uma, budget, wine| {
+            share_decision(asked, uma, budget, wine).filter(|d| d.share).map(|d| d.source.why())
+        };
+        assert_eq!(why(Some(true), false, None, false), Some("LARP_ALIAS_SHARE"));
+        assert_eq!(why(None, true, None, false), Some("the card's memory is the system's"));
+        assert_eq!(why(None, false, Some(gib(8)), false), Some("the card's budget is at or under 12 GB"));
+        assert_eq!(why(None, false, Some(gib(12)), false), Some("the card's budget is at or under 12 GB"));
+        assert_eq!(why(None, false, Some(gib(14)), true), Some("the card's budget is under 16 GB"));
+        // No reason where it does not share: the need of a placement may give one.
+        assert_eq!(why(None, false, Some(gib(14)), false), None);
+        assert_eq!(why(Some(false), true, Some(gib(8)), true), None);
     }
 }

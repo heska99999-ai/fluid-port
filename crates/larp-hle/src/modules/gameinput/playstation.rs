@@ -1683,6 +1683,7 @@ mod host {
     /// they changed: here rather than on the title's thread, which a write
     /// to a pad that went quiet would hold up.
     fn read(handle: HANDLE, id: u64, link: Link, mut reports: Reports) {
+        super::super::boost_input_thread();
         let Link {
             pad: kind,
             dongle,

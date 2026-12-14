@@ -33,14 +33,18 @@ use std::sync::{Arc, Mutex, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-/// The kinds of allocator: for direct lists (both host queues run them,
-/// `crate::queues::COMPUTE_TYPE`) and for the copy queue's.
+/// The kinds of allocator: direct lists, copy queue lists, and compute queue lists.
 pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
-const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
+pub(crate) const COMPUTE: usize = 2;
+const KINDS: [D3D12_COMMAND_LIST_TYPE; 3] = [
+    D3D12_COMMAND_LIST_TYPE_DIRECT,
+    D3D12_COMMAND_LIST_TYPE_COPY,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE,
+];
 
 struct HomeInner<T> {
-    by_kind: [Vec<T>; 2],
+    by_kind: [Vec<T>; 3],
     closed: bool,
 }
 
@@ -51,7 +55,12 @@ struct Home<T> {
 
 impl<T> Home<T> {
     fn new() -> Self {
-        Self { inner: Mutex::new(HomeInner { by_kind: [Vec::new(), Vec::new()], closed: false }) }
+        Self {
+            inner: Mutex::new(HomeInner {
+                by_kind: [Vec::new(), Vec::new(), Vec::new()],
+                closed: false,
+            }),
+        }
     }
 
     fn push(&self, kind: usize, item: T, free_count: &AtomicUsize) -> bool {
@@ -80,7 +89,8 @@ impl<T> Home<T> {
     fn close_and_drain(&self, free_count: &AtomicUsize) -> Vec<T> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.closed = true;
-        let mut drained = Vec::with_capacity(inner.by_kind[DIRECT].len() + inner.by_kind[COPY].len());
+        let total = inner.by_kind.iter().map(Vec::len).sum();
+        let mut drained = Vec::with_capacity(total);
         for q in &mut inner.by_kind {
             free_count.fetch_sub(q.len(), Relaxed);
             drained.append(q);
@@ -198,7 +208,7 @@ fn free(pooled: Arc<Pooled>) {
 /// A thread's allocators for the frame, by kind, and its affine free pool.
 struct Taken {
     frame: u64,
-    by_kind: [Vec<Arc<Pooled>>; 2],
+    by_kind: [Vec<Arc<Pooled>>; 3],
     home: Option<Arc<Home<Arc<Pooled>>>>,
 }
 
@@ -326,7 +336,7 @@ impl Drop for Taken {
 
 thread_local! {
     static TAKEN: RefCell<Taken> = const {
-        RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new()], home: None })
+        RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new(), Vec::new()], home: None })
     };
 }
 
@@ -394,7 +404,14 @@ fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> wind
             let Some(host) = crate::host::host() else {
                 return Err(windows::core::Error::empty());
             };
-            crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
+            crate::made::at(
+                match kind {
+                    COPY => "copy command allocator",
+                    COMPUTE => "compute command allocator",
+                    _ => "command allocator",
+                },
+                0,
+            );
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);

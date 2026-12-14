@@ -52,14 +52,14 @@ With the Enhanced `larp.exe`, you **do not** need NVIDIA Profile Inspector. Open
 
 - **For 12 GB+ VRAM cards** (RTX 3060 12GB, 3080 12GB, 3090, 4070+, 5070+, 5080, 5090):
   ```powershell
-  & "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048
+  & "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048 --isolate-dxcache
   ```
 - **For 8–10 GB VRAM cards** (RTX 3060 Ti, 3070, 3070 Ti, 3080 10GB, 4060, 4060 Ti 8GB):
   ```powershell
-  & "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 1024
+  & "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 1024 --isolate-dxcache
   ```
 
-*(You can check the current setting anytime without admin rights using `& "C:\path\to\Larp\bin\larp.exe" nv-profile`.)*
+*(You can check the current setting anytime without admin rights using `& "C:\path\to\Larp\bin\larp.exe" nv-profile`, or run **PC Check** + 1-click UAC `nv-profile` in **`fluid-launcher.exe`** — which also checks for conflicting RivaTuner/RTSS hooks.)*
 
 ### Step 3 — Laptop / Dual-GPU Users: Dedicated GPU Selection
 Since **v1.1.8 (#852)**, `larp.exe` automatically prefers high-performance hardware D3D12 adapters that support Enhanced Barriers and skips integrated GPUs that lack it. If your laptop still routes `larp.exe` to an iGPU (e.g., `exit -1073740791` / `WaterTarget`), also set it manually:
@@ -77,8 +77,8 @@ Since **v1.1.8 (#852)**, `larp.exe` automatically prefers high-performance hardw
 | **6 GB** (RTX 2060, 3060 Laptop, 4050 Laptop — *tight!*) | **`series-s.cmd`** | `stream_budget = 1500` | DLSS Performance, Texture Detail -2, close browsers/overlays |
 
 > [!NOTE]
-> **Do I always launch via `series-s.cmd` or `series-x.cmd`?**
-> Yes! Do **not** double-click `larp.exe` directly — `series-s.cmd` and `series-x.cmd` set `LARP_CACHE_DIR`, `LARP_DATA_DIR`, `LARP_DLSS_PATH`, and `LARP_FSR_PATH`. You can right-click `series-s.cmd` or `series-x.cmd` and click **Send to > Desktop (create shortcut)** for one-click launching.
+> **Do I always launch via `fluid-launcher.exe`, `series-s.cmd`, or `series-x.cmd`?**
+> Yes! Do **not** double-click `larp.exe` directly — `fluid-launcher.exe` (recommended on Windows, with auto-detected 8 / 12 / 16–24 GB VRAM presets while leaving `F10` free) and `series-s.cmd` / `series-x.cmd` set `LARP_CACHE_DIR`, `LARP_DATA_DIR`, `LARP_DLSS_PATH`, and `LARP_FSR_PATH`. You can right-click `series-s.cmd` or `series-x.cmd` and click **Send to > Desktop (create shortcut)** for one-click launching. On `<= 12 GiB` native NVIDIA GPUs, `Placed RT/DS` (`LARP_COMMITTED_RT_PLACED_TEST`) is enabled automatically by the runtime since Pack 21A (~1–2 GiB VRAM savings).
 >
 > **Prefer separate one-click launchers for KB+M, Xbox, and PlayStation gamepads?** See [docs/launchers/README.md](launchers/README.md) for pure-ASCII `.bat` templates with matching on-screen prompts (`keys` / `xbox` / `playstation` + DualSense adaptive triggers).
 
@@ -95,7 +95,8 @@ Right after the counter reaches 100%, the title lands on its idle screen, which 
 
 ## 3. Updating GPU Drivers, Moving the Cache, or Updating `larp.exe`
 
-- **Driver updates (v1.1.7+):** Native Windows pipeline caches are automatically scoped by adapter, driver version, and PIX mode (`cache\pipelines\blobs-windows-v1-<adapter>-<driver>-plain`, PR #376), so driver updates safely create a fresh folder without colliding with old blobs. You can delete older driver folders (or the legacy `cache\pipelines\blobs\` folder) to reclaim ~6 GB of disk space.
+- **Driver & build updates (v1.1.7+ / Pack 23):** Native Windows pipeline caches are automatically scoped by adapter, driver version, and PIX mode (`cache\pipelines\blobs-windows-v1-<adapter>-<driver>-plain`, PR #376). Since **Pack 23 (`#5928`/`#5926`/`#6202`)**, `warm-manifest-v1.bin` is **source-keyed** and uses canonicalized translation keys (`VSH2` metadata reuse), so one-time `Cache: FULL` shader updates (like Pack 23) invalidate stale entries automatically without manual folder wipes, while `Cache: NONE` updates preserve 100% of your cache. You can delete older driver folders (or the legacy `cache\pipelines\blobs\` folder) to reclaim ~6 GB of disk space.
+- **Windows GPU timeout & Safe Mode CLI tools (Pack 22):** Use `larp.exe tdr` (and `larp.exe tdr --delay 10` as Administrator + reboot) if Windows' default 2-second `TdrDelay` resets your GPU during heavy frames, and `larp.exe run ... --safe` / `--safe-strict` for one-shot crash recovery with an isolated `safe-pipelines` cache.
 - **Move pipeline cache to another drive (#512):** Set `LARP_PIPELINE_CACHE_DIR=D:\larp-pipelines` or add `pipeline_cache_dir = D:\larp-pipelines` in `data\7952987A\settings.ini`.
 - **Faster first compilation on Windows:** Optionally run `2b-Optional-Defender-Exclusion-RunAsAdmin.bat` (included in Windows zips) to exclude `cache\pipelines` from real-time antivirus scans.
 - **Deleting `Larp\cache` never touches your saves** — saves always live in `Larp\data\`.

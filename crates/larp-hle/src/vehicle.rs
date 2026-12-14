@@ -388,6 +388,7 @@ pub fn seat() -> Seat {
     };
     let code = seat as u8;
     if LAST.swap(code, Ordering::Relaxed) != code {
+        larp_gpu::framewarp::set_vehicle(!matches!(seat, Seat::None));
         tracing::debug!(?seat, "vehicle controls: seat changed");
     }
     seat

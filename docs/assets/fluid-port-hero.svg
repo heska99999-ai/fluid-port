@@ -1,0 +1,215 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 250" width="960" height="250" role="img" aria-label="Fluid Port — High-Performance Windows x64 Direct3D 12 Runtime and Liquid-Glass Launcher">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#060913"/>
+      <stop offset="48%" stop-color="#091022"/>
+      <stop offset="100%" stop-color="#0c152b"/>
+    </linearGradient>
+
+    <linearGradient id="borderGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.95"/>
+      <stop offset="50%" stop-color="#6366f1" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#ec4899" stop-opacity="0.95"/>
+    </linearGradient>
+
+    <radialGradient id="auroraCyan" cx="18%" cy="22%" r="55%">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.28"/>
+      <stop offset="60%" stop-color="#06b6d4" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#060913" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="auroraPink" cx="84%" cy="18%" r="52%">
+      <stop offset="0%" stop-color="#ec4899" stop-opacity="0.24"/>
+      <stop offset="55%" stop-color="#6366f1" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#060913" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="auroraIndigo" cx="56%" cy="95%" r="50%">
+      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#060913" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="wave1" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.0"/>
+      <stop offset="28%" stop-color="#22d3ee" stop-opacity="0.55"/>
+      <stop offset="68%" stop-color="#6366f1" stop-opacity="0.6"/>
+      <stop offset="100%" stop-color="#ec4899" stop-opacity="0.0"/>
+    </linearGradient>
+
+    <linearGradient id="wave2" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.0"/>
+      <stop offset="35%" stop-color="#38bdf8" stop-opacity="0.42"/>
+      <stop offset="75%" stop-color="#ec4899" stop-opacity="0.48"/>
+      <stop offset="100%" stop-color="#f472b6" stop-opacity="0.0"/>
+    </linearGradient>
+
+    <linearGradient id="sheen" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.14"/>
+      <stop offset="35%" stop-color="#ffffff" stop-opacity="0.02"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="logoBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#060913"/>
+      <stop offset="50%" stop-color="#090e1d"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+
+    <linearGradient id="logoWaveA" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#22d3ee"/>
+      <stop offset="55%" stop-color="#6366f1"/>
+      <stop offset="100%" stop-color="#ec4899"/>
+    </linearGradient>
+
+    <linearGradient id="logoWaveB" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#f472b6"/>
+    </linearGradient>
+
+    <radialGradient id="orbGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="42%" stop-color="#67e8f9"/>
+      <stop offset="100%" stop-color="#22d3ee" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="titleGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f8fafc"/>
+      <stop offset="68%" stop-color="#e0f2fe"/>
+      <stop offset="100%" stop-color="#c4b5fd"/>
+    </linearGradient>
+
+    <linearGradient id="badgeFill" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#ec4899" stop-opacity="0.20"/>
+    </linearGradient>
+
+    <linearGradient id="pillFill" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.075"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.025"/>
+    </linearGradient>
+
+    <clipPath id="outerClip">
+      <rect x="2" y="2" width="956" height="246" rx="20" ry="20"/>
+    </clipPath>
+
+    <filter id="softGlow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="4" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <g clip-path="url(#outerClip)">
+    <!-- Obsidian Base & Vice-Aurora Gradients -->
+    <rect x="0" y="0" width="960" height="250" fill="url(#bg)"/>
+    <rect x="0" y="0" width="960" height="250" fill="url(#auroraCyan)"/>
+    <rect x="0" y="0" width="960" height="250" fill="url(#auroraPink)"/>
+    <rect x="0" y="0" width="960" height="250" fill="url(#auroraIndigo)"/>
+
+    <!-- Subtle Perspective Grid -->
+    <g stroke="#94a3b8" stroke-opacity="0.06" stroke-width="1">
+      <line x1="0" y1="60" x2="960" y2="60"/>
+      <line x1="0" y1="115" x2="960" y2="115"/>
+      <line x1="0" y1="170" x2="960" y2="170"/>
+      <line x1="0" y1="215" x2="960" y2="215"/>
+      <line x1="120" y1="0" x2="40" y2="250"/>
+      <line x1="260" y1="0" x2="210" y2="250"/>
+      <line x1="400" y1="0" x2="380" y2="250"/>
+      <line x1="560" y1="0" x2="580" y2="250"/>
+      <line x1="700" y1="0" x2="750" y2="250"/>
+      <line x1="840" y1="0" x2="920" y2="250"/>
+    </g>
+
+    <!-- Multi-layer Vice-Aurora Fluid Waves -->
+    <path d="M -20 176 C 140 120, 290 218, 480 156 C 670 94, 800 184, 980 128 L 980 260 L -20 260 Z"
+          fill="#22d3ee" fill-opacity="0.04"/>
+    <path d="M -20 194 C 170 144, 330 228, 520 174 C 710 120, 825 196, 980 154"
+          fill="none" stroke="url(#wave1)" stroke-width="2.2" filter="url(#softGlow)"/>
+    <path d="M -20 162 C 165 206, 360 112, 560 164 C 745 212, 845 126, 980 142"
+          fill="none" stroke="url(#wave2)" stroke-width="1.6"/>
+    <path d="M 320 42 C 510 10, 680 96, 975 48"
+          fill="none" stroke="url(#wave2)" stroke-width="1.2" stroke-opacity="0.7"/>
+
+    <!-- Top Specular Glass Sheen -->
+    <rect x="2" y="2" width="956" height="92" rx="20" fill="url(#sheen)"/>
+
+    <!-- Left Fluid Port Squircle Emblem (matching tools/fluid-launcher/assets/logo.svg) -->
+    <g transform="translate(44, 40)">
+      <rect x="0" y="0" width="114" height="114" rx="26" fill="url(#logoBg)" stroke="url(#borderGrad)" stroke-width="2.2"/>
+      <rect x="4" y="4" width="106" height="46" rx="22" fill="#ffffff" fill-opacity="0.09"/>
+      <!-- Ambient Inner Glow -->
+      <circle cx="76" cy="40" r="24" fill="url(#orbGlow)" opacity="0.55"/>
+      <!-- Three Fluid Curves -->
+      <path d="M 18 76 C 36 48, 58 92, 96 54" fill="none" stroke="url(#logoWaveA)" stroke-width="6.5" stroke-linecap="round" filter="url(#softGlow)"/>
+      <path d="M 18 58 C 40 32, 62 70, 96 36" fill="none" stroke="url(#logoWaveB)" stroke-width="4.2" stroke-linecap="round" opacity="0.92"/>
+      <path d="M 24 91 C 46 74, 70 96, 94 74" fill="none" stroke="#22d3ee" stroke-width="2.6" stroke-linecap="round" opacity="0.72"/>
+      <!-- Cyan Focal Orb with White Core -->
+      <circle cx="76" cy="40" r="8.5" fill="#22d3ee" filter="url(#softGlow)"/>
+      <circle cx="76" cy="40" r="3.6" fill="#ffffff"/>
+    </g>
+
+    <!-- Main Typography & Version Badge -->
+    <g transform="translate(184, 52)">
+      <text x="0" y="42" fill="url(#titleGrad)" font-family="'Segoe UI', system-ui, -apple-system, sans-serif" font-size="44" font-weight="800" letter-spacing="2.4">FLUID PORT</text>
+
+      <!-- Luminous Pill: PACK 24 · CACHE: NONE -->
+      <g transform="translate(298, 12)">
+        <rect x="0" y="0" width="218" height="30" rx="15" fill="url(#badgeFill)" stroke="url(#borderGrad)" stroke-width="1.2"/>
+        <circle cx="16" cy="15" r="4" fill="#22d3ee" filter="url(#softGlow)"/>
+        <text x="28" y="20" fill="#e0f2fe" font-family="'JetBrains Mono', 'Cascadia Code', Consolas, monospace" font-size="11.5" font-weight="700" letter-spacing="0.9">PACK 25 · CACHE: FULL</text>
+      </g>
+
+      <!-- Architecture Mini-Tag on Right -->
+      <g transform="translate(534, 12)">
+        <rect x="0" y="0" width="196" height="30" rx="15" fill="#ffffff" fill-opacity="0.045" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1"/>
+        <text x="98" y="19.5" text-anchor="middle" fill="#cbd5e1" font-family="'JetBrains Mono', 'Cascadia Code', Consolas, monospace" font-size="11" font-weight="600" letter-spacing="0.6">WIN x64 · D3D12 · 100% LOSSLESS</text>
+      </g>
+
+      <!-- Subtitle -->
+      <text x="2" y="74" fill="#cbd5e1" font-family="'Segoe UI', system-ui, -apple-system, sans-serif" font-size="16.5" font-weight="500" letter-spacing="0.2">High-Performance Windows x64 Direct3D 12 Runtime &amp; Liquid-Glass Launcher</text>
+
+      <!-- Accent Divider -->
+      <line x1="2" y1="94" x2="730" y2="94" stroke="url(#wave1)" stroke-width="1.2" opacity="0.65"/>
+    </g>
+
+    <!-- Bottom 4 Glass Feature Pills -->
+    <g transform="translate(44, 178)">
+      <!-- Pill 1 -->
+      <g transform="translate(0, 0)">
+        <rect x="0" y="0" width="222" height="44" rx="12" fill="url(#pillFill)" stroke="#22d3ee" stroke-opacity="0.34" stroke-width="1"/>
+        <circle cx="17" cy="22" r="4.5" fill="#22d3ee"/>
+        <text x="30" y="19" fill="#f8fafc" font-family="'Segoe UI', system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="700">D3D12 Async + DXIL Opt</text>
+        <text x="30" y="34" fill="#94a3b8" font-family="'JetBrains Mono', Consolas, monospace" font-size="10">Wave32 Gates · 91 Shaders</text>
+      </g>
+
+      <!-- Pill 2 -->
+      <g transform="translate(234, 0)">
+        <rect x="0" y="0" width="214" height="44" rx="12" fill="url(#pillFill)" stroke="#6366f1" stroke-opacity="0.38" stroke-width="1"/>
+        <circle cx="17" cy="22" r="4.5" fill="#818cf8"/>
+        <text x="30" y="19" fill="#f8fafc" font-family="'Segoe UI', system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="700">16x Anisotropic Filtering</text>
+        <text x="30" y="34" fill="#94a3b8" font-family="'JetBrains Mono', Consolas, monospace" font-size="10">Auto-Soft Mip-Bias · Crisp</text>
+      </g>
+
+      <!-- Pill 3 -->
+      <g transform="translate(460, 0)">
+        <rect x="0" y="0" width="204" height="44" rx="12" fill="url(#pillFill)" stroke="#ec4899" stroke-opacity="0.34" stroke-width="1"/>
+        <circle cx="17" cy="22" r="4.5" fill="#f472b6"/>
+        <text x="30" y="19" fill="#f8fafc" font-family="'Segoe UI', system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="700">Reflex 2 + 500Hz Input</text>
+        <text x="30" y="34" fill="#94a3b8" font-family="'JetBrains Mono', Consolas, monospace" font-size="10">ReBAR · AVX2/BMI2 BC7</text>
+      </g>
+
+      <!-- Pill 4 -->
+      <g transform="translate(676, 0)">
+        <rect x="0" y="0" width="196" height="44" rx="12" fill="url(#pillFill)" stroke="#38bdf8" stroke-opacity="0.34" stroke-width="1"/>
+        <circle cx="17" cy="22" r="4.5" fill="#34d399"/>
+        <text x="30" y="19" fill="#f8fafc" font-family="'Segoe UI', system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="700">Liquid-Glass Launcher</text>
+        <text x="30" y="34" fill="#94a3b8" font-family="'JetBrains Mono', Consolas, monospace" font-size="10">2.0 Obsidian · IT / EN</text>
+      </g>
+    </g>
+  </g>
+
+  <!-- Outer 1.5px Specular Border -->
+  <rect x="2" y="2" width="956" height="246" rx="20" ry="20" fill="none" stroke="url(#borderGrad)" stroke-width="1.5"/>
+</svg>

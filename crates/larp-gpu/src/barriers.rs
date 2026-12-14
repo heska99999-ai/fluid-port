@@ -85,7 +85,8 @@
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
-    D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
+    D3D12_GLOBAL_BARRIER, D3D12_RESOURCE_DIMENSION, D3D12_TEXTURE_BARRIER, ID3D12DescriptorHeap,
+    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -95,6 +96,7 @@ use crate::host::HostList;
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
 const SYNC_DRAW: u32 = 0x2;
+const SYNC_INDEX_INPUT: u32 = 0x4;
 const SYNC_VERTEX_SHADING: u32 = 0x8;
 const SYNC_PIXEL_SHADING: u32 = 0x10;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
@@ -104,7 +106,11 @@ pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
 const SYNC_NON_PIXEL_SHADING: u32 = 0x2000;
+const SYNC_EMIT_RTAS_POSTBUILD: u32 = 0x4000;
 const SYNC_CLEAR_UAV: u32 = 0x8000;
+const SYNC_BUILD_RTAS: u32 = 0x80_0000;
+const SYNC_COPY_RTAS: u32 = 0x100_0000;
+const SYNC_SPLIT: u32 = 0x8000_0000;
 /// Sync bits compatible with `D3D12_BARRIER_ACCESS_UNORDERED_ACCESS` per
 /// DirectX-Specs `D3D12EnhancedBarriers.md` ("Sync / Access Compatibility").
 const UAV_SYNC_MASK: u32 = SYNC_ALL
@@ -118,12 +124,15 @@ const UAV_SYNC_MASK: u32 = SYNC_ALL
     | SYNC_CLEAR_UAV;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
+const ACCESS_CONSTANT_BUFFER: u32 = 0x2;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
+const ACCESS_RTAS_READ: u32 = 0x4000;
+const ACCESS_RTAS_WRITE: u32 = 0x8000;
 const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
@@ -141,7 +150,32 @@ const LAYOUT_RESOLVE_SOURCE: u32 = 9;
 const LAYOUT_RESOLVE_DEST: u32 = 10;
 const LAYOUT_SHADING_RATE_SOURCE: u32 = 11;
 const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
+const LAYOUT_DIRECT_UNORDERED_ACCESS: u32 = 20;
+const LAYOUT_COMPUTE_COMMON: u32 = 24;
+const LAYOUT_COMPUTE_GENERIC_READ: u32 = 25;
+const LAYOUT_COMPUTE_UNORDERED_ACCESS: u32 = 26;
+const LAYOUT_COMPUTE_SHADER_RESOURCE: u32 = 27;
+const LAYOUT_COMPUTE_COPY_SOURCE: u32 = 28;
+const LAYOUT_COMPUTE_COPY_DEST: u32 = 29;
 const LAYOUT_DISPLAYED: u32 = 31;
+
+const _: () = {
+    use windows::Win32::Graphics::Direct3D12 as d3d;
+    assert!(SYNC_EMIT_RTAS_POSTBUILD == d3d::D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0 as u32);
+    assert!(SYNC_CLEAR_UAV == d3d::D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32);
+    assert!(SYNC_BUILD_RTAS == d3d::D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32);
+    assert!(SYNC_COPY_RTAS == d3d::D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32);
+    assert!(SYNC_SPLIT == d3d::D3D12_BARRIER_SYNC_SPLIT.0 as u32);
+    assert!(ACCESS_RTAS_READ == d3d::D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0 as u32);
+    assert!(ACCESS_RTAS_WRITE == d3d::D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0 as u32);
+    assert!(LAYOUT_DIRECT_GENERIC_READ == d3d::D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ.0 as u32);
+    assert!(LAYOUT_COMPUTE_COMMON == d3d::D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON.0 as u32);
+    assert!(LAYOUT_COMPUTE_GENERIC_READ == d3d::D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ.0 as u32);
+    assert!(LAYOUT_COMPUTE_UNORDERED_ACCESS == d3d::D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS.0 as u32);
+    assert!(LAYOUT_COMPUTE_SHADER_RESOURCE == d3d::D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE.0 as u32);
+    assert!(LAYOUT_COMPUTE_COPY_SOURCE == d3d::D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE.0 as u32);
+    assert!(LAYOUT_COMPUTE_COPY_DEST == d3d::D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST.0 as u32);
+};
 
 /// The sync bits the title's sync mapping gives (`gctx_state_code_to_barrier_sync`
 /// 0x144E3A780; the title's global barrier ORs pending ones): ALL,
@@ -277,14 +311,54 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
     };
     // The enhanced-barrier spec requires NONE to pair with NO_ACCESS and
     // ALL to stand alone. Widen malformed title scopes conservatively.
-    let sync = if sync & SYNC_ALL != 0 {
-        SYNC_ALL
-    } else if sync == SYNC_NONE && access != ACCESS_NO_ACCESS {
+    let sync = if sync & SYNC_ALL != 0 || (sync == SYNC_NONE && access != ACCESS_NO_ACCESS) {
         SYNC_ALL
     } else {
         sync
     };
     (layout, access, sync)
+}
+
+/// The after-side of a title texture entry on the host.
+///
+/// `SyncAfter = NONE` forbids even a copy of the subresource later in the
+/// same `ExecuteCommandLists` call (Debug Layer ID 1417). Submission cuts can
+/// separate lists, not commands already recorded in one list: for example,
+/// [`title_groups`] records a depth-to-UAV twin copy *after* the title's
+/// barrier, reading the original depth texture. Keep a defined destination
+/// accessible to such work. Do not turn an UNDEFINED discard into an access.
+/// Return the terminal bit separately: allowing an in-list copy must not
+/// allow a later list to reuse this texture in the same execution scope.
+fn after_side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> ((u32, u32, u32), bool) {
+    let (layout, access, sync) = side(layout, access, sync, depth_unordered);
+    let terminal = sync == SYNC_NONE;
+    let native = if layout != LAYOUT_UNDEFINED && terminal {
+        (layout, ACCESS_COMMON, SYNC_ALL)
+    } else {
+        (layout, access, sync)
+    };
+    (native, terminal)
+}
+
+/// Whether the next list must start a new `ExecuteCommandLists` call (Debug
+/// Layer ID 1417). Each entry names a host copy and its before/after NONE
+/// sides; an ordinary access has neither. Compare the whole list against
+/// the *previous* lists before adding any of its own accesses. Texture uses
+/// need not specify a subresource, so the cut is conservative per host copy.
+/// The new scope remembers every access, including a read with no barrier.
+pub(crate) fn scope_cut(
+    scope: &mut std::collections::HashMap<usize, bool, impl std::hash::BuildHasher>,
+    named: impl IntoIterator<Item = (usize, bool, bool), IntoIter: Clone>,
+) -> bool {
+    let named = named.into_iter();
+    let cut = named.clone().any(|(t, before_none, _)| scope.get(&t).is_some_and(|after_none| *after_none || before_none));
+    if cut {
+        scope.clear();
+    }
+    for (t, _, after_none) in named {
+        *scope.entry(t).or_insert(false) |= after_none;
+    }
+    cut
 }
 
 /// The layout a title texture's host texture is made in for the layout the
@@ -607,14 +681,6 @@ impl Global {
     /// that `other` enforces when both appear in the same `Barrier` call.
     #[inline]
     fn subsumes(self, other: Global) -> bool {
-        let sync_covers = |wider: u32, narrower: u32| {
-            wider & SYNC_ALL != 0 || (narrower & SYNC_ALL == 0 && (narrower & !wider) == 0)
-        };
-        let access_covers = |wider: u32, narrower: u32| {
-            narrower == ACCESS_NO_ACCESS
-                || wider == ACCESS_COMMON
-                || (wider != ACCESS_NO_ACCESS && narrower != ACCESS_COMMON && (narrower & !wider) == 0)
-        };
         sync_covers(self.sync[0], other.sync[0])
             && sync_covers(self.sync[1], other.sync[1])
             && access_covers(self.access[0], other.access[0])
@@ -739,10 +805,10 @@ pub(crate) struct Read {
     /// borrow.
     textures: Vec<Texture>,
     copies: Vec<std::sync::Arc<crate::resource::HostTexture>>,
-    /// What each of `textures` says of its texture to the list
-    /// (`crate::host::HostList::stated`): its place in `copies`, and
-    /// whether the entry goes to a layout the title writes it in.
-    says: Vec<(usize, bool)>,
+    /// Per texture barrier: its copy, whether the title may write it in
+    /// the new layout, and whether a later list must start a new scope
+    /// before naming it again ([`crate::host::HostList::stated`]).
+    says: Vec<(usize, bool, bool)>,
     /// The entries that take a depth texture with a colour twin into
     /// UNORDERED_ACCESS (true) or out of it: the texture's place in
     /// `copies`, its twin and the entry's subresource range. The twin is
@@ -760,6 +826,17 @@ pub(crate) struct Read {
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
+    /// The places in `textures` of the entries whose texture is
+    /// [`Taken::Cleared`]: each is recorded first as a barrier to
+    /// RENDER_TARGET, its subresources cleared to zero, then taken on to the
+    /// layout the title named ([`title_groups`]).
+    zeroed: Vec<usize>,
+    /// As `zeroed`, of those that are [`Taken::Copied`]: recorded as the
+    /// title states them, the zeros copied in behind ([`copied_batch`]).
+    copied: Vec<usize>,
+    /// The call is on a direct list, the only kind a target can be cleared
+    /// on.
+    direct: bool,
     /// Single-entry cache of the last resolved texture in this call so
     /// consecutive subresource/mip barriers on the same texture skip repeated
     /// `host_side` / `copies` / `depth_and_unordered` lookups.
@@ -792,6 +869,8 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.twin_holds.clear();
     read.refused = 0;
     read.last_tex = None;
+    read.zeroed.clear();
+    read.copied.clear();
     #[cfg(feature = "diagnostics")]
     {
         read.told.clear();
@@ -919,10 +998,130 @@ fn twin_barrier_actions(from: u32, to: u32, flags: u32) -> (bool, Option<bool>) 
     (emit_global, copy)
 }
 
-/// Removes duplicate and strictly subsumed `Global` barriers in place before
-/// passing them to `ID3D12GraphicsCommandList7::Barrier`. Never widens or
-/// merges distinct non-subsumed barriers.
+/// Whether an entry is one half of a split barrier (`SYNC_SPLIT` in either
+/// sync slot). Split halves keep identical access pairs and stay paired, so
+/// they are never merged, never cover another entry, and never drop.
+fn has_split(g: Global) -> bool {
+    g.sync.iter().any(|&s| s & SYNC_SPLIT != 0)
+}
+
+/// Expands aggregate sync scopes to the constituent scopes they supersede
+/// (`DRAW` -> `INDEX_INPUT|VERTEX|PIXEL|DEPTH_STENCIL|RENDER_TARGET`;
+/// `ALL_SHADING` -> `VERTEX|PIXEL|COMPUTE`).
+fn expand_sync(s: u32) -> u32 {
+    let mut bits = s;
+    if s & SYNC_DRAW != 0 {
+        bits |= SYNC_INDEX_INPUT | SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_DEPTH_STENCIL | SYNC_RENDER_TARGET;
+    }
+    if s & SYNC_ALL_SHADING != 0 {
+        bits |= SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING;
+    }
+    bits
+}
+
+fn sync_covers(a: u32, b: u32) -> bool {
+    a & SYNC_ALL != 0 || expand_sync(a) & expand_sync(b) == expand_sync(b)
+}
+
+fn access_covers(wider: u32, narrower: u32) -> bool {
+    narrower == ACCESS_NO_ACCESS
+        || wider == ACCESS_COMMON
+        || (wider != ACCESS_NO_ACCESS && narrower != ACCESS_COMMON && (narrower & !wider) == 0)
+}
+
+fn merge_access(a: u32, b: u32) -> Option<u32> {
+    if a == ACCESS_NO_ACCESS || b == ACCESS_NO_ACCESS {
+        return None;
+    }
+    Some(if a == ACCESS_COMMON || b == ACCESS_COMMON { ACCESS_COMMON } else { a | b })
+}
+
+fn barrier_merge_setting(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn barrier_merge_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| barrier_merge_setting(std::env::var("LARP_BARRIER_MERGE").ok().as_deref()))
+}
+
+fn transition_runs_setting(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn transition_runs_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| transition_runs_setting(std::env::var("LARP_TRANSITION_RUNS").ok().as_deref()))
+}
+
+/// Deduplicates, same-sync merges, and subsumption-prunes `Global` barriers
+/// in place within a single call ([`dedup_globals_with`]).
 fn dedup_globals(kept: &mut Vec<Global>) {
+    dedup_globals_with(kept, barrier_merge_enabled());
+}
+
+fn prune_subsumed(entries: &mut Vec<Global>) {
+    let snapshot = entries.clone();
+    entries.clear();
+    for (i, &g) in snapshot.iter().enumerate() {
+        let covered = !has_split(g)
+            && snapshot.iter().enumerate().any(|(j, &other)| {
+                i != j && !(g == other && i < j) && !has_split(other) && other.subsumes(g)
+            });
+        if !covered {
+            entries.push(g);
+        }
+    }
+}
+
+/// Same-sync `merge_access` fusion and subsumption pruning when
+/// `merge_enabled` (`LARP_BARRIER_MERGE`, default ON); exact dedup + `FULL`
+/// collapse when off. Split barrier halves are always preserved untouched.
+fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
+    if merge_enabled && kept.len() > 1 {
+        if kept.contains(&FULL) {
+            let splits: Vec<Global> = kept.iter().copied().filter(|&g| has_split(g)).collect();
+            kept.clear();
+            kept.push(FULL);
+            kept.extend(splits);
+            return;
+        }
+        prune_subsumed(kept);
+        let mut merged: Vec<Global> = Vec::with_capacity(kept.len());
+        let mut any_merged = false;
+        for &g in kept.iter() {
+            if has_split(g) {
+                merged.push(g);
+                continue;
+            }
+            let mut combined = false;
+            for prev in &mut merged {
+                if has_split(*prev) {
+                    continue;
+                }
+                if prev.sync == g.sync
+                    && let (Some(a0), Some(a1)) =
+                        (merge_access(prev.access[0], g.access[0]), merge_access(prev.access[1], g.access[1]))
+                {
+                    let candidate = Global { sync: prev.sync, access: [a0, a1] };
+                    if candidate.global_takes() {
+                        *prev = candidate;
+                        combined = true;
+                        any_merged = true;
+                        break;
+                    }
+                }
+            }
+            if !combined {
+                merged.push(g);
+            }
+        }
+        *kept = merged;
+        if any_merged {
+            prune_subsumed(kept);
+        }
+        return;
+    }
     if kept.len() <= 1 {
         return;
     }
@@ -931,23 +1130,15 @@ fn dedup_globals(kept: &mut Vec<Global>) {
         kept.push(FULL);
         return;
     }
-    let mut out = 0usize;
-    for i in 0..kept.len() {
-        let g = kept[i];
-        if kept[..out].iter().any(|&k| k.subsumes(g)) {
-            continue;
+    let mut write = 0usize;
+    for read in 0..kept.len() {
+        let g = kept[read];
+        if !kept[..write].contains(&g) {
+            kept[write] = g;
+            write += 1;
         }
-        let mut w = 0usize;
-        for r in 0..out {
-            if !g.subsumes(kept[r]) {
-                kept[w] = kept[r];
-                w += 1;
-            }
-        }
-        kept[w] = g;
-        out = w + 1;
     }
-    kept.truncate(out);
+    kept.truncate(write);
 }
 
 impl Read {
@@ -1025,7 +1216,8 @@ impl Read {
             self.last_tex = Some((r.resource, at, raw, depth_unordered, twin.clone()));
             (at, raw, depth_unordered, twin)
         };
-        let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        let before = side(r.layout[0], r.access[0], r.sync[0], depth_unordered);
+        let (after, terminal) = after_side(r.layout[1], r.access[1], r.sync[1], depth_unordered);
         if let Some(twin) = twin {
             let [from, to] = r.layout;
             let (emit_twin, copy) = twin_barrier_actions(from, to, r.flags);
@@ -1045,6 +1237,23 @@ impl Read {
                 self.twins.push((into_twin, at, twin, r.sub));
             }
         }
+        let mut zeros = false;
+        // (Only an entry out of the undefined layout takes a texture into
+        // use: the others cost no query of the resource.)
+        if self.direct && r.layout[0] == LAYOUT_UNDEFINED && r.layout[1] != LAYOUT_UNDEFINED && self.copies[at].pooled() {
+            // SAFETY: a plain query on a live resource.
+            let desc = unsafe { self.copies[at].texture.GetDesc() };
+            if let Some(taken) = taken(r.layout, r.flags, desc.Flags, desc.Format.0 as u32, desc.SampleDesc.Count) {
+                note_taken(taken);
+                let list = match taken {
+                    Taken::Cleared => Some(&mut self.zeroed),
+                    Taken::Copied => Some(&mut self.copied),
+                    _ => None,
+                };
+                zeros = list.is_some();
+                list.into_iter().for_each(|list| list.push(self.textures.len()));
+            }
+        }
         self.textures.push(Texture {
             sync: [before.2, after.2],
             access: [before.1, after.1],
@@ -1053,7 +1262,7 @@ impl Read {
             sub: r.sub,
             flags: r.flags,
         });
-        self.says.push((at, written_layout(r.layout[1])));
+        self.says.push((at, zeros || written_layout(r.layout[1]), terminal));
     }
 
     fn keep(&mut self, g: Global) {
@@ -1101,8 +1310,16 @@ impl Read {
             self.dropped[1] += 1;
             return;
         }
-        let (s0, a0) = twin_side(sync[0], access[0]);
-        let (s1, a1) = twin_side(sync[1], access[1]);
+        let (s0, a0) = if self.direct {
+            twin_side(sync[0], access[0])
+        } else {
+            (SYNC_COMPUTE_SHADING | SYNC_CLEAR_UAV, ACCESS_UNORDERED_ACCESS)
+        };
+        let (s1, a1) = if self.direct {
+            twin_side(sync[1], access[1])
+        } else {
+            (SYNC_COMPUTE_SHADING | SYNC_CLEAR_UAV, ACCESS_UNORDERED_ACCESS)
+        };
         if !self.twin_holds.iter().any(|held| std::sync::Arc::ptr_eq(held, twin)) {
             self.twin_holds.push(twin.clone());
         }
@@ -1305,9 +1522,230 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[wait.global()], &[]);
 }
 
+/// Sanitizes an enhanced-barrier `D3D12_BARRIER_SYNC` mask for a
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list (`LARP_ASYNC_COMPUTE=1`).
+fn compute_sync(sync: u32) -> u32 {
+    const VALID: u32 = SYNC_ALL
+        | SYNC_COMPUTE_SHADING
+        | SYNC_RAYTRACING
+        | SYNC_COPY
+        | SYNC_EXECUTE_INDIRECT
+        | SYNC_EMIT_RTAS_POSTBUILD
+        | SYNC_CLEAR_UAV
+        | SYNC_BUILD_RTAS
+        | SYNC_COPY_RTAS
+        | SYNC_SPLIT;
+    if sync == SYNC_NONE || sync == SYNC_ALL {
+        return sync;
+    }
+    let kept = sync & VALID;
+    if kept & SYNC_ALL != 0 {
+        return SYNC_ALL;
+    }
+    if sync & !VALID != 0 {
+        kept | SYNC_COMPUTE_SHADING
+    } else {
+        kept
+    }
+}
+
+/// Sanitizes one `(sync, access)` side of a global barrier for a
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list (`LARP_ASYNC_COMPUTE=1`).
+fn compute_global_side(sync: u32, access: u32) -> (u32, u32) {
+    let sync = compute_sync(sync);
+    if sync == SYNC_NONE || access == ACCESS_NO_ACCESS {
+        return (sync, ACCESS_NO_ACCESS);
+    }
+    const VALID: u32 = ACCESS_CONSTANT_BUFFER
+        | ACCESS_UNORDERED_ACCESS
+        | ACCESS_SHADER_RESOURCE
+        | ACCESS_INDIRECT_ARGUMENT
+        | ACCESS_COPY_DEST
+        | ACCESS_COPY_SOURCE
+        | ACCESS_RTAS_READ
+        | ACCESS_RTAS_WRITE;
+    if access == ACCESS_COMMON {
+        return (sync, ACCESS_COMMON);
+    }
+    let kept = access & VALID;
+    if kept == 0 {
+        // Purely graphics-stage access (e.g. RENDER_TARGET / DEPTH_STENCIL):
+        // do not turn into ACCESS_COMMON on a compute queue (#206).
+        (SYNC_NONE, ACCESS_NO_ACCESS)
+    } else {
+        (sync, kept)
+    }
+}
+
+/// Sanitizes an enhanced-barrier `D3D12_BARRIER_LAYOUT` value for a
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list.
+fn compute_layout(layout: u32) -> u32 {
+    match layout {
+        LAYOUT_UNDEFINED
+        | LAYOUT_COMMON
+        | LAYOUT_GENERIC_READ
+        | LAYOUT_UNORDERED_ACCESS
+        | LAYOUT_SHADER_RESOURCE
+        | LAYOUT_COPY_SOURCE
+        | LAYOUT_COPY_DEST
+        | LAYOUT_COMPUTE_COMMON..=LAYOUT_COMPUTE_COPY_DEST => layout,
+        // DIRECT_QUEUE_* (18..=23) -> COMPUTE_QUEUE_* (24..=29)
+        18..=23 => layout + 6,
+        // Graphics-only layouts (RENDER_TARGET, DEPTH_STENCIL_*, RESOLVE_*, etc.)
+        _ => LAYOUT_COMMON,
+    }
+}
+
+/// Sanitizes one `(sync, access, layout)` side of a texture barrier for a
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list (#206).
+fn compute_texture_side(sync: u32, access: u32, layout: u32) -> (u32, u32, u32) {
+    let layout = compute_layout(layout);
+    if layout == LAYOUT_UNDEFINED {
+        return (SYNC_NONE, ACCESS_NO_ACCESS, LAYOUT_UNDEFINED);
+    }
+    let sync = compute_sync(sync);
+    if sync == SYNC_NONE || access == ACCESS_NO_ACCESS {
+        return (sync, ACCESS_NO_ACCESS, layout);
+    }
+    let layout_mask = match layout {
+        LAYOUT_COMMON | LAYOUT_COMPUTE_COMMON => {
+            ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE | ACCESS_COPY_DEST | ACCESS_COPY_SOURCE
+        }
+        LAYOUT_GENERIC_READ | LAYOUT_COMPUTE_GENERIC_READ => ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE,
+        LAYOUT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS => ACCESS_UNORDERED_ACCESS,
+        LAYOUT_SHADER_RESOURCE | LAYOUT_COMPUTE_SHADER_RESOURCE => ACCESS_SHADER_RESOURCE,
+        LAYOUT_COPY_SOURCE | LAYOUT_COMPUTE_COPY_SOURCE => ACCESS_COPY_SOURCE,
+        LAYOUT_COPY_DEST | LAYOUT_COMPUTE_COPY_DEST => ACCESS_COPY_DEST,
+        _ => 0,
+    };
+    let is_common_layout = matches!(layout, LAYOUT_COMMON | LAYOUT_COMPUTE_COMMON);
+    if access == ACCESS_COMMON {
+        return if is_common_layout {
+            (sync, ACCESS_COMMON, layout)
+        } else {
+            (sync, layout_mask, layout)
+        };
+    }
+    let kept = access & layout_mask;
+    if kept != 0 {
+        (sync, kept, layout)
+    } else if is_common_layout {
+        (sync, ACCESS_COMMON, layout)
+    } else {
+        // Never emit ACCESS_COMMON (0) with a non-COMMON layout on COMPUTE (#206).
+        (SYNC_NONE, ACCESS_NO_ACCESS, layout)
+    }
+}
+
+fn sanitize_compute_global(b: &Global) -> Global {
+    let (sb, ab) = compute_global_side(b.sync[0], b.access[0]);
+    let (sa, aa) = compute_global_side(b.sync[1], b.access[1]);
+    let mut g = Global { sync: [sb, sa], access: [ab, aa] };
+    if sb != SYNC_NONE && sa != SYNC_NONE && !g.global_takes() {
+        g.access = [ACCESS_COMMON, ACCESS_COMMON];
+    }
+    g
+}
+
+fn sanitize_compute_texture(b: &Texture) -> Texture {
+    let (sb, ab, lb) = compute_texture_side(b.sync[0], b.access[0], b.layout[0]);
+    let (sa, aa, la) = compute_texture_side(b.sync[1], b.access[1], b.layout[1]);
+    Texture { sync: [sb, sa], access: [ab, aa], layout: [lb, la], ..*b }
+}
+
+/// Joins consecutive non-split texture transitions covering adjacent
+/// rectangular subresource ranges (never crossing commands, changing scopes,
+/// turning a flat index into a range, or combining overlapping subresources).
+fn adjacent_transition(a: &Texture, b: &Texture) -> Option<Texture> {
+    if a.resource != b.resource
+        || a.sync != b.sync
+        || a.layout != b.layout
+        || a.access != b.access
+        || a.flags != 0
+        || b.flags != 0
+        || a.sync.iter().any(|sync| sync & SYNC_SPLIT != 0)
+        || a.sub[4..] != b.sub[4..]
+        || a.sub[5] == 0
+    {
+        return None;
+    }
+    let mut joined = *a;
+    let mut extended = false;
+    for i in [0, 2] {
+        let (x, n, y, m) = (a.sub[i], a.sub[i + 1], b.sub[i], b.sub[i + 1]);
+        if n == 0 || m == 0 {
+            return None;
+        }
+        if (x, n) == (y, m) {
+            continue;
+        }
+        if extended || x.checked_add(n)? != y {
+            return None;
+        }
+        y.checked_add(m)?;
+        joined.sub[i + 1] = n.checked_add(m)?;
+        extended = true;
+    }
+    extended.then_some(joined)
+}
+
+fn transition_runs_with(textures: &[Texture], enabled: bool) -> std::borrow::Cow<'_, [Texture]> {
+    use std::borrow::Cow;
+    if textures.len() < 2 || !enabled {
+        return Cow::Borrowed(textures);
+    }
+    let Some(start) = textures.windows(2).position(|w| adjacent_transition(&w[0], &w[1]).is_some()) else {
+        return Cow::Borrowed(textures);
+    };
+    let mut runs = Vec::with_capacity(textures.len());
+    runs.extend_from_slice(&textures[..=start]);
+    for &t in &textures[start + 1..] {
+        let mut next = t;
+        while let Some(joined) = runs.last().and_then(|tail| adjacent_transition(tail, &next)) {
+            runs.pop();
+            next = joined;
+        }
+        runs.push(next);
+    }
+    Cow::Owned(runs)
+}
+
+fn transition_runs(textures: &[Texture]) -> std::borrow::Cow<'_, [Texture]> {
+    transition_runs_with(textures, transition_runs_enabled())
+}
+
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    let runs = transition_runs(textures);
+    let textures = runs.as_ref();
+    let on_compute = crate::queues::async_compute()
+        && unsafe { list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    if on_compute {
+        let g: Vec<Global> = globals.iter().map(sanitize_compute_global).collect();
+        let t: Vec<Texture> = textures.iter().map(sanitize_compute_texture).collect();
+        let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
+        let mut count = 0;
+        if !g.is_empty() {
+            groups[count] = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: g.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: g.as_ptr().cast() },
+            };
+            count += 1;
+        }
+        if !t.is_empty() {
+            groups[count] = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_TEXTURE,
+                NumBarriers: t.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: t.as_ptr().cast() },
+            };
+            count += 1;
+        }
+        // SAFETY: an open compute list; `g` and `t` outlive the call.
+        unsafe { list7.Barrier(&groups[..count]) };
+        return;
+    }
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
@@ -1345,6 +1783,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         static READ: std::cell::RefCell<Read> = Default::default();
     }
     READ.with_borrow_mut(|read| {
+        read.direct = !list.is_compute();
         self::read(count, groups, read);
         read.widen();
         read.host_access();
@@ -1367,8 +1806,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
-        for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
-            list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
+        for (texture, &(at, written, terminal)) in read.textures.iter().zip(&read.says) {
+            list.stated(&read.copies[at], texture, written, terminal);
         }
         for twin in &read.twin_holds {
             list.holds_twin(twin);
@@ -1383,7 +1822,11 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            record(&list.list7, &read.kept, &read.textures);
+            if read.zeroed.is_empty() && read.copied.is_empty() {
+                record(&list.list7, &read.kept, &read.textures);
+            } else {
+                zero_textures(list, read);
+            }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -1396,9 +1839,511 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.twins.clear();
         read.twin_barriers.clear();
         read.twin_holds.clear();
+        read.zeroed.clear();
+        read.copied.clear();
         read.last_tex = None;
         read.orders_indirect
     })
+}
+
+const SYNC_RENDER_TARGET: u32 = 0x40;
+const ACCESS_RENDER_TARGET: u32 = 0x8;
+
+/// What becomes of a texture in the alias pool's heap
+/// (`crate::poolheap::pooled`) at a title entry that takes it into use out
+/// of the undefined layout ([`taken`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Taken {
+    /// Given zeros, by a clear of it as a render target.
+    Cleared,
+    /// Given zeros, by a copy: one that shaders write and that is no render
+    /// target.
+    Copied,
+    // Left as it is, holding what shares its memory, and counted
+    // ([`note_taken`]).
+    /// Discarded into a layout only draws, clears, copies or resolves
+    /// write it in.
+    Written,
+    /// With no discard flag.
+    Kept,
+    /// Of several samples.
+    Samples,
+    /// A depth texture, a render target of a typeless format (no view of it
+    /// clears it, and D3D12 takes only a copy of a whole subresource as a
+    /// target's initialisation, not [`copy_zeros`]' parts), or one that
+    /// neither draws nor shaders write.
+    Other,
+}
+
+/// What becomes of a pooled texture of resource flags `made`, `format` and
+/// `samples` at a title entry of `layout` (before and after) and `flags`;
+/// `None` where the entry does not take it into use.
+fn taken(
+    layout: [u32; 2],
+    flags: u32,
+    made: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS,
+    format: u32,
+    samples: u32,
+) -> Option<Taken> {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    if layout[0] != LAYOUT_UNDEFINED || layout[1] == LAYOUT_UNDEFINED {
+        return None;
+    }
+    let unordered = matches!(layout[1], LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS);
+    let target = made.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    Some(if flags & 1 == 0 {
+        Taken::Kept
+    } else if written_layout(layout[1]) && !unordered {
+        Taken::Written
+    } else if samples > 1 {
+        Taken::Samples
+    } else if target && !typeless(format) {
+        Taken::Cleared
+    } else if !target && made.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
+        Taken::Copied
+    } else {
+        Taken::Other
+    })
+}
+
+/// Counts what became of pooled textures taken into use, and says the
+/// counts once, some way into play.
+fn note_taken(taken: Taken) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    /// A few hundred a frame: about half a minute.
+    const SAID_AT: u64 = 1 << 17;
+    static SEEN: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    static ALL: AtomicU64 = AtomicU64::new(0);
+    if ALL.load(Relaxed) >= SAID_AT {
+        return;
+    }
+    SEEN[taken as usize].fetch_add(1, Relaxed);
+    if ALL.fetch_add(1, Relaxed) + 1 == SAID_AT {
+        let n = |taken: Taken| SEEN[taken as usize].load(Relaxed);
+        tracing::info!(
+            "alias pool: of the first {SAID_AT} times the title took a texture that shares memory into use, {} were given \
+             zeros by a clear and {} by a copy; left holding what shares their memory: {} discarded to be drawn, cleared or \
+             copied into, {} with no discard, {} of several samples, {} depth textures, typeless targets and others (said once)",
+            n(Taken::Cleared),
+            n(Taken::Copied),
+            n(Taken::Written),
+            n(Taken::Kept),
+            n(Taken::Samples),
+            n(Taken::Other),
+        );
+    }
+}
+
+/// A typeless format (`DXGI_FORMAT_*_TYPELESS`), which a render target view
+/// cannot be made in.
+fn typeless(format: u32) -> bool {
+    matches!(format, 1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 44 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82 | 90 | 92 | 94 | 97)
+}
+
+/// The batches [`zero_textures`] records: the call's entries with each
+/// picked entry (one per resource and subresource range) sent to
+/// RENDER_TARGET in place, the clears' entries, and the transitions back.
+fn zeroed_batch(textures: &[Texture], zeroed: &[usize], scratch: &mut BatchScratch) {
+    scratch.split(textures.len(), zeroed.len());
+    for &i in zeroed {
+        let t = textures[i];
+        if scratch.cleared.iter().any(|&c| textures[c].resource == t.resource && textures[c].sub == t.sub) {
+            continue;
+        }
+        // Where the chain ends is where the restore lands.
+        let Some(last) = chain_end(textures, i) else { continue };
+        scratch.cleared.push(i);
+        let fin = textures[last];
+        scratch.then.push(Texture {
+            sync: [SYNC_RENDER_TARGET, fin.sync[1]],
+            access: [ACCESS_RENDER_TARGET, fin.access[1]],
+            layout: [LAYOUT_RENDER_TARGET, fin.layout[1]],
+            resource: t.resource,
+            sub: t.sub,
+            flags: 0,
+        });
+        for j in i + 1..=last {
+            if textures[j].resource == t.resource && textures[j].sub == t.sub {
+                scratch.dropped[j] = true;
+            }
+        }
+    }
+    for (idx, t) in textures.iter().enumerate() {
+        if scratch.dropped[idx] {
+            continue;
+        }
+        let mut e = *t;
+        if scratch.cleared.contains(&idx) {
+            e.layout[1] = LAYOUT_RENDER_TARGET;
+            e.access[1] = ACCESS_RENDER_TARGET;
+            e.sync[1] = SYNC_RENDER_TARGET;
+        }
+        scratch.first.push(e);
+    }
+}
+
+/// [`zeroed_batch`]'s working storage, kept per thread across calls.
+struct BatchScratch {
+    cleared: Vec<usize>,
+    dropped: Vec<bool>,
+    then: Vec<Texture>,
+    first: Vec<Texture>,
+}
+
+impl BatchScratch {
+    fn new() -> Self {
+        BatchScratch { cleared: Vec::new(), dropped: Vec::new(), then: Vec::new(), first: Vec::new() }
+    }
+
+    fn split(&mut self, textures: usize, zeroed: usize) {
+        self.cleared.clear();
+        self.dropped.clear();
+        self.dropped.resize(textures, false);
+        self.then.clear();
+        self.then.reserve(zeroed);
+        self.first.clear();
+        self.first.reserve(textures);
+    }
+}
+
+/// The last of the call's entries of picked entry `i`'s resource and range.
+fn chain_end(textures: &[Texture], i: usize) -> Option<usize> {
+    let t = textures[i];
+    let of = |e: &Texture| e.resource == t.resource;
+    if textures.iter().any(|e| of(e) && e.sub != t.sub && ranges_overlap(t.sub, e.sub)) {
+        return None;
+    }
+    let last = textures.iter().rposition(|e| of(e) && e.sub == t.sub)?;
+    (textures[last].layout[1] != LAYOUT_UNDEFINED).then_some(last)
+}
+
+/// The barriers around the copies of zeros into the entries `copied`,
+/// recorded behind the title's own batch.
+fn copied_batch(textures: &[Texture], copied: &[usize]) -> (Vec<Texture>, Vec<Texture>) {
+    let (mut there, mut back) = (Vec::<Texture>::new(), Vec::new());
+    for &i in copied {
+        let Some(last) = chain_end(textures, i) else { continue };
+        let t = textures[last];
+        if there.iter().any(|e| e.resource == t.resource && e.sub == t.sub) {
+            continue;
+        }
+        there.push(Texture {
+            sync: [SYNC_ALL, SYNC_COPY],
+            access: [t.access[1], ACCESS_COPY_DEST],
+            layout: [t.layout[1], LAYOUT_COPY_DEST],
+            flags: 0,
+            ..t
+        });
+        back.push(Texture {
+            sync: [SYNC_COPY, t.sync[1]],
+            access: [ACCESS_COPY_DEST, t.access[1]],
+            layout: [LAYOUT_COPY_DEST, t.layout[1]],
+            flags: 0,
+            ..t
+        });
+    }
+    (there, back)
+}
+
+/// A picked entry that waits for nothing waits for everything ahead of it.
+fn wait_for_the_memory(entry: &mut Texture) {
+    if entry.sync[0] == SYNC_NONE {
+        entry.sync[0] = SYNC_ALL;
+    }
+}
+
+/// Whether two entries' subresource ranges of one resource can name a
+/// subresource in common.
+fn ranges_overlap(a: [u32; 6], b: [u32; 6]) -> bool {
+    if a == b {
+        return true;
+    }
+    if a[0] == ALL_SUBRESOURCES || b[0] == ALL_SUBRESOURCES {
+        return true;
+    }
+    let a_single = a[1] == 0;
+    let b_single = b[1] == 0;
+    if a_single && b_single {
+        return a[0] == b[0];
+    }
+    if a_single || b_single {
+        return true;
+    }
+    a[0] < b[0].saturating_add(b[1])
+        && b[0] < a[0].saturating_add(a[1])
+        && a[2] < b[2].saturating_add(b[3].max(1))
+        && b[2] < a[2].saturating_add(a[3].max(1))
+}
+
+fn zero_textures(list: &HostList, read: &mut Read) {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    static SAID: AtomicBool = AtomicBool::new(false);
+    static SKIPPED: AtomicBool = AtomicBool::new(false);
+    for &i in read.zeroed.iter().chain(&read.copied) {
+        wait_for_the_memory(&mut read.textures[i]);
+    }
+    let needed = cleared_slots(&read.textures, &read.zeroed);
+    SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        let scratch = scratch.get_or_insert_with(BatchScratch::new);
+        let planned = zero_plan(&read.textures, &read.zeroed, needed, reserve_views, scratch);
+        if planned.is_none() && !SKIPPED.load(Relaxed) {
+            SKIPPED.store(true, Relaxed);
+            tracing::warn!("alias pool: render target clears skipped, the view heap could not be grown (said once)");
+        }
+        let first: &[Texture] = if planned.is_some() { &scratch.first } else { &read.textures };
+        record(&list.list7, &read.kept, first);
+        for &i in &scratch.cleared {
+            let t = &read.textures[i];
+            // SAFETY: the texture is borrowed from `read.copies`, live for the call.
+            let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
+            clear_range(&list.list7, texture, t.sub);
+        }
+        if !read.copied.is_empty()
+            && let Some(zeros) = zero_texels()
+        {
+            let (there, back) = copied_batch(&read.textures, &read.copied);
+            if !there.is_empty() {
+                record(&list.list7, &[], &there);
+                for t in &there {
+                    // SAFETY: as above.
+                    let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
+                    copy_zeros(&list.list7, texture, t.sub, zeros);
+                }
+                scratch.then.extend(back);
+            }
+        }
+        if !scratch.then.is_empty() {
+            record(&list.list7, &[], &scratch.then);
+        }
+        if !scratch.cleared.is_empty() && !SAID.load(Relaxed) {
+            SAID.store(true, Relaxed);
+            tracing::info!(
+                "alias pool: a render target the title takes into use for its shaders with discard is cleared to zero, as the \
+                 console's discard leaves it (said once)"
+            );
+        }
+    });
+}
+
+thread_local! {
+    static SCRATCH: std::cell::RefCell<Option<BatchScratch>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The bytes of [`zero_texels`].
+const ZERO_TEXELS: u64 = 8 << 20;
+
+/// [`ZERO_TEXELS`] bytes of zeros in the card's memory, the source of [`copy_zeros`].
+fn zero_texels() -> Option<&'static ID3D12Resource> {
+    static ZEROS: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+    ZEROS
+        .get_or_init(|| {
+            let zeros = crate::host::host()?.uav_buffer(crate::hostmem::Pool::Copies, ZERO_TEXELS)?;
+            crate::host::name(&zeros, || "zeros for the alias pool's textures".to_owned());
+            Some(zeros)
+        })
+        .as_ref()
+}
+
+fn zero_boxes(height: u32, depth: u32, pitch: u32) -> impl Iterator<Item = [u32; 4]> {
+    let slice = u64::from(height) * u64::from(pitch);
+    let (rows, slices) = if slice <= ZERO_TEXELS {
+        (height, ZERO_TEXELS / slice.max(1))
+    } else {
+        ((ZERO_TEXELS / u64::from(pitch)) as u32, 1)
+    };
+    (0..depth)
+        .step_by(slices as usize)
+        .flat_map(move |z| (0..height).step_by(rows as usize).map(move |y| [y, z, rows.min(height - y), depth.min(z + slices as u32) - z]))
+}
+
+fn copy_zeros(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub: [u32; 6], zeros: &ID3D12Resource) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let Some(host) = crate::host::host() else { return };
+    // SAFETY: a plain query on a live resource.
+    let desc = unsafe { texture.GetDesc() };
+    let mips = u32::from(desc.MipLevels).max(1);
+    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize).max(1) };
+    let (mip_range, slice_range) = clear_ranges(mips, slices, sub);
+    for index in slice_range.flat_map(|slice| mip_range.clone().map(move |mip| mip + slice * mips)) {
+        let mut whole = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        // SAFETY: a plain query of the device for one subresource.
+        unsafe { host.device.GetCopyableFootprints(&desc, index, 1, 0, Some(&mut whole), None, None, None) };
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: a borrowed pointer the location never releases.
+            pResource: unsafe { std::mem::transmute_copy(texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index },
+        };
+        for [y, z, height, depth] in zero_boxes(whole.Footprint.Height, whole.Footprint.Depth, whole.Footprint.RowPitch) {
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: as above.
+                pResource: unsafe { std::mem::transmute_copy(zeros) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Height: height, Depth: depth, ..whole.Footprint },
+                    },
+                },
+            };
+            // SAFETY: an open list, a live texture the list holds
+            // (`HostList::stated`) and a buffer that is never let go.
+            unsafe { list.CopyTextureRegion(&to, 0, y, z, &from, None) };
+        }
+    }
+}
+
+fn zero_plan(
+    textures: &[Texture],
+    zeroed: &[usize],
+    needed: usize,
+    reserve: impl FnOnce(usize) -> Result<(), ()>,
+    scratch: &mut BatchScratch,
+) -> Option<()> {
+    if needed > 0 && reserve(needed).is_err() {
+        scratch.cleared.clear();
+        scratch.then.clear();
+        scratch.first.clear();
+        return None;
+    }
+    zeroed_batch(textures, zeroed, scratch);
+    Some(())
+}
+
+fn cleared_slots(textures: &[Texture], zeroed: &[usize]) -> usize {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let mut needed = 0usize;
+    for &i in zeroed {
+        // SAFETY: the texture is borrowed from `read.copies`, live for the call.
+        let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&textures[i].resource) }) else { continue };
+        // SAFETY: a plain query on a live resource.
+        let desc = unsafe { texture.GetDesc() };
+        let mips = u32::from(desc.MipLevels).max(1);
+        let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+            1
+        } else {
+            u32::from(desc.DepthOrArraySize).max(1)
+        };
+        let (mip_range, slice_range) = clear_ranges(mips, slices, textures[i].sub);
+        needed = needed.max(mip_range.len() * slice_range.len());
+    }
+    needed
+}
+
+fn reserve_views(capacity: usize) -> Result<(), ()> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let Some(host) = crate::host::host() else { return Err(()) };
+    RTV_VIEWS.with(|views| {
+        let mut views = views.borrow_mut();
+        if views.as_ref().is_none_or(|(_, held)| *held < capacity as u32) {
+            // SAFETY: a plain creation on our device.
+            let made = unsafe {
+                host.device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: capacity.max(16) as u32,
+                    ..Default::default()
+                })
+            };
+            let Ok(made) = made else { return Err(()) };
+            *views = Some((made, capacity.max(16) as u32));
+        }
+        Ok(())
+    })
+}
+
+thread_local! {
+    static RTV_VIEWS: std::cell::RefCell<Option<(ID3D12DescriptorHeap, u32)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RtvKind {
+    Texture1D,
+    Texture1DArray,
+    Texture2D,
+    Texture2DArray,
+    Texture3D,
+}
+
+fn rtv_kind(dimension: D3D12_RESOURCE_DIMENSION, array: bool) -> Option<RtvKind> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    match dimension {
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D => Some(if array { RtvKind::Texture1DArray } else { RtvKind::Texture1D }),
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D => Some(if array { RtvKind::Texture2DArray } else { RtvKind::Texture2D }),
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => Some(RtvKind::Texture3D),
+        _ => None,
+    }
+}
+
+fn clear_range(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub: [u32; 6]) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    // SAFETY: a plain query on a live resource.
+    let desc = unsafe { texture.GetDesc() };
+    let mips = u32::from(desc.MipLevels).max(1);
+    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize).max(1) };
+    let (mip_range, slice_range) = clear_ranges(mips, slices, sub);
+    let count = mip_range.len() as u32 * slice_range.len() as u32;
+    if count == 0 {
+        return;
+    }
+    let Some(host) = crate::host::host() else { return };
+    RTV_VIEWS.with(|views| {
+        let held = views.borrow();
+        let Some((heap, _)) = held.as_ref() else { return };
+        // SAFETY: plain queries of a live heap and device.
+        let (start, step) = unsafe {
+            (heap.GetCPUDescriptorHandleForHeapStart(), host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV))
+        };
+        let mut slot = 0usize;
+        for mip in mip_range {
+            for slice in slice_range.clone() {
+                let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + slot * step as usize };
+                slot += 1;
+                let mut view = D3D12_RENDER_TARGET_VIEW_DESC { Format: desc.Format, ..Default::default() };
+                match rtv_kind(desc.Dimension, desc.DepthOrArraySize > 1) {
+                    Some(RtvKind::Texture3D) => {
+                        view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
+                        view.Anonymous.Texture3D = D3D12_TEX3D_RTV { MipSlice: mip, FirstWSlice: 0, WSize: u32::MAX };
+                    }
+                    Some(RtvKind::Texture2DArray) => {
+                        view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+                        view.Anonymous.Texture2DArray =
+                            D3D12_TEX2D_ARRAY_RTV { MipSlice: mip, FirstArraySlice: slice, ArraySize: 1, PlaneSlice: 0 };
+                    }
+                    Some(RtvKind::Texture2D) => {
+                        view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+                        view.Anonymous.Texture2D = D3D12_TEX2D_RTV { MipSlice: mip, PlaneSlice: 0 };
+                    }
+                    Some(RtvKind::Texture1DArray) => {
+                        view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1DARRAY;
+                        view.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_RTV { MipSlice: mip, FirstArraySlice: slice, ArraySize: 1 };
+                    }
+                    Some(RtvKind::Texture1D) => {
+                        view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1D;
+                        view.Anonymous.Texture1D = D3D12_TEX1D_RTV { MipSlice: mip };
+                    }
+                    None => return,
+                }
+                // SAFETY: a slot of our heap no other clear of this call
+                // uses, a live resource and a view of a subresource it has.
+                unsafe {
+                    host.device.CreateRenderTargetView(texture, Some(&view), handle);
+                    list.ClearRenderTargetView(handle, &[0.0; 4], None);
+                }
+            }
+        }
+    });
+}
+
+fn clear_ranges(mips: u32, slices: u32, sub: [u32; 6]) -> (std::ops::Range<u32>, std::ops::Range<u32>) {
+    if sub[0] == ALL_SUBRESOURCES {
+        (0..mips, 0..slices)
+    } else if sub[1] == 0 {
+        let (mip, slice) = (sub[0] % mips, (sub[0] / mips) % slices);
+        (mip..mip + 1, slice..slice + 1)
+    } else {
+        (sub[0]..sub[0].saturating_add(sub[1]).min(mips), sub[2]..sub[2].saturating_add(sub[3].max(1)).min(slices))
+    }
 }
 
 /// A legacy transition of the title's (`ResourceBarrier`) of title texture
@@ -1944,6 +2889,9 @@ pub(crate) mod stats {
 }
 
 #[cfg(test)]
+mod scope_hardware_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2407,5 +3355,602 @@ mod dedup_tests {
         read.host_access();
         read.dedup_kept();
         assert_eq!(read.kept, vec![pre_widened]);
+    }
+
+    #[test]
+    fn defined_terminal_after_side_still_cuts_the_next_list() {
+        let cases = [
+            (LAYOUT_DEPTH_STENCIL_WRITE, false, LAYOUT_DEPTH_STENCIL_WRITE),
+            (LAYOUT_DEPTH_STENCIL_READ, false, LAYOUT_DEPTH_STENCIL_READ),
+            (LAYOUT_COMMON, false, LAYOUT_COMMON),
+            (LAYOUT_SHADER_RESOURCE, false, LAYOUT_SHADER_RESOURCE),
+            (LAYOUT_UNORDERED_ACCESS, true, LAYOUT_COMMON),
+            (LAYOUT_RENDER_TARGET, false, LAYOUT_RENDER_TARGET),
+        ];
+        for (layout, depth_unordered, expected_layout) in cases {
+            let (native, terminal) = after_side(layout, ACCESS_NO_ACCESS, SYNC_NONE, depth_unordered);
+            assert_eq!(native, (expected_layout, ACCESS_COMMON, SYNC_ALL));
+            let mut scope = std::collections::HashMap::new();
+            assert!(!scope_cut(&mut scope, [(1, false, terminal)]));
+            assert!(!scope_cut(&mut scope, [(2, false, false)]));
+            assert!(scope_cut(&mut scope, [(1, false, false)]), "in-list work must not erase the title's scope end");
+        }
+    }
+
+    #[test]
+    fn undefined_discard_and_nonterminal_after_sides_stay_intact() {
+        assert_eq!(
+            after_side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false),
+            ((LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE), true),
+        );
+        assert_eq!(
+            after_side(LAYOUT_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE, SYNC_DEPTH_STENCIL, false),
+            ((LAYOUT_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE, SYNC_DEPTH_STENCIL), false),
+        );
+        // A malformed NONE with a real access was already normalized by `side`.
+        assert_eq!(
+            after_side(LAYOUT_COMMON, ACCESS_UNORDERED_ACCESS, SYNC_NONE, false),
+            ((LAYOUT_COMMON, ACCESS_UNORDERED_ACCESS, SYNC_ALL), false),
+        );
+    }
+
+    #[test]
+    fn scope_ends_between_a_discard_and_the_next_use_of_the_texture() {
+        use std::collections::HashMap;
+        let mut scope = HashMap::new();
+        // A list that takes texture 1 out of UNDEFINED and leaves it
+        // UNDEFINED again (before and after SyncNONE) opens the scope.
+        assert!(!scope_cut(&mut scope, [(1, true, true)]));
+        // Another texture shares the scope.
+        assert!(!scope_cut(&mut scope, [(2, false, false)]));
+        // Texture 1 again: left with SyncAfter NONE, so a new scope.
+        assert!(scope_cut(&mut scope, [(1, true, true)]));
+        // The new scope holds only that list's textures.
+        assert_eq!(scope.len(), 1);
+        assert!(!scope_cut(&mut scope, [(3, true, false)]));
+    }
+
+    #[test]
+    fn scope_ends_before_sync_before_none_on_a_named_texture() {
+        use std::collections::HashMap;
+        let mut scope = HashMap::new();
+        assert!(!scope_cut(&mut scope, [(1, false, false)]));
+        // A barrier from UNDEFINED (SyncBefore NONE) on a texture the scope
+        // already named.
+        assert!(scope_cut(&mut scope, [(1, true, false)]));
+        // Plain uses of a named texture never end the scope.
+        assert!(!scope_cut(&mut scope, [(1, false, false)]));
+        assert!(!scope_cut(&mut scope, [(1, false, false), (2, false, false)]));
+        // But a use after a SyncAfter NONE does.
+        assert!(!scope_cut(&mut scope, [(2, false, true)]));
+        assert!(scope_cut(&mut scope, [(2, false, false)]));
+    }
+
+    #[test]
+    fn each_subresource_of_a_range_is_cleared_once() {
+        let pairs = |(m, s): (std::ops::Range<u32>, std::ops::Range<u32>)| {
+            m.flat_map(move |mip| s.clone().map(move |slice| (mip, slice))).collect::<Vec<_>>()
+        };
+        let all = pairs(clear_ranges(4, 3, [ALL_SUBRESOURCES, 0, 0, 0, 0, 0]));
+        assert_eq!(all.len(), 12);
+        let mut unique = all.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), 12, "a subresource cleared twice: {all:?}");
+        assert_eq!(pairs(clear_ranges(4, 3, [5, 0, 0, 0, 0, 0])), [(1, 1)]);
+        assert_eq!(pairs(clear_ranges(4, 3, [1, 2, 0, 3, 0, 0])), [(1, 0), (1, 1), (1, 2), (2, 0), (2, 1), (2, 2)]);
+        assert_eq!(pairs(clear_ranges(4, 3, [3, 5, 2, 9, 0, 0])), [(3, 2)]);
+    }
+
+    #[test]
+    fn a_range_of_all_that_remains_is_cut_to_the_texture() {
+        assert_eq!(clear_ranges(4, 3, [1, u32::MAX, 2, u32::MAX, 0, 1]), (1..4, 2..3));
+    }
+
+    #[test]
+    fn a_pooled_texture_discarded_for_shaders_is_given_zeros() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL as DEPTH, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET as TARGET,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS as UNORDERED, D3D12_RESOURCE_FLAG_NONE as NONE,
+        };
+        const R11G11B10: u32 = 26;
+        const RGBA8_TYPELESS: u32 = 27;
+        let u = LAYOUT_UNDEFINED;
+        for to in [
+            LAYOUT_UNORDERED_ACCESS,
+            LAYOUT_DIRECT_UNORDERED_ACCESS,
+            LAYOUT_SHADER_RESOURCE,
+            LAYOUT_COPY_SOURCE,
+            LAYOUT_DIRECT_GENERIC_READ,
+        ] {
+            let taken = |flags, made, format, samples| taken([u, to], flags, made, format, samples);
+            assert_eq!(taken(1, TARGET | UNORDERED, R11G11B10, 1), Some(Taken::Cleared), "layout {to}");
+            assert_eq!(taken(1, UNORDERED, R11G11B10, 1), Some(Taken::Copied), "layout {to}");
+            assert_eq!(taken(1, UNORDERED, RGBA8_TYPELESS, 1), Some(Taken::Copied), "layout {to}");
+            assert_eq!(taken(1, TARGET | UNORDERED, RGBA8_TYPELESS, 1), Some(Taken::Other), "layout {to}");
+            assert_eq!(taken(0, TARGET | UNORDERED, R11G11B10, 1), Some(Taken::Kept), "layout {to}");
+            assert_eq!(taken(1, TARGET, R11G11B10, 4), Some(Taken::Samples), "layout {to}");
+            assert_eq!(taken(1, DEPTH, 40, 1), Some(Taken::Other), "layout {to}");
+            assert_eq!(taken(1, NONE, R11G11B10, 1), Some(Taken::Other), "layout {to}");
+        }
+        for to in [LAYOUT_RENDER_TARGET, LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_COPY_DEST, LAYOUT_RESOLVE_DEST] {
+            assert_eq!(taken([u, to], 1, TARGET | UNORDERED, R11G11B10, 1), Some(Taken::Written), "layout {to}");
+        }
+        assert_eq!(taken([LAYOUT_RENDER_TARGET, LAYOUT_UNORDERED_ACCESS], 1, TARGET, R11G11B10, 1), None);
+        assert_eq!(taken([LAYOUT_SHADER_RESOURCE, u], 1, TARGET, R11G11B10, 1), None);
+        assert_eq!((SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET), (0x40, 0x8));
+    }
+
+    fn tex(resource: usize, sub: u32, from: u32, to: u32, flags: u32) -> Texture {
+        Texture {
+            sync: [from, to],
+            access: [from, to],
+            layout: [from, to],
+            resource: resource as *mut core::ffi::c_void,
+            sub: [sub, 0, 0, 0, 0, 0],
+            flags,
+        }
+    }
+
+    fn ranged(resource: usize, sub: [u32; 6], from: u32, to: u32, flags: u32) -> Texture {
+        Texture {
+            sync: [from, to],
+            access: [from, to],
+            layout: [from, to],
+            resource: resource as *mut core::ffi::c_void,
+            sub,
+            flags,
+        }
+    }
+
+    fn batch(textures: &[Texture], zeroed: &[usize]) -> (Vec<Texture>, Vec<Texture>, Vec<usize>) {
+        let mut scratch = BatchScratch::new();
+        zeroed_batch(textures, zeroed, &mut scratch);
+        (scratch.first.clone(), scratch.then.clone(), scratch.cleared.clone())
+    }
+
+    #[test]
+    fn a_resource_named_twice_is_cleared_once_and_restored_to_its_final_layout() {
+        let textures = [
+            tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+            tex(0x1000, 0, LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE, 0),
+            tex(0x2000, 0, LAYOUT_UNDEFINED, 4, 0),
+            tex(0x1000, 0, LAYOUT_COPY_SOURCE, LAYOUT_GENERIC_READ, 0),
+            tex(0x1000, 1, LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE, 0),
+        ];
+        let (first, then, cleared) = batch(&textures, &[0]);
+        assert_eq!(cleared, [0], "one clear, at the picked entry");
+        assert_eq!(first.len(), 3, "both later same-range entries dropped, the rest kept");
+        assert_eq!(first[0].layout, [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET]);
+        assert_eq!(first[0].access[1], ACCESS_RENDER_TARGET);
+        assert_eq!(first[0].sync[1], SYNC_RENDER_TARGET);
+        assert_eq!(first[1].resource as usize, 0x2000, "the unrelated entry passes through");
+        assert_eq!(first[1].layout, textures[2].layout);
+        assert_eq!(first[2].sub, textures[4].sub, "another subresource range is not collapsed");
+        assert_eq!(first[2].layout, textures[4].layout);
+        assert_eq!(then.len(), 1);
+        assert_eq!(then[0].layout, [LAYOUT_RENDER_TARGET, LAYOUT_GENERIC_READ], "restored to the final layout");
+        assert_eq!(then[0].sync[1], textures[3].sync[1]);
+        assert_eq!(then[0].access[1], textures[3].access[1]);
+    }
+
+    #[test]
+    fn a_resource_named_once_keeps_its_whole_batch() {
+        let textures = [
+            tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+            tex(0x2000, 0, LAYOUT_UNDEFINED, LAYOUT_COPY_SOURCE, 0),
+        ];
+        let (first, then, cleared) = batch(&textures, &[0]);
+        assert_eq!(cleared, [0]);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].layout, [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET]);
+        assert_eq!(first[1].layout, textures[1].layout);
+        assert_eq!(then.len(), 1);
+        assert_eq!(then[0].layout, [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE]);
+    }
+
+    #[test]
+    fn ranges_overlap_is_whole_and_index_and_span() {
+        let whole = WHOLE;
+        let s0 = [0, 0, 0, 0, 0, 0];
+        let s1 = [1, 0, 0, 0, 0, 0];
+        let r12 = [1, 2, 0, 2, 0, 1];
+        assert!(ranges_overlap(whole, s1));
+        assert!(ranges_overlap(s1, whole));
+        assert!(!ranges_overlap(s0, s1));
+        assert!(ranges_overlap([0, 0, 0, 1, 0, 1], s0));
+        assert!(!ranges_overlap(s0, [1, 0, 0, 1, 0, 1]));
+        assert!(ranges_overlap(s1, s1));
+        assert!(ranges_overlap(s1, r12));
+        assert!(ranges_overlap(r12, [2, 2, 1, 2, 0, 1]));
+        assert!(!ranges_overlap(r12, [3, 1, 2, 1, 0, 1]));
+        assert!(ranges_overlap(r12, r12));
+    }
+
+    #[test]
+    fn an_overlapping_later_range_leaves_the_batch_as_the_title_stated() {
+        let textures = [
+            ranged(0x1000, WHOLE, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+            tex(0x1000, 0, LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE, 0),
+            tex(0x2000, 0, LAYOUT_UNDEFINED, LAYOUT_COPY_SOURCE, 0),
+        ];
+        let (first, then, cleared) = batch(&textures, &[0]);
+        assert!(cleared.is_empty());
+        assert!(then.is_empty());
+        assert_eq!(first.len(), 3);
+        for (kept, stated) in first.iter().zip(&textures) {
+            assert_eq!(kept.layout, stated.layout);
+            assert_eq!(kept.access, stated.access);
+            assert_eq!(kept.sync, stated.sync);
+            assert_eq!(kept.resource, stated.resource);
+            assert_eq!(kept.sub, stated.sub);
+        }
+    }
+
+    #[test]
+    fn crossing_ranges_leave_the_batch_and_disjoint_ones_collapse() {
+        let crossing = [2, 2, 1, 2, 0, 1];
+        let apart = [3, 1, 2, 1, 0, 1];
+        let picked = [1, 2, 0, 2, 0, 1];
+        let textures = [
+            ranged(0x1000, picked, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+            ranged(0x1000, crossing, LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE, 0),
+        ];
+        let (first, then, cleared) = batch(&textures, &[0]);
+        assert!(cleared.is_empty());
+        assert!(then.is_empty());
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].layout, textures[0].layout);
+        assert_eq!(first[1].layout, textures[1].layout);
+        let textures = [
+            ranged(0x1000, picked, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+            ranged(0x1000, apart, LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE, 0),
+            ranged(0x1000, picked, LAYOUT_COPY_SOURCE, LAYOUT_GENERIC_READ, 0),
+        ];
+        let (first, then, cleared) = batch(&textures, &[0]);
+        assert_eq!(cleared, vec![0]);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].layout, [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET]);
+        assert_eq!(first[1].sub, apart);
+        assert_eq!(then.len(), 1);
+        assert_eq!(then[0].layout, [LAYOUT_RENDER_TARGET, LAYOUT_GENERIC_READ]);
+    }
+
+    #[test]
+    fn a_single_subresource_against_a_later_range_is_taken_to_meet_it() {
+        let textures = [
+            tex(0x1000, 5, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+            ranged(0x1000, [1, 2, 0, 2, 0, 1], LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE, 0),
+        ];
+        let (first, then, cleared) = batch(&textures, &[0]);
+        assert!(cleared.is_empty());
+        assert!(then.is_empty());
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].layout, textures[0].layout);
+        assert_eq!(first[1].layout, textures[1].layout);
+    }
+
+    #[test]
+    fn two_singles_of_one_index_leave_the_batch_as_the_title_stated() {
+        let textures = [
+            tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+            ranged(0x1000, [0, 0, 0, 1, 0, 1], LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE, 0),
+        ];
+        let (first, then, cleared) = batch(&textures, &[0]);
+        assert!(cleared.is_empty());
+        assert!(then.is_empty());
+        assert_eq!(first.len(), 2);
+        for (kept, stated) in first.iter().zip(&textures) {
+            assert_eq!(kept.layout, stated.layout);
+            assert_eq!(kept.access, stated.access);
+            assert_eq!(kept.sync, stated.sync);
+            assert_eq!(kept.resource, stated.resource);
+            assert_eq!(kept.sub, stated.sub);
+        }
+    }
+
+    #[test]
+    fn singles_of_distinct_indices_still_collapse() {
+        let textures = [
+            tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+            ranged(0x1000, [1, 0, 0, 1, 0, 1], LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE, 0),
+        ];
+        let (first, then, cleared) = batch(&textures, &[0]);
+        assert_eq!(cleared, [0]);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].layout, [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET]);
+        assert_eq!(first[1].layout, textures[1].layout);
+        assert_eq!(then.len(), 1);
+        assert_eq!(then[0].layout, [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE]);
+    }
+
+    #[test]
+    fn both_overlapping_entries_in_the_set_leave_the_batch_as_the_title_stated() {
+        let textures = [
+            ranged(0x1000, WHOLE, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+            tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+        ];
+        let (first, then, cleared) = batch(&textures, &[0, 1]);
+        assert!(cleared.is_empty());
+        assert!(then.is_empty());
+        assert_eq!(first.len(), 2);
+        for (kept, stated) in first.iter().zip(&textures) {
+            assert_eq!(kept.layout, stated.layout);
+            assert_eq!(kept.access, stated.access);
+            assert_eq!(kept.sync, stated.sync);
+            assert_eq!(kept.resource, stated.resource);
+            assert_eq!(kept.sub, stated.sub);
+        }
+    }
+
+    #[test]
+    fn an_overlapping_earlier_range_leaves_the_batch_as_the_title_stated() {
+        let textures = [
+            ranged(0x1000, WHOLE, LAYOUT_UNDEFINED, LAYOUT_COPY_SOURCE, 0),
+            tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+        ];
+        let (first, then, cleared) = batch(&textures, &[1]);
+        assert!(cleared.is_empty());
+        assert!(then.is_empty());
+        assert_eq!(first.len(), 2);
+        for (kept, stated) in first.iter().zip(&textures) {
+            assert_eq!(kept.layout, stated.layout);
+            assert_eq!(kept.access, stated.access);
+            assert_eq!(kept.sync, stated.sync);
+            assert_eq!(kept.resource, stated.resource);
+            assert_eq!(kept.sub, stated.sub);
+        }
+    }
+
+    #[test]
+    fn a_failed_view_reserve_leaves_the_batch_as_the_title_stated() {
+        let textures = [
+            tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+            tex(0x2000, 0, LAYOUT_UNDEFINED, LAYOUT_COPY_SOURCE, 0),
+        ];
+        let mut scratch = BatchScratch::new();
+        assert!(zero_plan(&textures, &[0], 16, |_| Err(()), &mut scratch).is_none());
+        assert!(zero_plan(&textures, &[0], 16, |_| Ok(()), &mut scratch).is_some());
+        assert_eq!(scratch.cleared, vec![0]);
+        assert_eq!(scratch.then.len(), 1);
+        assert_eq!(scratch.first[0].layout, [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET]);
+        let calls = std::cell::Cell::new(0);
+        zero_plan(&textures, &[0], 0, |_| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        }, &mut scratch)
+        .unwrap();
+        assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
+    fn a_failed_plan_after_a_planned_one_carries_no_stale_state() {
+        let planned = [tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1)];
+        let failed = [tex(0x2000, 0, LAYOUT_UNDEFINED, LAYOUT_COPY_SOURCE, 0)];
+        let mut scratch = BatchScratch::new();
+        assert!(zero_plan(&planned, &[0], 0, |_| Ok(()), &mut scratch).is_some());
+        assert_eq!(scratch.cleared, vec![0]);
+        assert!(zero_plan(&failed, &[0], 16, |_| Err(()), &mut scratch).is_none());
+        assert!(scratch.cleared.is_empty());
+        assert!(scratch.then.is_empty());
+        assert!(scratch.first.is_empty());
+    }
+
+    #[test]
+    fn a_texture_the_call_lets_go_again_is_given_no_zeros() {
+        let textures = [
+            tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+            tex(0x1000, 0, LAYOUT_SHADER_RESOURCE, LAYOUT_UNDEFINED, 0),
+            tex(0x2000, 0, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, 1),
+        ];
+        let (first, then, cleared) = batch(&textures, &[0, 2]);
+        assert_eq!(cleared, [2]);
+        assert_eq!(first.iter().map(|t| t.layout).collect::<Vec<_>>(), [
+            [LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE],
+            [LAYOUT_SHADER_RESOURCE, LAYOUT_UNDEFINED],
+            [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET],
+        ]);
+        assert_eq!(then.iter().map(|t| t.resource as usize).collect::<Vec<_>>(), [0x2000]);
+        let (there, back) = copied_batch(&textures, &[0, 2]);
+        assert_eq!(there.iter().map(|t| t.resource as usize).collect::<Vec<_>>(), [0x2000]);
+        assert_eq!(back.len(), 1);
+    }
+
+    #[test]
+    fn zeros_are_copied_in_behind_the_titles_batch() {
+        let textures = [
+            tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, 1),
+            tex(0x1000, 0, LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ, 0),
+            tex(0x2000, 0, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, 1),
+            ranged(0x2000, WHOLE, LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ, 0),
+            tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_GENERIC_READ, 1),
+        ];
+        let (there, back) = copied_batch(&textures, &[0, 2, 4]);
+        assert_eq!((there.len(), back.len()), (1, 1));
+        let (there, back) = (there[0], back[0]);
+        assert_eq!((there.resource as usize, back.resource as usize), (0x1000, 0x1000));
+        assert_eq!((there.layout, back.layout), ([LAYOUT_GENERIC_READ, LAYOUT_COPY_DEST], [LAYOUT_COPY_DEST, LAYOUT_GENERIC_READ]));
+        assert_eq!((there.sync, back.sync), ([SYNC_ALL, SYNC_COPY], [SYNC_COPY, textures[4].sync[1]]));
+        assert_eq!((there.access[1], back.access), (ACCESS_COPY_DEST, [ACCESS_COPY_DEST, textures[4].access[1]]));
+        assert_eq!((there.flags, back.flags), (0, 0));
+    }
+
+    #[test]
+    fn zeros_wait_for_what_used_the_memory_before() {
+        let mut entry = tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, 1);
+        for (stated, waits) in [(SYNC_NONE, SYNC_ALL), (SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING)] {
+            entry.sync = [stated, SYNC_COMPUTE_SHADING];
+            entry.access[0] = ACCESS_NO_ACCESS;
+            wait_for_the_memory(&mut entry);
+            assert_eq!((entry.sync, entry.access[0]), ([waits, SYNC_COMPUTE_SHADING], ACCESS_NO_ACCESS));
+        }
+    }
+
+    #[test]
+    fn boxes_of_zeros_cover_a_subresource_once() {
+        for (height, depth, pitch) in [(2160, 1, 30720), (90, 128, 1280), (1025, 1, 8192), (1100, 3, 8192), (1, 1, 256)] {
+            let mut seen = vec![0u8; (height * depth) as usize];
+            for [y, z, rows, slices] in zero_boxes(height, depth, pitch) {
+                assert!(u64::from(rows) * u64::from(slices) * u64::from(pitch) <= ZERO_TEXELS);
+                for z in z..z + slices {
+                    for y in y..y + rows {
+                        seen[(z * height + y) as usize] += 1;
+                    }
+                }
+            }
+            assert!(seen.iter().all(|&n| n == 1), "{height} rows, {depth} slices of {pitch} bytes a row");
+        }
+        assert_eq!(zero_boxes(2160, 1, 30720).count(), 8);
+        assert_eq!(zero_boxes(90, 128, 1280).count(), 2);
+    }
+
+    #[test]
+    fn every_texture_dimension_has_a_render_target_view_kind() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        assert_eq!(rtv_kind(D3D12_RESOURCE_DIMENSION_TEXTURE1D, false), Some(RtvKind::Texture1D));
+        assert_eq!(rtv_kind(D3D12_RESOURCE_DIMENSION_TEXTURE1D, true), Some(RtvKind::Texture1DArray));
+        assert_eq!(rtv_kind(D3D12_RESOURCE_DIMENSION_TEXTURE2D, false), Some(RtvKind::Texture2D));
+        assert_eq!(rtv_kind(D3D12_RESOURCE_DIMENSION_TEXTURE2D, true), Some(RtvKind::Texture2DArray));
+        assert_eq!(rtv_kind(D3D12_RESOURCE_DIMENSION_TEXTURE3D, true), Some(RtvKind::Texture3D));
+        assert_eq!(rtv_kind(D3D12_RESOURCE_DIMENSION_BUFFER, false), None);
+    }
+
+    #[test]
+    fn dedup_globals_merges_same_sync_and_prunes_subsumed_safely() {
+        let g1 = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let g2 = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE],
+        };
+        let g3 = Global {
+            sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let no_acc = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_NO_ACCESS, ACCESS_COPY_DEST],
+        };
+        let split_a = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_SPLIT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+
+        let mut mergeable = vec![g1, g2];
+        dedup_globals_with(&mut mergeable, true);
+        assert_eq!(
+            mergeable,
+            vec![Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE],
+            }]
+        );
+
+        let mut subsumed = vec![g1, g3];
+        dedup_globals_with(&mut subsumed, true);
+        assert_eq!(subsumed, vec![g3]);
+
+        // NO_ACCESS and split halves are never merged or dropped.
+        let mut preserved = vec![g1, no_acc, split_a];
+        dedup_globals_with(&mut preserved, true);
+        assert_eq!(preserved, vec![g1, no_acc, split_a]);
+
+        // Kill-switch leaves mergeable pair intact (exact dedup only).
+        let mut off = vec![g1, g2, g1];
+        dedup_globals_with(&mut off, false);
+        assert_eq!(off, vec![g1, g2]);
+        assert!(barrier_merge_setting(None));
+        assert!(!barrier_merge_setting(Some("0")));
+        assert!(!barrier_merge_setting(Some("off")));
+    }
+
+    #[test]
+    fn compute_barrier_sanitization_avoids_invalid_combinations() {
+        // Graphics-only access (RENDER_TARGET=0x8) must not turn into ACCESS_COMMON.
+        let g = sanitize_compute_global(&Global {
+            sync: [SYNC_RENDER_TARGET, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+        });
+        assert_eq!(g.sync, [SYNC_NONE, SYNC_COMPUTE_SHADING]);
+        assert_eq!(g.access, [ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE]);
+
+        // RTAS accesses on COMPUTE are preserved.
+        let rtas = sanitize_compute_global(&Global {
+            sync: [SYNC_BUILD_RTAS, SYNC_RAYTRACING],
+            access: [ACCESS_RTAS_WRITE, ACCESS_RTAS_READ],
+        });
+        assert_eq!(rtas.sync, [SYNC_BUILD_RTAS, SYNC_RAYTRACING]);
+        assert_eq!(rtas.access, [ACCESS_RTAS_WRITE, ACCESS_RTAS_READ]);
+
+        // Graphics-only access on non-COMMON layout must not emit ACCESS_COMMON(0).
+        let t = sanitize_compute_texture(&Texture {
+            sync: [SYNC_DEPTH_STENCIL, SYNC_COMPUTE_SHADING],
+            access: [0x40, ACCESS_UNORDERED_ACCESS],
+            layout: [LAYOUT_GENERIC_READ, LAYOUT_UNORDERED_ACCESS],
+            resource: std::ptr::null_mut(),
+            sub: WHOLE,
+            flags: 0,
+        });
+        assert_eq!(t.sync, [SYNC_NONE, SYNC_COMPUTE_SHADING]);
+        assert_eq!(t.access, [ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS]);
+        assert_eq!(t.layout, [LAYOUT_GENERIC_READ, LAYOUT_UNORDERED_ACCESS]);
+
+        // LAYOUT_UNDEFINED forces SYNC_NONE + ACCESS_NO_ACCESS.
+        let u = sanitize_compute_texture(&Texture {
+            sync: [SYNC_ALL, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_COMMON, ACCESS_UNORDERED_ACCESS],
+            layout: [LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS],
+            resource: std::ptr::null_mut(),
+            sub: WHOLE,
+            flags: 0,
+        });
+        assert_eq!(u.sync, [SYNC_NONE, SYNC_COMPUTE_SHADING]);
+        assert_eq!(u.access, [ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS]);
+
+        // DIRECT_QUEUE_GENERIC_READ (19) maps to COMPUTE_QUEUE_GENERIC_READ (25)
+        // and strips graphics-only access bits while keeping SHADER_RESOURCE.
+        let d = sanitize_compute_texture(&Texture {
+            sync: [SYNC_PIXEL_SHADING, SYNC_COPY],
+            access: [0x40 | ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST],
+            layout: [LAYOUT_DIRECT_GENERIC_READ, LAYOUT_COPY_DEST],
+            resource: std::ptr::null_mut(),
+            sub: WHOLE,
+            flags: 0,
+        });
+        assert_eq!(d.sync, [SYNC_COMPUTE_SHADING, SYNC_COPY]);
+        assert_eq!(d.access, [ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST]);
+        assert_eq!(d.layout, [LAYOUT_COMPUTE_GENERIC_READ, LAYOUT_COPY_DEST]);
+    }
+
+    #[test]
+    fn transition_runs_coalesces_adjacent_rectangular_subresource_ranges() {
+        let mk = |res: usize, sub: [u32; 6]| Texture {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
+            resource: res as *mut core::ffi::c_void,
+            sub,
+            flags: 0,
+        };
+        let input = [
+            mk(0x1000, [0, 1, 0, 2, 0, 1]),
+            mk(0x1000, [1, 2, 0, 2, 0, 1]),
+            mk(0x1000, [3, 1, 0, 2, 0, 1]),
+            mk(0x2000, [0, 1, 0, 1, 0, 1]),
+            mk(0x2000, [0, 1, 1, 3, 0, 1]),
+        ];
+        let joined = transition_runs_with(&input, true);
+        assert_eq!(joined.len(), 2);
+        assert_eq!(joined[0].sub, [0, 4, 0, 2, 0, 1]);
+        assert_eq!(joined[1].sub, [0, 1, 0, 4, 0, 1]);
+
+        // Disabled leaves slice borrowed untouched; flat indices (sub[1]==0) never merge.
+        assert_eq!(transition_runs_with(&input, false).len(), input.len());
+        let flat = [mk(0x1000, [0, 0, 0, 0, 0, 0]), mk(0x1000, [1, 0, 0, 0, 0, 0])];
+        assert_eq!(transition_runs_with(&flat, true).len(), 2);
+        assert!(transition_runs_setting(None));
+        assert!(!transition_runs_setting(Some("0")));
     }
 }

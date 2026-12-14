@@ -66,7 +66,7 @@
 //! [`send`] and never taken under [`SPARSE`]; nothing is retired under it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -88,6 +88,52 @@ const UNMAP_BATCH_US: u64 = 500_000;
 /// Flush expired idle chunks immediately once at least this many idle entries
 /// are queued, rather than waiting for [`UNMAP_BATCH_US`].
 const IDLE_FLUSH_THRESHOLD: usize = 64;
+
+/// Maximum consecutive frames that tile unmaps (`tiles_send(unmaps = true)`) may
+/// be deferred while the compute queue has in-flight work (`Pack 21A #7b`),
+/// avoiding 2 Hz Graphics <-> Compute queue drains while bounding VRAM retention.
+const UNMAP_DEFERRAL_CAP: u32 = 8;
+
+/// Idle backlog threshold at which unmaps flush immediately even if compute
+/// flights are active, preventing VRAM spikes under heavy streaming churn.
+const UNMAP_URGENT_IDLE_THRESHOLD: usize = IDLE_FLUSH_THRESHOLD * 4;
+
+/// Frame number and consecutive-frame counter for bounded compute-busy unmap
+/// deferral (`Pack 21A #7b`).
+static UNMAP_DEFER_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+static UNMAP_DEFER_STREAK: AtomicU32 = AtomicU32::new(0);
+
+/// Returns `true` when `sparse::send` should defer unmapping expired/dead chunks
+/// on this submission to avoid stalling on active compute flights (`Pack 21A #7b`).
+/// Advances the deferral streak at most once per `frame`, never defers when
+/// `idle_len >= UNMAP_URGENT_IDLE_THRESHOLD`, and forces a flush once
+/// [`UNMAP_DEFERRAL_CAP`] frames have elapsed so VRAM is never leaked.
+fn should_defer_unmaps(
+    compute_busy: bool,
+    idle_len: usize,
+    frame: u64,
+    defer_frame: &AtomicU64,
+    defer_streak: &AtomicU32,
+) -> bool {
+    if !compute_busy || idle_len >= UNMAP_URGENT_IDLE_THRESHOLD {
+        defer_streak.store(0, Ordering::Relaxed);
+        defer_frame.store(u64::MAX, Ordering::Relaxed);
+        return false;
+    }
+    let prev_frame = defer_frame.swap(frame, Ordering::Relaxed);
+    let streak = if prev_frame == frame {
+        defer_streak.load(Ordering::Relaxed)
+    } else {
+        defer_streak.fetch_add(1, Ordering::Relaxed).saturating_add(1)
+    };
+    if streak >= UNMAP_DEFERRAL_CAP {
+        defer_streak.store(0, Ordering::Relaxed);
+        defer_frame.store(u64::MAX, Ordering::Relaxed);
+        false
+    } else {
+        true
+    }
+}
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -248,10 +294,7 @@ fn tier(device: &ID3D12Device) -> i32 {
     // mapping node` and `gpu_vaspace.c:1846/4155` asserts: the GPU virtual address space
     // map/unmap paths that vkd3d's sparse binding (UpdateTileMappings -> vkQueueBindSparse)
     // drives at every chunk map/unmap. Whole buffers take no such path.
-    let no_sparse = match std::env::var("LARP_WINE_NO_SPARSE") {
-        Ok(v) => v != "0",
-        Err(_) => crate::host::on_wine(),
-    };
+    let no_sparse = larp_core::switch::get("LARP_WINE_NO_SPARSE").unwrap_or_else(crate::host::on_wine);
     if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && no_sparse {
         tracing::warn!(
             tier,
@@ -262,7 +305,7 @@ fn tier(device: &ID3D12Device) -> i32 {
         TIER.store(tier, Ordering::Relaxed);
         return tier;
     }
-    if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && std::env::var_os("LARP_RT_WHOLE").is_some() {
+    if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && larp_core::switch::on("LARP_RT_WHOLE") {
         tracing::info!(
             tier,
             "LARP_RT_WHOLE: ray tracing's structure memory and positions' pool are made whole although the host \
@@ -613,7 +656,7 @@ struct Op {
 ///   the card target.
 /// - `#4684`: auto-repromotes demoted alias-pool and card-buffer heaps back to
 ///   local VRAM once VRAM usage recovers with headroom after a pressure spike.
-fn maintain_card_heaps(host: &crate::host::Host) {
+fn maintain_card_heaps() {
     let now = crate::host::now_us();
     let prev = LAST_MAINT_US.load(Ordering::Relaxed);
     if now.saturating_sub(prev) < MAINT_INTERVAL_US {
@@ -631,10 +674,9 @@ fn maintain_card_heaps(host: &crate::host::Host) {
     if figures.used > figures.target() {
         crate::heaps::trim_idle_card_spare();
     }
-    if crate::residency::repromote_due(figures.used, figures.budget) {
-        crate::poolheap::repromote_heaps(&host.device);
-        crate::heaps::repromote_card_heaps(&host.device);
-    }
+    // Schedules asynchronous background repromotion of D3D12MA RT/DS, alias-pool,
+    // and card-local heaps off the submit thread (`Pack 21A #7a`).
+    let _ = crate::residency::repromote_due(figures.used, figures.budget);
 }
 
 /// The buffers' queue operations, ahead of the lists of the submission being prepared
@@ -642,7 +684,7 @@ fn maintain_card_heaps(host: &crate::host::Host) {
 /// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
-    maintain_card_heaps(host);
+    maintain_card_heaps();
     let work = WORK_PENDING.load(Ordering::Acquire);
     let now = if work {
         crate::host::now_us()
@@ -657,6 +699,8 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         now
     };
+    let compute_busy = host.has_compute_flights();
+    let frame = crate::frame::current();
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
@@ -686,7 +730,21 @@ pub(crate) fn send(host: &crate::host::Host) {
         let flush_idle = !dead.is_empty()
             || idle.len() >= IDLE_FLUSH_THRESHOLD
             || now >= last_idle_flush.saturating_add(UNMAP_BATCH_US);
-        if flush_idle {
+        let has_due_idle = idle.front().is_some_and(|&(at, _, _)| at.saturating_add(IDLE_US) <= now);
+        let want_unmap = !dead.is_empty() || (flush_idle && has_due_idle);
+        let defer_unmaps = want_unmap
+            && should_defer_unmaps(
+                compute_busy,
+                idle.len(),
+                frame,
+                &UNMAP_DEFER_FRAME,
+                &UNMAP_DEFER_STREAK,
+            );
+        if !want_unmap && !compute_busy {
+            UNMAP_DEFER_STREAK.store(0, Ordering::Relaxed);
+            UNMAP_DEFER_FRAME.store(u64::MAX, Ordering::Relaxed);
+        }
+        if !defer_unmaps && flush_idle {
             let mut unmapped_any = false;
             while let Some(&(at, id, c)) = idle.front() {
                 if at.saturating_add(IDLE_US) > now {
@@ -711,19 +769,21 @@ pub(crate) fn send(host: &crate::host::Host) {
                 *last_idle_flush = now;
             }
         }
-        for id in std::mem::take(dead) {
-            let Some(e) = buffers.remove(&id) else { continue };
-            let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
-            for (c, k) in e.chunks {
-                unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
-                back.push(k.tiles);
-                MAPPED[class].fetch_sub(1, Ordering::Relaxed);
-                UNMAPS[class].fetch_add(1, Ordering::Relaxed);
-                HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
+        if !defer_unmaps {
+            for id in std::mem::take(dead) {
+                let Some(e) = buffers.remove(&id) else { continue };
+                let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
+                for (c, k) in e.chunks {
+                    unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
+                    back.push(k.tiles);
+                    MAPPED[class].fetch_sub(1, Ordering::Relaxed);
+                    UNMAPS[class].fetch_add(1, Ordering::Relaxed);
+                    HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
+                }
+                RESERVED[class].fetch_sub(e.width, Ordering::Relaxed);
+                BUFFERS[class].fetch_sub(1, Ordering::Relaxed);
+                ended.push(e.resource);
             }
-            RESERVED[class].fetch_sub(e.width, Ordering::Relaxed);
-            BUFFERS[class].fetch_sub(1, Ordering::Relaxed);
-            ended.push(e.resource);
         }
         WORK_PENDING.store(!to_map.is_empty() || !dead.is_empty(), Ordering::Release);
         let next_idle = idle.front().map_or(u64::MAX, |&(at, _, _)| {
@@ -899,7 +959,9 @@ mod span_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::coalesce_runs;
+    use std::sync::atomic::{AtomicU32, AtomicU64};
+
+    use super::{UNMAP_DEFERRAL_CAP, UNMAP_URGENT_IDLE_THRESHOLD, coalesce_runs, should_defer_unmaps};
 
     #[test]
     fn coalesce_runs_merges_contiguous_null_and_heap_tiles() {
@@ -910,5 +972,45 @@ mod tests {
         let mut heap_runs = vec![(0, 16, 100), (16, 16, 116), (32, 16, 200), (48, 16, 216)];
         coalesce_runs(&mut heap_runs, true);
         assert_eq!(heap_runs, vec![(0, 32, 100), (32, 32, 200)]);
+    }
+
+    #[test]
+    fn unmap_deferral_bounds_compute_wait_per_frame_and_flushes_at_cap_or_urgency() {
+        let defer_frame = AtomicU64::new(u64::MAX);
+        let defer_streak = AtomicU32::new(0);
+
+        // Compute idle: never defers.
+        assert!(!should_defer_unmaps(false, 10, 1, &defer_frame, &defer_streak));
+
+        // Multiple submissions in the same frame count only once toward UNMAP_DEFERRAL_CAP.
+        for _ in 0..5 {
+            assert!(should_defer_unmaps(true, 10, 100, &defer_frame, &defer_streak));
+        }
+        // Subsequent frames 101..100+CAP-1 continue deferring; frame 100+CAP-1 hits cap and flushes.
+        for f in 101..(100 + u64::from(UNMAP_DEFERRAL_CAP) - 1) {
+            assert!(should_defer_unmaps(true, 10, f, &defer_frame, &defer_streak));
+        }
+        assert!(!should_defer_unmaps(
+            true,
+            10,
+            100 + u64::from(UNMAP_DEFERRAL_CAP) - 1,
+            &defer_frame,
+            &defer_streak
+        ));
+
+        // Urgent idle backlog flushes immediately even while compute is busy.
+        assert!(should_defer_unmaps(true, 10, 200, &defer_frame, &defer_streak));
+        assert!(!should_defer_unmaps(
+            true,
+            UNMAP_URGENT_IDLE_THRESHOLD,
+            201,
+            &defer_frame,
+            &defer_streak
+        ));
+
+        // Compute becoming idle resets the streak cleanly.
+        assert!(should_defer_unmaps(true, 10, 300, &defer_frame, &defer_streak));
+        assert!(!should_defer_unmaps(false, 10, 301, &defer_frame, &defer_streak));
+        assert!(should_defer_unmaps(true, 10, 302, &defer_frame, &defer_streak));
     }
 }

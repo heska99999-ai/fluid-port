@@ -34,17 +34,17 @@ use std::time::Instant;
 /// Maximum queued calls before the title thread waits for room (counted).
 const MOST_QUEUED: usize = 64;
 
-/// Whether an opt-in switch value enables the feature (`1`, `on`, `true`).
+/// Whether an opt-in switch value enables the feature (`1`, `on`, `true`, `yes`).
+#[cfg(test)]
 fn opted_value(v: &str) -> bool {
-    let v = v.trim();
-    v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+    larp_core::switch::get_in("LARP_SUBMIT_AHEAD", Some(std::ffi::OsStr::new(v))).unwrap_or(false)
 }
 
 /// Whether `LARP_SUBMIT_AHEAD=1` is active (opt-in, default off).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var("LARP_SUBMIT_AHEAD").is_ok_and(|v| opted_value(&v)) {
+        if !larp_core::switch::on("LARP_SUBMIT_AHEAD") {
             return false;
         }
         if !crate::host::late() {
@@ -307,11 +307,13 @@ mod tests {
         assert!(opted_value("on"));
         assert!(opted_value("ON"));
         assert!(opted_value("true"));
+        assert!(opted_value("yes"));
         assert!(!opted_value("0"));
+        assert!(!opted_value(" 0 "));
         assert!(!opted_value("off"));
         assert!(!opted_value("false"));
+        assert!(!opted_value("no"));
         assert!(!opted_value(""));
-        assert!(!opted_value("2"));
     }
 
     /// Calls run in strict FIFO order even past a full line, and `wait_all` waits for completion.

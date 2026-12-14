@@ -31,6 +31,13 @@
 //! larger textures' heaps whole spaces.
 //! Counted with the budget's line (`crate::cardmem`).
 //!
+//! What the device answers for a description is asked once and kept
+//! (`d3d12ma/shim.cpp` `allocation_info`, 4096-slot shared cache behind the
+//! lock-free TLS L1 cache), and a texture's bytes can be returned alongside it
+//! ([`texture_with_bytes`]) rather than re-queried. The allocator's worst-case
+//! TLSF search of a heap that cannot take a texture looks only where one could
+//! fit (`d3d12ma/D3D12MemAlloc.cpp`, marked `larp:`, with the same result).
+//!
 //! The layer lets a texture go only once the submissions that name
 //! it have finished, so a piece is not taken again while the card may use
 //! it. A piece holds what the texture before it held: the levels a
@@ -74,6 +81,8 @@ unsafe extern "C" {
     fn larp_d3d12ma_repromote_rt_heaps(heaps: *mut c_void, device: *mut c_void) -> u32;
     #[cfg(test)]
     fn larp_d3d12ma_selftest_heap_table() -> i32;
+    #[cfg(test)]
+    fn larp_d3d12ma_info_key_equal(a: *const D3D12_RESOURCE_DESC, b: *const D3D12_RESOURCE_DESC) -> i32;
 }
 
 /// Top-tier heap block sizes: 64 MiB on 16+ GB GPUs, 32 MiB compact mode on
@@ -207,14 +216,16 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
 
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
 /// piece of a heap of the allocator's (module comment: whether one may be
-/// made for it). `None`, said once, if the allocator or the host refuses
-/// it.
+/// made for it), and the bytes it takes there: what the device answers for
+/// the description it was placed with, as `GetResourceAllocationInfo` on
+/// the texture's own description would. `None`, said once, if the
+/// allocator or the host refuses it.
 #[track_caller]
-pub(crate) fn texture(
+pub(crate) fn texture_with_bytes(
     host: &crate::host::Host,
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
-) -> Option<ID3D12Resource> {
+) -> Option<(ID3D12Resource, u64)> {
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
@@ -257,7 +268,7 @@ pub(crate) fn texture(
     }
     crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
-    Some(unsafe { ID3D12Resource::from_raw(texture) })
+    Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken
@@ -336,8 +347,8 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BLOCK, BLOCK_COMPACT, larp_d3d12ma_selftest_heap_table, parse_pack_on, select_block_size,
-        texheap_priorities,
+        BLOCK, BLOCK_COMPACT, larp_d3d12ma_info_key_equal, larp_d3d12ma_selftest_heap_table,
+        parse_pack_on, select_block_size, texheap_priorities,
     };
     use crate::residency::Priority;
 
@@ -381,5 +392,51 @@ mod tests {
         // SAFETY: pure CPU self-test on an isolated `HeapTable` (no D3D12 objects).
         let rc = unsafe { larp_d3d12ma_selftest_heap_table() };
         assert_eq!(rc, 0, "HeapTable C++ self-test failed with code {rc}");
+    }
+
+    /// The kept answers' key holds every field of a description: two that
+    /// differ in any one are two keys. (The shim is built for Windows only.)
+    #[cfg(windows)]
+    #[test]
+    fn every_field_of_a_description_is_in_its_key() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+        let base = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: 512,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 10,
+            Format: DXGI_FORMAT_BC7_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let equal = |a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC| {
+            // SAFETY: two whole descriptions, read only.
+            unsafe { larp_d3d12ma_info_key_equal(a, b) == 1 }
+        };
+        assert!(equal(&base, &base.clone()));
+        let changes: [fn(&mut D3D12_RESOURCE_DESC); 11] = [
+            |d| d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            |d| d.Alignment = 4096,
+            |d| d.Width = 1024,
+            |d| d.Height = 512,
+            |d| d.DepthOrArraySize = 6,
+            |d| d.MipLevels = 9,
+            |d| d.Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+            |d| d.SampleDesc.Count = 4,
+            |d| d.SampleDesc.Quality = 1,
+            |d| d.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+            |d| d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let mut other = base;
+            change(&mut other);
+            assert!(!equal(&base, &other), "field {i}");
+        }
     }
 }

@@ -59,6 +59,55 @@ const STAGES: [(&str, ShaderKind); 4] = [
     ("mesh", ShaderKind::Mesh),
 ];
 
+/// Known broken/retired external replacements (exploded foliage, `#2811`
+/// bypasses, `#663` nightclub fog) ignored by default in the external
+/// `shader-replace` folder so all official upstream RT/compute/pixel
+/// replacements stay active. Set `LARP_FOREIGN_SHADER_REPLACE=1` or an
+/// explicit `LARP_SHADER_REPLACE=<folder>` override to force-load them.
+const RETIRED_REPLACEMENTS: &[(&str, &str)] = &[
+    ("adc5c689b0552cc2", "mesh"),
+    ("89a622617919c92a", "mesh"),
+    ("a6a6702e5c2a8ba9", "mesh"),
+    ("b7a81f5b96f4ca93", "mesh"),
+    ("64ea0f3428db6a24", "pixel"),
+    ("6539386abadf88c7", "pixel"),
+    ("43e24028d4a1faef", "pixel"),
+    ("43fc2af1f70920f1", "pixel"),
+    ("456f02b52910aabc", "pixel"),
+    ("2d0cace65bc05bb2", "pixel"),
+    ("e732a8b4bea4c0dd", "vertex"),
+    ("1d7b30217b395cd8", "vertex"),
+    ("23f70fe3863757dc", "vertex"),
+    ("25ebc92075b62822", "vertex"),
+    ("72c739b61097456d", "vertex"),
+    ("f841ad74ec6e7367", "mesh"),
+    ("5bd95fdec765c0d6", "mesh"),
+    ("6697dff15287e544", "compute"),
+];
+
+/// Whether a replacement `(hash, stage)` is permitted under the active policy.
+fn replacement_allowed(hash: &str, stage: &str, allow_retired: bool) -> bool {
+    allow_retired || !RETIRED_REPLACEMENTS.contains(&(hash, stage))
+}
+
+/// Whether `name` is a retired `<hash>.<stage>.{dxil,views,interface}` file
+/// ignored under the default blocklist policy.
+fn is_ignored_retired_filename(name: &str, allow_retired: bool) -> bool {
+    if allow_retired {
+        return false;
+    }
+    [".dxil", ".views", ".interface"]
+        .into_iter()
+        .find_map(|suffix| key(name, suffix))
+        .is_some_and(|(hash, stage, _)| !replacement_allowed(&hash, stage, false))
+}
+
+/// `LARP_FOREIGN_SHADER_REPLACE=1`: opt in to loading retired `.dxil`
+/// replacements in [`RETIRED_REPLACEMENTS`] from the default folder.
+fn allow_retired_env() -> bool {
+    larp_core::switch::on("LARP_FOREIGN_SHADER_REPLACE")
+}
+
 /// The layer's name of a translated program's stage.
 pub fn stage_name(stage: HwStage) -> Option<&'static str> {
     match stage {
@@ -208,12 +257,15 @@ pub(crate) fn identity() -> [u8; 32] {
 /// The folder's path and its files and those of its variant folders
 /// ([`attach_variants`]), each by its path in the folder and its bytes, in
 /// sorted order; a file that does not read counts by its error's kind.
-fn folder_identity(dir: &Path) -> [u8; 32] {
+/// Retired files ignored by the default blocklist are excluded when
+/// `allow_retired` is `false`.
+fn folder_identity(dir: &Path, allow_retired: bool) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     let mut part = |bytes: &[u8]| {
         hash.update(&(bytes.len() as u64).to_le_bytes());
         hash.update(bytes);
     };
+    part(&[u8::from(allow_retired)]);
     part(dir.as_os_str().as_encoded_bytes());
     for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
@@ -221,8 +273,16 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
             part(format!("{sub}: none").as_bytes());
             continue;
         };
-        let mut names: Vec<_> =
-            entries.flatten().filter(|e| e.path().is_file()).map(|e| e.file_name()).collect();
+        let mut names: Vec<_> = entries
+            .flatten()
+            .filter(|e| e.path().is_file())
+            .map(|e| e.file_name())
+            .filter(|name| {
+                !name
+                    .to_str()
+                    .is_some_and(|text| is_ignored_retired_filename(text, allow_retired))
+            })
+            .collect();
         names.sort();
         part(format!("{sub}: {}", names.len()).as_bytes());
         for name in names {
@@ -286,10 +346,11 @@ pub fn open() -> Result<(), String> {
                 );
                 return Ok(HashMap::new());
             }
-            folder().and_then(|dir| {
+            folder().and_then(|(dir, explicit_folder)| {
+                let allow_retired = explicit_folder || allow_retired_env();
                 // Before the files load: an edit while reading changes this, so it fails closed.
-                let _ = READ_IDENTITY.set(folder_identity(&dir));
-                read(&dir).map(compact)
+                let _ = READ_IDENTITY.set(folder_identity(&dir, allow_retired));
+                read_with_policy(&dir, allow_retired).map(|(files, _, _)| compact(files))
             })
         })
         .as_ref()
@@ -337,24 +398,25 @@ pub(super) fn missing_wide_variants() -> usize {
         .map_or(0, |files| files.values().filter(|file| file.wide.is_none()).count())
 }
 
-/// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
-/// [`switched_off`]), else the
-/// first that exists of [`candidates`].
-fn folder() -> Result<PathBuf, String> {
+/// The replacements' folder and whether it came from an explicit
+/// `LARP_SHADER_REPLACE` override (`true`) or the default search (`false`).
+fn folder() -> Result<(PathBuf, bool), String> {
     if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE").as_deref().and_then(named_folder) {
-        return Ok(dir);
+        return Ok((dir, true));
     }
     let exe = std::env::current_exe()
         .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
     let at = exe.parent().unwrap_or(Path::new("."));
     let looked = candidates(at);
-    first_folder(&looked).ok_or_else(|| {
-        let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
-        format!(
-            "no replacement shaders: none of these folders exists: {} (LARP_SHADER_REPLACE=<folder> names another)",
-            looked.join(", ")
-        )
-    })
+    first_folder(&looked)
+        .map(|dir| (dir, false))
+        .ok_or_else(|| {
+            let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
+            format!(
+                "no replacement shaders: none of these folders exists: {} (LARP_SHADER_REPLACE=<folder> names another)",
+                looked.join(", ")
+            )
+        })
 }
 
 /// Where the replacements' folder is looked for, in order, from the
@@ -380,9 +442,18 @@ fn first_folder(looked: &[PathBuf]) -> Option<PathBuf> {
     looked.iter().find(|d| d.is_dir()).cloned()
 }
 
+#[cfg(test)]
 fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
+    read_with_policy(dir, false).map(|(files, _, _)| files)
+}
+
+fn read_with_policy(
+    dir: &Path,
+    allow_retired: bool,
+) -> Result<(HashMap<(String, &'static str), File>, usize, u64), String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
+    let mut ignored_retired = 0usize;
     let entries = std::fs::read_dir(dir)
         .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
@@ -394,6 +465,13 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
     for path in paths {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if let Some((hash, stage, _)) = key(name, ".dxil")
+            && !replacement_allowed(&hash, stage, allow_retired)
+        {
+            ignored_retired += 1;
+            continue;
+        }
         match load(&path) {
             Ok((key, file)) => {
                 files.insert(key, file);
@@ -409,6 +487,11 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         let declared = key(name, ".views").ok_or_else(|| {
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.views".to_owned()
         });
+        if let Ok((ref hash, stage, _)) = declared
+            && !replacement_allowed(hash, stage, allow_retired)
+        {
+            continue;
+        }
         let declared = declared.and_then(|(hash, stage, _)| {
             let key = (hash, stage);
             if !files.contains_key(&key) {
@@ -439,17 +522,22 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     }
     for path in interfaces {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        let declared = key(name, ".interface")
-            .ok_or_else(|| "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.interface".to_owned())
-            .and_then(|(hash, stage, _)| {
-                let key = (hash, stage);
-                if !files.contains_key(&key) {
-                    return Err(format!("an interface with no usable {}.{}.dxil beside it", key.0, key.1));
-                }
-                let interface = read_interface(&path)?;
-                files.get_mut(&key).expect("checked above").interface = Some(interface);
-                Ok(())
-            });
+        let parsed = key(name, ".interface")
+            .ok_or_else(|| "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.interface".to_owned());
+        if let Ok((ref hash, stage, _)) = parsed
+            && !replacement_allowed(hash, stage, allow_retired)
+        {
+            continue;
+        }
+        let declared = parsed.and_then(|(hash, stage, _)| {
+            let key = (hash, stage);
+            if !files.contains_key(&key) {
+                return Err(format!("an interface with no usable {}.{}.dxil beside it", key.0, key.1));
+            }
+            let interface = read_interface(&path)?;
+            files.get_mut(&key).expect("checked above").interface = Some(interface);
+            Ok(())
+        });
         if let Err(why) = declared {
             refused += 1;
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
@@ -457,18 +545,27 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     }
     attach_variants(dir, &mut files, &mut refused);
     REFUSED.fetch_add(refused, Relaxed);
+    if ignored_retired > 0 {
+        tracing::info!(
+            folder = %dir.display(),
+            ignored = ignored_retired,
+            usable = files.len(),
+            "shader replacements: ignored {ignored_retired} retired .dxil file(s) from the blocklist (set LARP_FOREIGN_SHADER_REPLACE=1 to load them)"
+        );
+    }
     tracing::info!(
         folder = %dir.display(),
         usable = files.len(),
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
         refused,
+        ignored_retired,
         "shader replacements: folder read"
     );
     if let Some(why) = nothing_usable(files.len(), &names) {
         tracing::warn!(folder = %dir.display(), "shader replacements: {why}");
     }
-    Ok(files)
+    Ok((files, ignored_retired, refused))
 }
 
 fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64) -> Option<File> {
@@ -889,29 +986,33 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NvidiaShadowPolicy {
     UseO3,
+    /// Use `-O3` replacement on Blackwell 616-620 for a non-shadow shader over
+    /// `STRUCTURED_O3_MAX_BYTES` that has no `nvidia-od/` sidecar (preserves
+    /// RT/shader functionality while logging a diagnostic OOM warning; Pack 21B #10).
+    UseO3WarnMissingOd,
     UseOd,
     SkipByOverride,
     SkipMissingOd,
 }
 
-/// DXIL byte-size ceiling below which the refactored structured `-O3`
-/// replacement for `191ecaed66eea3b1` (`CS_ShadowRenderTiledCascades`) avoids
-/// NVIDIA Blackwell 616-620 `ptxas` OOM (#249/#230/#520/#750). The legacy flat
-/// `-O3` DXIL is ~173 KB (~5,182 PHIs) and triggers `ptxas` OOM, whereas the
-/// structured `-O3` DXIL is ~41 KB (~269 PHIs) and compiles cleanly in ~244 ms /
-/// ~96 MB RAM. Any replacement larger than this ceiling keeps the `-Od` / skip
-/// safety fallback.
+/// DXIL byte-size ceiling below which compact structured `-O3` replacements
+/// avoid NVIDIA Blackwell 616-620 `ptxas` OOM (#249/#230/#520/#750). Legacy
+/// flat `-O3` DXILs (~173-352 KB) can spike `ptxas` memory on affected drivers,
+/// whereas compact structured `-O3` DXILs (<= 80 KB, e.g. ~41 KB for
+/// `191ecaed66eea3b1`) compile cleanly.
 const STRUCTURED_O3_MAX_BYTES: usize = 80_000;
 
-/// Selects how `191ecaed66eea3b1` (`CS_ShadowRenderTiledCascades`) is loaded:
-/// - Only NVIDIA Blackwell (`RTX 50xx`) on `616.00..621.00` triggers `ptxas` OOM
-///   (#249/#230/#520/#750) on large flat `-O3` packs (`o3_bytes > STRUCTURED_O3_MAX_BYTES`);
-///   those automatically select the `-Od` sidecar (falling back to `SkipMissingOd`
-///   if `nvidia-od/` is absent).
-/// - Compact structured `-O3` replacements (`o3_bytes <= STRUCTURED_O3_MAX_BYTES`)
-///   compile cleanly on Blackwell 616-620 without OOM and are used directly (`UseO3`).
-/// - Ada/Ampere/Turing (`#1201`) keep the `-O3` replacement so blocky shadows do not regress.
-/// - `LARP_NVIDIA_SHADOW_REPLACE` overrides: `1`/`o3`/`on`, `od`, or `0`/`off`/`skip`.
+/// Selects how a replacement DXIL is loaded under the NVIDIA Blackwell
+/// `616.00..621.00` `ptxas` OOM guard (`#249`, generalized in Pack 21B #10):
+/// - For `191ecaed66eea3b1` (`CS_ShadowRenderTiledCascades`), honors
+///   `LARP_NVIDIA_SHADOW_REPLACE` (`1`/`o3`/`on`, `od`, `0`/`off`/`skip`),
+///   automatically selects `nvidia-od/` when `o3_bytes > STRUCTURED_O3_MAX_BYTES`,
+///   and skips (`SkipMissingOd`) if no `-Od` sidecar exists.
+/// - For ANY other replacement over `STRUCTURED_O3_MAX_BYTES` on Blackwell
+///   `616.00..621.00` (unless disabled via `LARP_BLACKWELL_OD=0`), selects
+///   `nvidia-od/` if installed (`UseOd`), otherwise loads `-O3` with a
+///   diagnostic warning (`UseO3WarnMissingOd`) so RT/other shaders never break.
+/// - Ada/Ampere/Turing (`#1201`) and unaffected driver versions always use `-O3`.
 fn nvidia_shadow_policy(
     hash: &str,
     stage: &str,
@@ -921,20 +1022,20 @@ fn nvidia_shadow_policy(
     has_od: bool,
     o3_bytes: usize,
 ) -> NvidiaShadowPolicy {
-    if stage != "compute" || hash != "191ecaed66eea3b1" {
-        return NvidiaShadowPolicy::UseO3;
-    }
-    match env_override.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("1" | "o3" | "on") => return NvidiaShadowPolicy::UseO3,
-        Some("od") => {
-            return if has_od {
-                NvidiaShadowPolicy::UseOd
-            } else {
-                NvidiaShadowPolicy::UseO3
-            };
+    let is_shadow_cascades = stage == "compute" && hash == "191ecaed66eea3b1";
+    if is_shadow_cascades {
+        match env_override.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("1" | "o3" | "on") => return NvidiaShadowPolicy::UseO3,
+            Some("od") => {
+                return if has_od {
+                    NvidiaShadowPolicy::UseOd
+                } else {
+                    NvidiaShadowPolicy::UseO3
+                };
+            }
+            Some("0" | "off" | "skip") => return NvidiaShadowPolicy::SkipByOverride,
+            _ => {}
         }
-        Some("0" | "off" | "skip") => return NvidiaShadowPolicy::SkipByOverride,
-        _ => {}
     }
     if is_blackwell && driver_version.is_some_and(|v| (61600..62100).contains(&v)) {
         if o3_bytes <= STRUCTURED_O3_MAX_BYTES {
@@ -942,8 +1043,10 @@ fn nvidia_shadow_policy(
         }
         return if has_od {
             NvidiaShadowPolicy::UseOd
-        } else {
+        } else if is_shadow_cascades {
             NvidiaShadowPolicy::SkipMissingOd
+        } else {
+            NvidiaShadowPolicy::UseO3WarnMissingOd
         };
     }
     NvidiaShadowPolicy::UseO3
@@ -957,7 +1060,9 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     let o3_variant = pick_heap_variant(base);
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
-    let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
+    let is_shadow_cascades = stage == "compute" && hash == "191ecaed66eea3b1";
+    let blackwell_od_enabled = is_shadow_cascades || larp_core::switch::default_on("LARP_BLACKWELL_OD");
+    let file = if blackwell_od_enabled {
         let host_info = crate::host::host();
         let ver = host_info.and_then(|h| h.nvidia_driver_version());
         let blackwell = host_info.is_some_and(|h| h.is_nvidia_blackwell());
@@ -991,15 +1096,30 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
                 let driver = ver.map_or_else(|| "override".to_owned(), |v| format!("{}.{:02}", v / 100, v % 100));
                 tracing::info!(
                     hash,
+                    stage,
                     driver = %driver,
-                    "shader replacement using -Od variant for 191ecaed66eea3b1 on NVIDIA Blackwell 616-620 driver to avoid compiler OOM (#249) while keeping shadow fixes (#1201/#1215)"
+                    o3_bytes,
+                    "shader replacement using nvidia-od -Od sidecar on NVIDIA Blackwell 616-620 driver to avoid ptxas compiler OOM (#249)"
                 );
                 od_variant?
             }
+            NvidiaShadowPolicy::UseO3WarnMissingOd => {
+                let driver = ver.map_or_else(|| "unknown".to_owned(), |v| format!("{}.{:02}", v / 100, v % 100));
+                tracing::warn!(
+                    hash,
+                    stage,
+                    driver = %driver,
+                    o3_bytes,
+                    max_bytes = STRUCTURED_O3_MAX_BYTES,
+                    "shader replacement exceeds Blackwell structured -O3 threshold without an nvidia-od sidecar; loading -O3 (add nvidia-od/<hash>.<stage>.dxil if ptxas OOM occurs)"
+                );
+                o3_variant?
+            }
             NvidiaShadowPolicy::UseO3 => {
-                if env
-                    .as_deref()
-                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("od"))
+                if is_shadow_cascades
+                    && env
+                        .as_deref()
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("od"))
                     && od_variant.is_none()
                 {
                     tracing::warn!(
@@ -1007,7 +1127,8 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
                         stage,
                         "LARP_NVIDIA_SHADOW_REPLACE=od requested, but nvidia-od variant is missing; falling back to default replacement"
                     );
-                } else if blackwell
+                } else if is_shadow_cascades
+                    && blackwell
                     && ver.is_some_and(|v| (61600..62100).contains(&v))
                     && o3_bytes <= STRUCTURED_O3_MAX_BYTES
                 {
@@ -1366,7 +1487,89 @@ mod tests {
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(61742), false, true, COMPACT_O3), NvidiaShadowPolicy::SkipByOverride);
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("off"), Some(62147), true, true, COMPACT_O3), NvidiaShadowPolicy::SkipByOverride);
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(62147), true, true, COMPACT_O3), NvidiaShadowPolicy::SkipByOverride);
-        assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true, LEGACY_O3), NvidiaShadowPolicy::UseO3);
+        // Non-shadow shaders ignore LARP_NVIDIA_SHADOW_REPLACE=0 (never SkipByOverride),
+        // use nvidia-od on Blackwell 616-620 when > STRUCTURED_O3_MAX_BYTES and sidecar exists,
+        // warn without skipping when sidecar is missing, and use -O3 when compact or non-Blackwell.
+        assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true, LEGACY_O3), NvidiaShadowPolicy::UseOd);
+        assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, false, LEGACY_O3), NvidiaShadowPolicy::UseO3WarnMissingOd);
+        assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true, COMPACT_O3), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), false, true, LEGACY_O3), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(62147), true, true, LEGACY_O3), NvidiaShadowPolicy::UseO3);
+    }
+
+    #[test]
+    fn retired_blocklist_allows_official_rt_replacements_and_blocks_all_18_retired() {
+        assert_eq!(super::RETIRED_REPLACEMENTS.len(), 18);
+        // Official upstream RT, compute, and pixel replacements are allowed by default.
+        for &(hash, stage) in &[
+            ("07c93bfb77fecebb", "compute"),
+            ("6d7fe7745ab9c6d8", "compute"),
+            ("7c649c422f6208e4", "pixel"),
+            ("191ecaed66eea3b1", "compute"),
+            ("eae3498e6553afa8", "compute"),
+            ("b8f3f7979d6bbc50", "compute"),
+        ] {
+            assert!(super::replacement_allowed(hash, stage, false), "{hash}.{stage} must be allowed by default");
+            assert!(super::replacement_allowed(hash, stage, true));
+            assert!(!super::is_ignored_retired_filename(&format!("{hash}.{stage}.dxil"), false));
+            assert!(!super::is_ignored_retired_filename(&format!("{hash}.{stage}.views"), false));
+        }
+        // All 18 retired replacements are ignored by default and allowed when forced.
+        for &(hash, stage) in super::RETIRED_REPLACEMENTS {
+            assert!(!super::replacement_allowed(hash, stage, false), "{hash}.{stage} must be blocked by default");
+            assert!(super::replacement_allowed(hash, stage, true));
+            assert!(super::is_ignored_retired_filename(&format!("{hash}.{stage}.dxil"), false));
+            assert!(super::is_ignored_retired_filename(&format!("{hash}.{stage}.views"), false));
+            assert!(super::is_ignored_retired_filename(&format!("{hash}.{stage}.interface"), false));
+            assert!(!super::is_ignored_retired_filename(&format!("{hash}.{stage}.dxil"), true));
+            assert!(!super::is_ignored_retired_filename(&format!("{hash}.{stage}.hlsl"), false));
+        }
+        // Stage mismatch on a retired hash is not blocked.
+        assert!(super::replacement_allowed("6697dff15287e544", "pixel", false));
+    }
+
+    #[test]
+    fn retired_dxil_and_sidecars_are_ignored_by_default_and_loaded_when_enabled() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-shader-replace-retired-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let retired = [
+            "6697dff15287e544.compute.dxil",
+            "6697dff15287e544.compute.views",
+            "6697dff15287e544.compute.interface",
+            "64ea0f3428db6a24.pixel.dxil",
+        ];
+        for name in retired {
+            std::fs::write(dir.join(name), b"not-a-dxil-container").unwrap();
+        }
+
+        let (files_default, ignored_default, refused_default) = super::read_with_policy(&dir, false).unwrap();
+        assert!(files_default.is_empty());
+        assert_eq!(ignored_default, 2, "only the 2 retired .dxil files count toward ignored_retired");
+        assert_eq!(refused_default, 0, "retired .dxil and sidecars must not be refused under default blocklist");
+
+        let (files_opt_in, ignored_opt_in, refused_opt_in) = super::read_with_policy(&dir, true).unwrap();
+        assert!(files_opt_in.is_empty());
+        assert_eq!(ignored_opt_in, 0);
+        assert_eq!(refused_opt_in, 4, "with LARP_FOREIGN_SHADER_REPLACE=1 all 4 retired files are attempted");
+
+        let id_default_with = super::folder_identity(&dir, false);
+        let id_opt_in_with = super::folder_identity(&dir, true);
+        assert_ne!(id_default_with, id_opt_in_with);
+        for name in retired {
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        assert_eq!(
+            super::folder_identity(&dir, false),
+            id_default_with,
+            "default folder identity ignores retired files"
+        );
+        assert_ne!(
+            super::folder_identity(&dir, true),
+            id_opt_in_with,
+            "opt-in folder identity tracks retired files"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 

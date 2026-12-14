@@ -208,9 +208,10 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
 /// The host's better cores, as a mask of their processors: of its cores of
 /// the fastest class, those under the largest third-level cache where cache
 /// sizes differ, or one sufficiently large domain when equal-sized L3 caches
-/// span multiple CCDs; otherwise all of that class. `None` where the host
-/// does not describe its cores or has several processor groups.
-fn better() -> Option<u64> {
+/// span multiple CCDs; otherwise all of that class. Returns `(preferred, fast)`
+/// where `fast` is the union of all cores in the fastest efficiency class.
+/// `None` where the host does not describe its cores or has several processor groups.
+fn better() -> Option<(u64, u64)> {
     /// A cache's entry: its level at 8, its size at 12, its processors'
     /// mask at 40 and their group at 48.
     const ENTRY: usize = 56;
@@ -226,7 +227,9 @@ fn better() -> Option<u64> {
         .filter(|cache| cache.1 & fast != 0)
         .collect();
     let under = largest_cache_mask(&caches, fast);
-    Some(if under & fast != 0 { under & fast } else { fast })
+    let preferred = if under & fast != 0 { under & fast } else { fast };
+    // A second equal-class cache domain (e.g. second CCD on dual-CCD Ryzen) is not an efficiency core.
+    Some((preferred, fast))
 }
 
 /// What `LARP_CORES` asks for (the module's text).
@@ -260,13 +263,97 @@ fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
 }
 
 /// Reads the mode and, in [`Mode::Fast`], which processors threads are
-/// bound to, and has the layer's frame threads bound as they start. Called
-/// once, before any title code runs.
+/// bound to, and has the layer's frame threads (and background workers on
+/// hybrid CPUs) bound as they start. Called once, before any title code runs.
 pub fn start() {
     if bound_to().is_some() {
         larp_gpu::on_frame_thread(frame_thread);
+        if background_ecores_mask().is_some() {
+            larp_gpu::on_background_thread(bind_background_ecores);
+        }
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
+    }
+}
+
+static BACKGROUND_MASK: AtomicU64 = AtomicU64::new(0);
+
+/// Non-fast efficiency cores available inside `allowed`, active only when both
+/// the slow (E-core) and fast (P-core) pools have at least 4 logical processors
+/// (instant no-op on uniform CPUs like Ryzen 7 5700X).
+fn spare_cores(allowed: u64, fast: u64) -> u64 {
+    let slow = allowed & !fast;
+    if slow.count_ones() >= 4 && (allowed & fast).count_ones() >= 4 {
+        slow
+    } else {
+        0
+    }
+}
+
+/// Whether `LARP_BG_ECORES` enables offloading background workers to E-cores
+/// on hybrid CPUs: on by default; `0`, `off`, `false`, or `no` turns it off.
+fn parse_background_ecores(value: Option<&std::ffi::OsStr>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(
+            v.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+fn background_ecores_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_background_ecores(std::env::var_os("LARP_BG_ECORES").as_deref()))
+}
+
+fn background_ecores_mask() -> Option<usize> {
+    if !background_ecores_enabled() {
+        return None;
+    }
+    let bg = BACKGROUND_MASK.load(Relaxed);
+    if bg.count_ones() >= 4 {
+        Some(bg as usize)
+    } else {
+        None
+    }
+}
+
+/// Number of background E-cores available for offload (0 when disabled or non-hybrid).
+pub(crate) fn background_ecores_count() -> usize {
+    background_ecores_mask().map_or(0, |m| m.count_ones() as usize)
+}
+
+/// Binds (`ecores_only = true`) or unbinds (`false`) the current background worker
+/// thread onto non-frame E-cores so background decompression/compiles never preempt
+/// P-core title/render threads on hybrid CPUs (e.g. Intel 12th-15th Gen).
+/// Instant no-op on uniform CPUs or when `LARP_BG_ECORES=0`.
+pub fn bind_background_ecores(ecores_only: bool) {
+    let Some(bg_mask) = background_ecores_mask() else {
+        return;
+    };
+    // Restore the worker's original affinity on bulk loads. Its inherited
+    // mask may be narrower than the process-wide mask.
+    thread_local! {
+        static OLD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    let previous = OLD.get();
+    if ecores_only == (previous != 0) {
+        return;
+    }
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    let old = set(current_thread(), if ecores_only { bg_mask } else { previous });
+    if old == 0 {
+        tracing::debug!("thread placement: background affinity request declined");
+        return;
+    }
+    OLD.set(if ecores_only { old } else { 0 });
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if ecores_only && !LOGGED.swap(true, Relaxed) {
+        tracing::info!(
+            ecores = listed(bg_mask as u64),
+            count = bg_mask.count_ones(),
+            "thread placement: background decompression & in-world pipeline workers offloaded to E-cores (LARP_BG_ECORES=1)"
+        );
     }
 }
 
@@ -287,7 +374,7 @@ fn chosen() -> Option<usize> {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
         return None;
     }
-    let Some(better) = better() else {
+    let Some((better, fast)) = better() else {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return None;
     };
@@ -300,9 +387,11 @@ fn chosen() -> Option<usize> {
         );
         return None;
     }
+    BACKGROUND_MASK.store(spare_cores(allowed as u64, fast), Relaxed);
     tracing::info!(
         bound = listed(wanted),
         free = listed(allowed as u64),
+        background = ?background_ecores_mask().map(|m| listed(m as u64)),
         "thread placement: the title's threads and the layer's frame threads are bound to the host's better cores \
          as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, the host \
          libraries' threads) runs on all of the process's processors"
@@ -656,8 +745,8 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::{
-        CONSOLE_PROCESSORS, Mode, largest_cache_mask, module, parse_flush_denormals,
-        parse_keep_priority_boost, parse_mode,
+        CONSOLE_PROCESSORS, Mode, largest_cache_mask, module, parse_background_ecores,
+        parse_flush_denormals, parse_keep_priority_boost, parse_mode, spare_cores,
     };
     use std::ffi::OsStr;
 
@@ -809,5 +898,35 @@ mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
+    }
+
+    #[test]
+    fn spare_cores_selects_ecores_only_on_hybrid_cpus_with_enough_fast_and_slow_cores() {
+        // Hybrid CPU (e.g. 6P/12T fast + 8E slow -> 0xff000 spare E-cores).
+        assert_eq!(spare_cores(0x000f_ffff, 0x0000_0fff), 0x000f_f000);
+        // Exact threshold: 12 fast + 4 slow -> active.
+        assert_eq!(spare_cores(0xffff, 0x0fff), 0xf000);
+        // Fewer than 4 E-cores (3 slow) -> inactive.
+        assert_eq!(spare_cores(0x7fff, 0x0fff), 0);
+        // Uniform CPU (e.g. Ryzen 7 5700X 8c/16t: all cores in fastest class) -> instant no-op.
+        assert_eq!(spare_cores(0xffff, 0xffff), 0);
+        // Symmetric dual-CCD Ryzen (all 32 threads in fastest class) -> instant no-op.
+        assert_eq!(spare_cores(0xffff_ffff, 0xffff_ffff), 0);
+        // Process affinity restricting fast cores below 4 (3 fast + 4 slow) -> inactive.
+        assert_eq!(spare_cores(0xf007, 0x0fff), 0);
+        // Process affinity with exactly 4 fast + 4 slow -> active.
+        assert_eq!(spare_cores(0xf00f, 0x0fff), 0xf000);
+    }
+
+    #[test]
+    fn background_ecores_switch_defaults_on_and_honors_kill_switches() {
+        let on = |v: &str| parse_background_ecores(Some(OsStr::new(v)));
+        assert!(parse_background_ecores(None), "unset defaults on");
+        for value in ["1", "on", "ON", "true", "yes", "", " "] {
+            assert!(on(value), "{value:?} should keep LARP_BG_ECORES on");
+        }
+        for value in ["0", "off", "OFF", "false", "FALSE", "no", "NO", " 0\r", " off "] {
+            assert!(!on(value), "{value:?} should disable LARP_BG_ECORES");
+        }
     }
 }

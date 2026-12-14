@@ -56,6 +56,14 @@ struct Placement {
     size: u64,
 }
 
+#[cfg(test)]
+impl HeapDesc {
+    /// A shader-visible heap of `count` views.
+    pub(crate) fn views(count: u32) -> Self {
+        Self { kind: VIEWS_KIND, count, flags: SHADER_VISIBLE, nodes: 0 }
+    }
+}
+
 #[repr(C)]
 pub(crate) struct Heap {
     object: Object,
@@ -276,6 +284,52 @@ pub(crate) fn remake(handle: u64, by: host::By) {
     if let Some(Some(host)) = heap.host.get() {
         host.remake(index, handle, by);
     }
+}
+
+/// The view slots, as (title heap, index), that show a resource placed in
+/// one of `heaps`, by address those of replaced layouts of the title's alias
+/// pool (`crate::poolheap`), which their records do not name any more. The
+/// title releases the resources before it places the pool again, and writes
+/// its views into other slots; a slot it neither frees nor writes goes on
+/// showing one.
+pub(crate) fn slots_placed_in(heaps: &[usize]) -> Vec<(usize, u32)> {
+    let live = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut slots = Vec::new();
+    for &(start, _, at) in live.iter() {
+        // SAFETY: registered heaps are live (removed when dropped, which
+        // waits for the lock held here).
+        let heap = unsafe { &*(at as *const Heap) };
+        if let (Some(Some(host)), Some(step)) = (heap.host.get(), increment(heap.desc.kind)) {
+            let there = host.slots_placed_in(heaps, |index| start + u64::from(index) * u64::from(step));
+            slots.extend(there.into_iter().map(|index| (at, index)));
+        }
+    }
+    slots
+}
+
+/// Makes each of `slots` ([`slots_placed_in`]) again from its record, as a
+/// submission's drain does a buffer view, left null for the draw that reads
+/// it; null too if the record names no view, one that has ended, or a
+/// texture, whose view is made by what reads the slot next. One made again
+/// since it was found is left.
+/// How many let go of a resource in each of `heaps`. No submission in flight
+/// may read the slots.
+pub(crate) fn remake_placed_in(slots: &[(usize, u32)], heaps: &[usize]) -> Vec<usize> {
+    let live = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut let_go = vec![0; heaps.len()];
+    for &(at, index) in slots {
+        if !live.iter().any(|h| h.2 == at) {
+            continue;
+        }
+        // SAFETY: as in `slots_placed_in`.
+        let heap = unsafe { &*(at as *const Heap) };
+        if let (Some(Some(host)), Some(handle)) = (heap.host.get(), heap.handle(index))
+            && let Some(which) = host.remake_placed_in(index, handle, heaps)
+        {
+            let_go[which] += 1;
+        }
+    }
+    let_go
 }
 
 /// The title address of the top level that the structure view at `handle`
@@ -1229,7 +1283,7 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// stores it reads the record before or after, never a mix.
 #[repr(align(128))]
 struct Stripe(std::sync::atomic::AtomicU64);
-const STRIPES: usize = 64;
+const STRIPES: usize = 1024;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
 /// A stripe's word: the writes under way below this, the writes done in
 /// units of it.
@@ -2140,5 +2194,16 @@ mod tests {
         assert_eq!((rec.i, rec.generation, rec.carried), (7, 11, [100, 200, 300, 400, 500]));
         assert!(staged_record_from([0, 7, 11, 0, 0, 0, 0, 0]).is_none());
         assert!(view_from([0, 7, 11, 0, 0, 0, 0, 0]).is_none());
+    }
+
+    #[test]
+    fn record_seqlock_stripes_are_1024_cacheline_padded_and_linear() {
+        assert_eq!(super::STRIPES, 1024);
+        assert_eq!(std::mem::align_of::<super::Stripe>(), 128);
+        let first = super::stripe(0) as *const _ as usize;
+        let second = super::stripe(32) as *const _ as usize;
+        let wrap = super::stripe((super::STRIPES as u64) * 32) as *const _ as usize;
+        assert_ne!(first, second, "adjacent 32-byte descriptor slots use distinct stripes");
+        assert_eq!(first, wrap, "linear (handle >> 5) % STRIPES wraps at STRIPES slots");
     }
 }

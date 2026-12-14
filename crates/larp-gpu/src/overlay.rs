@@ -16,6 +16,7 @@
 
 mod font;
 pub mod perf;
+mod sensors;
 mod painted;
 pub mod panels;
 

@@ -111,7 +111,7 @@ fn normalized_quotients_are_nearest_for_every_code() {
 }
 
 #[cfg(windows)]
-mod gpu {
+pub(super) mod gpu {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
@@ -124,6 +124,33 @@ mod gpu {
     use crate::{io, ir, resource, structure};
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    /// SOP2 `op sdst, ssrc0, ssrc1`.
+    const fn sop2(op: u8, sdst: u8, ssrc0: u8, ssrc1: u8) -> u32 {
+        0x8000_0000
+            | (op as u32 & 0x7F) << 23
+            | (sdst as u32 & 0x7F) << 16
+            | (ssrc1 as u32) << 8
+            | ssrc0 as u32
+    }
+
+    /// SOPC `op ssrc0, ssrc1`.
+    const fn sopc(op: u8, ssrc0: u8, ssrc1: u8) -> u32 {
+        0xBF00_0000 | (op as u32 & 0x7F) << 16 | (ssrc1 as u32) << 8 | ssrc0 as u32
+    }
+
+    /// SOPP `op simm16` (signed branch offset in 32-bit words from PC+4).
+    const fn sopp(op: u8, simm16: i16) -> u32 {
+        0xBF80_0000 | (op as u32 & 0x7F) << 16 | (simm16 as u16) as u32
+    }
+
+    /// VOP3 `op dst, src0, src1, src2`.
+    const fn vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+        [
+            0xD400_0000 | (op as u32 & 0x3FF) << 16 | vdst as u32,
+            src0 as u32 & 0x1FF | (src1 as u32 & 0x1FF) << 9 | (src2 as u32 & 0x1FF) << 18,
+        ]
+    }
 
     /// SOP1 `s_mov_b32 sdst, src0`.
     const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
@@ -195,14 +222,25 @@ mod gpu {
     /// `ResourceHeap` parameter; the body sets `s7`), for descriptors the
     /// body picks from it.
     fn build_cs(body: &[u32], heap: bool) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, None, |_| {})
+        build_cs_full(body, heap, test_cs_io([1, 1, 1]), false, false, None, (|_| {}, |_| {}))
+    }
+
+    /// [`build_cs`] with assertion hooks on tracked [`resource::Resources`]
+    /// and [`lower::Lowered`].
+    fn build_cs_checked(
+        body: &[u32],
+        heap: bool,
+        check_res: impl FnOnce(&resource::Resources),
+        check_lowered: impl FnOnce(&lower::Lowered),
+    ) -> HostShader {
+        build_cs_full(body, heap, test_cs_io([1, 1, 1]), false, false, None, (check_res, check_lowered))
     }
 
     /// [`build_cs`] for `threads`, a wave64 program with `wave64`; `emitted`: through
     /// [`super::super::emit`] (its retries included, such as taking per-lane branches
     /// wave-wide), else lowered once.
     fn build_cs_with(body: &[u32], heap: bool, threads: [u32; 3], wave64: bool, emitted: bool) -> HostShader {
-        build_cs_full(body, heap, threads, wave64, emitted, None, |_| {})
+        build_cs_full(body, heap, test_cs_io(threads), wave64, emitted, None, (|_| {}, |_| {}))
     }
 
     fn build_cs_with_table_entry(
@@ -211,17 +249,23 @@ mod gpu {
         extra_uav: Option<u32>,
         check: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, extra_uav, check)
+        build_cs_full(body, heap, test_cs_io([1, 1, 1]), false, false, extra_uav, (|_| {}, check))
+    }
+
+    // A barrier can order global memory without using LDS. Only fixtures
+    // accessing shared memory should request it in COMPUTE_PGM_RSRC2.
+    fn test_cs_io(threads: [u32; 3]) -> ComputeIo {
+        ComputeIo { rsrc2: 5 << 1, threads } // user SGPRs s0..s4
     }
 
     fn build_cs_full(
         body: &[u32],
         heap: bool,
-        threads: [u32; 3],
+        compute: ComputeIo,
         wave64: bool,
         emitted: bool,
         extra_uav: Option<u32>,
-        check: impl FnOnce(&lower::Lowered),
+        checks: (impl FnOnce(&resource::Resources), impl FnOnce(&lower::Lowered)),
     ) -> HostShader {
         let mut words = vec![s_mov_b32(5, 0x80)];
         words.extend_from_slice(&s_load_dwordx4(8, 4));
@@ -263,10 +307,7 @@ mod gpu {
                 user_data: 4,
                 slot: 1,
             }],
-            io: StageIo::Cs(ComputeIo {
-                rsrc2: 5 << 1, // 5 user SGPRs: s0..s4
-                threads,
-            }),
+            io: StageIo::Cs(compute),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
         if let Some(table_offset_dwords) = extra_uav {
@@ -282,13 +323,14 @@ mod gpu {
                 slot: 2,
             });
             native.io = StageIo::Cs(ComputeIo {
-                rsrc2: 8 << 1, // 8 user SGPRs: s0..s7
-                threads,
+                rsrc2: (compute.rsrc2 & !(0x1f << 1)) | (8 << 1), // user SGPRs s0..s7
+                ..compute
             });
         }
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let st = structure::structure(&p).expect("structure");
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        (checks.0)(&res);
         let io = io::raise(&p, &native).expect("io::raise");
         if emitted {
             let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
@@ -311,7 +353,7 @@ mod gpu {
             mesh_stride: 0,
         })
         .expect("lower");
-        check(&l);
+        (checks.1)(&l);
         let shader = HostShader {
             stage: HwStage::Cs,
             dxil: l.dxil,
@@ -448,18 +490,23 @@ mod gpu {
     }
 
     /// What the view heap holds besides the raw view of the buffer at slot
-    /// 0: at `slot`, a typed view of `format` of 4 elements, and the host's
+    /// 0: at `slot`, a view of `format` (`view` says which), and the host's
     /// table of strides by slot ([`super::super::SLOT_STRIDES`]) its
-    /// `stride` there. An unordered view of the buffer from byte 64 (for
-    /// stores; the translation reads a view the program picks from the heap
-    /// and does not write as a shader resource), or with `read` a shader
-    /// resource view of other memory whose first two dwords are those.
+    /// `stride` there.
     #[derive(Clone, Copy)]
     struct Typed {
         slot: u32,
         format: DXGI_FORMAT,
         stride: u32,
-        read: Option<[u32; 2]>,
+        view: TestView,
+    }
+
+    /// The view at [`Typed::slot`].
+    #[derive(Clone, Copy)]
+    enum TestView {
+        Store,
+        Read([u32; 2]),
+        Texture { width: u32, levels: u16 },
     }
 
     /// Runs `shader` once per case (the case in its root constants) on
@@ -468,6 +515,66 @@ mod gpu {
     /// read zeros (the table's descriptor is the raw view at heap slot 0),
     /// but the table of strides, which holds `typed`'s.
     fn run(host: &Host, shader: &HostShader, cases: &[[u32; 4]], typed: Option<Typed>) -> Result<Vec<u32>, String> {
+        run_and_read(host, shader, cases, typed, 1)
+    }
+
+    pub(in crate::emit) fn wave_hosts(width: u32) -> Vec<(String, Host)> {
+        let mut hosts = Vec::new();
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(Default::default()).unwrap();
+            for index in 0.. {
+                let Ok(adapter) = factory.EnumAdapters1(index) else { break };
+                let desc = adapter.GetDesc1().unwrap();
+                if desc.Flags & 2 != 0 {
+                    continue;
+                }
+                let mut device: Option<ID3D12Device> = None;
+                if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+                    continue;
+                }
+                let device = device.unwrap();
+                let mut caps = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+                if device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS1,
+                        (&raw mut caps).cast(),
+                        size_of_val(&caps) as u32,
+                    )
+                    .is_err()
+                    || !caps.WaveOps.as_bool()
+                    || !(caps.WaveLaneCountMin..=caps.WaveLaneCountMax).contains(&width)
+                {
+                    continue;
+                }
+                let end = desc
+                    .Description
+                    .iter()
+                    .position(|&unit| unit == 0)
+                    .unwrap_or(desc.Description.len());
+                hosts.push((String::from_utf16_lossy(&desc.Description[..end]), Host { device }));
+            }
+        }
+        hosts
+    }
+
+    pub(in crate::emit) fn run_words(
+        host: &Host,
+        shader: &HostShader,
+        case: [u32; 4],
+        words: usize,
+    ) -> Result<Vec<u32>, String> {
+        run_and_read(host, shader, &[case], None, words)
+    }
+
+    fn run_and_read(
+        host: &Host,
+        shader: &HostShader,
+        cases: &[[u32; 4]],
+        typed: Option<Typed>,
+        words: usize,
+    ) -> Result<Vec<u32>, String> {
+        assert!((1..=1024).contains(&words));
+        let bytes = 4 * words as u64;
         let (root, pso) = host.compute_pipeline(shader)?;
         let device = &host.device;
         let n = cases.len() as u64;
@@ -485,9 +592,9 @@ mod gpu {
             let list: ID3D12GraphicsCommandList = device
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
                 .map_err(|e| e.to_string())?;
-            let target = buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let target = buffer(device, bytes.max(256), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             let zeros = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
-            let back = buffer(device, 4 * n.max(1), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            let back = buffer(device, bytes * n.max(1), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
             let heap: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -502,7 +609,7 @@ mod gpu {
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                     Buffer: D3D12_BUFFER_UAV {
                         FirstElement: 0,
-                        NumElements: 64,
+                        NumElements: words.max(64) as u32,
                         Flags: D3D12_BUFFER_UAV_FLAG_RAW,
                         ..Default::default()
                     },
@@ -519,12 +626,82 @@ mod gpu {
             let mut p = std::ptr::null_mut();
             strides.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
             std::ptr::write_bytes(p.cast::<u8>(), 0, 1 << 16);
-            let mut _source = None;
+            let mut _source = Vec::new();
             if let Some(t) = typed {
                 p.cast::<u32>().add(t.slot as usize).write(t.stride);
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + t.slot as usize * step };
-                match t.read {
-                    None => {
+                match t.view {
+                    TestView::Texture { width, levels } => {
+                        let desc = D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: u64::from(width),
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: levels,
+                            Format: t.format,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            ..Default::default()
+                        };
+                        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                        let mut tex: Option<ID3D12Resource> = None;
+                        device
+                            .CreateCommittedResource(
+                                &props,
+                                D3D12_HEAP_FLAG_NONE,
+                                &desc,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                None,
+                                &mut tex,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        let tex = tex.ok_or("a texture")?;
+                        for mip in 0..levels {
+                            let width = (width >> mip).max(1);
+                            let pitch = (4 * width).next_multiple_of(256);
+                            let up = buffer(
+                                device,
+                                u64::from(pitch),
+                                D3D12_HEAP_TYPE_UPLOAD,
+                                D3D12_RESOURCE_STATE_GENERIC_READ,
+                            );
+                            let mut q = std::ptr::null_mut();
+                            up.Map(0, None, Some(&mut q)).map_err(|e| e.to_string())?;
+                            for x in 0..width {
+                                q.cast::<f32>().add(x as usize).write(x as f32);
+                            }
+                            up.Unmap(0, None);
+                            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset: 0,
+                                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                    Format: t.format,
+                                    Width: width,
+                                    Height: 1,
+                                    Depth: 1,
+                                    RowPitch: pitch,
+                                },
+                            };
+                            let src = D3D12_TEXTURE_COPY_LOCATION {
+                                pResource: std::mem::transmute_copy(&up),
+                                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                            };
+                            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                                pResource: std::mem::transmute_copy(&tex),
+                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: mip.into() },
+                            };
+                            list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                            _source.push(up);
+                        }
+                        list.ResourceBarrier(&[transition(
+                            &tex,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        )]);
+                        device.CreateShaderResourceView(&tex, None, at);
+                        _source.push(tex);
+                    }
+                    TestView::Store => {
                         let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                             Format: t.format,
                             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
@@ -534,7 +711,7 @@ mod gpu {
                         };
                         device.CreateUnorderedAccessView(&target, None, Some(&view), at);
                     }
-                    Some(words) => {
+                    TestView::Read(words) => {
                         let b = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
                         let mut q = std::ptr::null_mut();
                         b.Map(0, None, Some(&mut q)).map_err(|e| e.to_string())?;
@@ -550,7 +727,7 @@ mod gpu {
                             },
                         };
                         device.CreateShaderResourceView(&b, Some(&view), at);
-                        _source = Some(b);
+                        _source.push(b);
                     }
                 }
             }
@@ -578,6 +755,15 @@ mod gpu {
                     1 if slot == super::super::SLOT_STRIDES => {
                         list.SetComputeRootShaderResourceView(param, strides.GetGPUVirtualAddress())
                     }
+                    1 if slot == super::super::SLOT_MEMORY => {
+                        let pages = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                        let mut data = std::ptr::null_mut();
+                        pages.Map(0, None, Some(&mut data)).map_err(|e| e.to_string())?;
+                        data.cast::<[u32; 2]>().write([1, 0]);
+                        pages.Unmap(0, None);
+                        list.SetComputeRootShaderResourceView(param, pages.GetGPUVirtualAddress());
+                        scratch.push(pages);
+                    }
                     1 => list.SetComputeRootShaderResourceView(param, zero_va),
                     _ => {
                         let b = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -593,6 +779,7 @@ mod gpu {
                     ud[u.index as usize] = match (u.root, u.slot) {
                         (RootType::Constants, 0) => case[u.dword as usize],
                         (RootType::Table, 1) | (RootType::ResourceHeap, 2) => 0,
+                        (RootType::Other(crate::emit::USER_MEMORY_BASE), 0) => 0,
                         (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
                         other => return Err(format!("unexpected user data {other:?}")),
                     };
@@ -604,7 +791,7 @@ mod gpu {
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                 )]);
-                list.CopyBufferRegion(&back, 4 * i as u64, &target, 0, 4);
+                list.CopyBufferRegion(&back, bytes * i as u64, &target, 0, bytes);
                 list.ResourceBarrier(&[transition(
                     &target,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -627,7 +814,7 @@ mod gpu {
             }
             let mut p = std::ptr::null_mut();
             back.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
-            let out = std::slice::from_raw_parts(p.cast::<u32>(), cases.len()).to_vec();
+            let out = std::slice::from_raw_parts(p.cast::<u32>(), words * cases.len()).to_vec();
             back.Unmap(0, None);
             Ok(out)
         }
@@ -846,11 +1033,11 @@ mod gpu {
         let mut wrong = Vec::new();
         for (format, stride, data) in views {
             for k in 0..2 {
-                for (what, slot, access, out, read) in [
-                    ("stored", 1u32, store, stores[k], None),
-                    ("loaded", 2, load, loads[k], Some(data)),
+                for (what, slot, access, out, view) in [
+                    ("stored", 1u32, store, stores[k], TestView::Store),
+                    ("loaded", 2, load, loads[k], TestView::Read(data)),
                 ] {
-                    let typed = Typed { slot, format, stride, read };
+                    let typed = Typed { slot, format, stride, view };
                     let case = [data[0], data[1], 0, 32 * slot];
                     run_cases_with(&program(access, out), &[case], Some(typed), |backend, _, got| {
                         let want = data[k];
@@ -864,6 +1051,251 @@ mod gpu {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn point_samples_on_a_texel_edge_read_the_texel_after_it() {
+        use super::super::by_hash::{Lowering, set_test_lowering};
+
+        struct Restore(Option<Lowering>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set_test_lowering(self.0);
+            }
+        }
+        let listed = Lowering { rounded_points: true, ..Lowering::default() };
+        let _restore = Restore(set_test_lowering(Some(listed)));
+        let typed = Typed {
+            slot: 1,
+            format: DXGI_FORMAT_R32_FLOAT,
+            stride: 0,
+            view: TestView::Texture { width: 80, levels: 3 },
+        };
+        let mut wrong = Vec::new();
+        for (lz, lod, bias, min_mip, max_mip, mip) in [
+            (false, 0.0f32, 0, 0, 2, 0),
+            (false, 2.0, 0, 0, 2, 2),
+            (false, 0.5, 0, 0, 2, 1),
+            (false, 0.0, 512, 0, 2, 2),
+            (false, 0.0, 0, 2, 2, 2),
+            (false, 2.0, 0, 0, 1, 1),
+            (false, 8.0, 0, 0, 12, 2),
+            (true, 0.0, 0, 0, 2, 0),
+            (true, 0.0, 512, 0, 2, 2),
+            (true, 0.0, 0, 2, 2, 2),
+        ] {
+            let mut body = vec![s_mov_b32(7, 0x80)];
+            body.extend([0x3D << 26 | 0x03 << 18 | 12 << 6 | 6 >> 1, 3 << 25]);
+            let words = [(20, 0x92), (21, min_mip << 8 | max_mip << 20), (22, 1 << 26 | bias)];
+            for (reg, word) in words {
+                body.extend([s_mov_b32(reg, 0xFF), word]);
+            }
+            body.push(s_mov_b32(23, 0x80));
+            let op: u32 = if lz { 0x27 } else { 0x24 };
+            body.extend([0x3C << 26 | op << 18 | 0x108, 1 | 3 << 16 | 5 << 21]);
+            let shader = build_cs_full(&body, true, test_cs_io([1, 1, 1]), false, true, None, (|_| {}, |_| {}));
+
+            let width = (80 >> mip) as u32;
+            let w = width as f32;
+            let case = |u: f32| [u.to_bits(), 0.5f32.to_bits(), lod.to_bits(), 32];
+            let below = [1024.0, 560.0, 480.0, 256.0];
+            let cases: Vec<_> = (0..width)
+                .map(|n| case(n as f32 * (1.0 / w)))
+                .chain((1..width).flat_map(|n| below.map(|d| case((n as f32 - 1.0 / d) / w))))
+                .collect();
+            let name = if lz { "_lz" } else { "_l" };
+            run_cases_with(&shader, &cases, Some(typed), |backend, [u, ..], got| {
+                let u = f32::from_bits(u);
+                let scaled = f64::from(u) * f64::from(width);
+                let texel = ((scaled * 256.0).round_ties_even() / 256.0).floor() as f32;
+                if got != texel.to_bits() {
+                    let got = f32::from_bits(got);
+                    wrong.push(format!(
+                        "{backend}: image_sample{name} lod={lod} bias={bias}/256 \
+                         range={min_mip}..{max_mip} mip={mip} u={u}: read {got}, expected {texel}"
+                    ));
+                }
+            });
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    fn integer_median_words(signed: bool, sources: [u16; 3]) -> [u32; 2] {
+        let opcode = if signed { 0x158 } else { 0x159 };
+        let [a, b, c] = sources.map(u32::from);
+        [0x35 << 26 | opcode << 16, a | b << 9 | c << 18]
+    }
+
+    #[test]
+    fn integer_median_with_one_extreme_matches_the_median_of_three() {
+        let cases = [
+            [0, u32::MAX, 0x8000_0000, 0],
+            [0x7fff_ffff, 0x8000_0000, 1, 0],
+            [5, 5, 3, 0],
+            [3, 5, 5, 0],
+            [5, 3, 5, 0],
+            [u32::MAX; 4],
+        ];
+        for signed in [false, true] {
+            let (floor, ceiling) = if signed {
+                (i32::MIN as u32, i32::MAX as u32)
+            } else {
+                (0, u32::MAX)
+            };
+            for wave64 in [false, true] {
+                for (slot, literal) in [
+                    (0, None),
+                    (1, Some(11)),
+                    (0, Some(floor)),
+                    (1, Some(floor)),
+                    (2, Some(floor)),
+                    (0, Some(ceiling)),
+                    (1, Some(ceiling)),
+                    (2, Some(ceiling)),
+                ] {
+                    let mut sources = [vgpr(1), vgpr(2), vgpr(3)];
+                    if literal.is_some() {
+                        sources[slot] = 255;
+                    }
+                    let mut body = integer_median_words(signed, sources).to_vec();
+                    body.extend(literal);
+                    let shader = build_cs_with(&body, false, [1, 1, 1], wave64, false);
+                    run_cases(&shader, &cases, |backend, [a, b, c, _], got| {
+                        let mut values = [a, b, c];
+                        if let Some(k) = literal {
+                            values[slot] = k;
+                        }
+                        values.sort_by_key(|&v| if signed { i64::from(v as i32) } else { i64::from(v) });
+                        assert_eq!(got, values[1], "{backend} signed={signed} sources={sources:?} wave64={wave64}");
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn integer_median_folds_constant_bounds_in_every_position() {
+        let cases = [0x8000_0000, u32::MAX, 0, 3, 4, 5, 0x7fff_ffff].map(|x| [x, 0, 0, 0]);
+        let (x, four, minus_one) = (vgpr(1), 132, 193);
+        for wave64 in [false, true] {
+            for signed in [false, true] {
+                for sources in [
+                    [x, four, minus_one],
+                    [x, minus_one, four],
+                    [four, x, minus_one],
+                    [minus_one, x, four],
+                    [four, minus_one, x],
+                    [minus_one, four, x],
+                ] {
+                    let body = integer_median_words(signed, sources);
+                    let shader = build_cs_with(&body, false, [1, 1, 1], wave64, false);
+                    run_cases(&shader, &cases, |backend, [value, ..], got| {
+                        let want = if signed {
+                            (value as i32).clamp(-1, 4) as u32
+                        } else {
+                            value.max(4)
+                        };
+                        assert_eq!(got, want, "{backend} signed={signed} sources={sources:?} wave64={wave64}");
+                    });
+                }
+                for (sources, expected) in [
+                    ([four, x, four], 4),
+                    ([four, minus_one, four], 4),
+                    ([four, minus_one, 128], if signed { 0 } else { 4 }),
+                ] {
+                    let body = integer_median_words(signed, sources);
+                    let shader = build_cs_with(&body, false, [1, 1, 1], wave64, false);
+                    run_cases(&shader, &cases, |backend, _, got| {
+                        assert_eq!(got, expected, "{backend} signed={signed} sources={sources:?} wave64={wave64}");
+                    });
+                }
+                let body = integer_median_words(signed, [x, 128, minus_one]);
+                let shader = build_cs_with(&body, false, [1, 1, 1], wave64, false);
+                run_cases(&shader, &cases, |backend, [value, ..], got| {
+                    let expected = if signed { (value as i32).clamp(-1, 0) as u32 } else { value };
+                    assert_eq!(got, expected, "{backend} signed={signed} wave64={wave64}");
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn med3_ieee_observes_signaling_nan_order_and_ignores_omod() {
+        let snan = 0x7F81_2345;
+        let neg_snan = 0xFF82_3456;
+        let neg_one = (-1.0f32).to_bits();
+        let neg_two = (-2.0f32).to_bits();
+        let (zero, quarter, half, one) = (0, 0.25f32.to_bits(), 0.5f32.to_bits(), 1.0f32.to_bits());
+        let samples = [
+            ([snan, neg_one, one, 0], [neg_one, neg_two], one),
+            ([neg_one, snan, one, 0], [neg_one, neg_two], one),
+            ([neg_one, one, snan, 0], [neg_one, neg_two], 0x7FC1_2345),
+            ([neg_snan, neg_one, one, 0], [neg_one, neg_two], one),
+            ([neg_one, neg_snan, one, 0], [neg_one, neg_two], one),
+            ([neg_one, one, neg_snan, 0], [neg_one, neg_two], 0xFFC2_3456),
+            ([neg_one, quarter, one, 0], [quarter, half], quarter),
+            ([neg_one, zero, one, 0], [zero, zero], zero),
+        ];
+        let inputs = samples.map(|(input, _, _)| input);
+        let [op, sources] = vop3(0x157, 0, vgpr(1), vgpr(2), vgpr(3));
+        for (guest_wave, wave64) in [(32, false), (64, true)] {
+            for (scale, omod) in [0, 1 << 27].into_iter().enumerate() {
+                for ieee in [0, 1] {
+                    let body = [0xBA80_0241, ieee, 0xBF80_0007, op, sources | omod];
+                    let shader = build_cs_with(&body, false, [1, 1, 1], wave64, true);
+                    run_cases(&shader, &inputs, |backend, input, actual| {
+                        let &(_, off, on) = samples.iter().find(|(bits, _, _)| *bits == input).unwrap();
+                        let expected = if ieee == 0 { off[scale] } else { on };
+                        assert_eq!(
+                            actual, expected,
+                            "{backend} guest wave{guest_wave} MODE.IEEE={ieee} scale={} inputs {input:08x?}: got {actual:08x}, expected {expected:08x}",
+                            1 << scale,
+                        );
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn med3_ieee_follows_sgpr_mode_writes() {
+        let one = 1.0f32.to_bits();
+        let neg_one = (-1.0f32).to_bits();
+        let snan = 0x7F81_2345;
+        let neg_snan = 0xFF82_3456;
+        let samples = [
+            ([snan, neg_one, one, 0], neg_one),
+            ([snan, neg_one, one, 1], one),
+            ([snan, neg_one, one, 0], neg_one),
+            ([snan, neg_one, one, 2], neg_one),
+            ([snan, neg_one, one, 3], one),
+            ([neg_one, one, neg_snan, 0], neg_one),
+            ([neg_one, one, neg_snan, 1], 0xFFC2_3456),
+        ];
+        let inputs = samples.map(|(input, _)| input);
+        let [med3, sources] = vop3(0x157, 0, vgpr(1), vgpr(2), vgpr(3));
+        let write_ieee = 0xB983_0241;
+        let wait = 0xBF80_0007;
+        let arithmetic = [write_ieee, wait, med3, sources];
+        let read_ieee = [write_ieee, wait, 0xB906_0241, vop1(0x001, 0, sgpr(6))];
+        for (guest_wave, wave64) in [(32, false), (64, true)] {
+            let build = |body: &[u32]| build_cs_with(body, false, [1, 1, 1], wave64, true);
+            run_cases(&build(&arithmetic), &inputs, |backend, input, actual| {
+                let &(_, expected) = samples.iter().find(|(bits, _)| *bits == input).unwrap();
+                assert_eq!(
+                    actual, expected,
+                    "{backend} guest wave{guest_wave} MED3 inputs {input:08x?}: got {actual:08x}, expected {expected:08x}",
+                );
+            });
+            run_cases(&build(&read_ieee), &inputs, |backend, input, actual| {
+                assert_eq!(
+                    actual,
+                    input[3] & 1,
+                    "{backend} guest wave{guest_wave} MODE.IEEE read after writing s3={:08x}",
+                    input[3],
+                );
+            });
+        }
     }
 
     mod lds_meet_all_tests {
@@ -1800,6 +2232,563 @@ mod gpu {
             }
         }
         assert!(saw_own_positive, "expected at least one wave64>32 on wave32-host case to run own_bits::find");
+    }
+
+    fn dot4_i8_reference(a: u32, b: u32, acc: u32) -> u32 {
+        let byte = |x: u32, i: u32| i32::from((x >> (8 * i)) as u8 as i8);
+        (0..4).fold(acc as i32, |s, i| s.wrapping_add(byte(a, i) * byte(b, i))) as u32
+    }
+
+    #[test]
+    fn integer_dot4_adds_signed_byte_products_with_wraparound() {
+        let dot4c = build_valu_cs(&[vop1(0x001, 0, vgpr(3)), 0x1A00_0501]);
+        let dot4 = build_valu_cs(&[0xCC16_4000, 0x1C0E_0501]);
+        let swapped = build_valu_cs(&[0xCC16_5000, 0x0C0E_0501]);
+        let low_twice = build_valu_cs(&[0xCC16_4000, 0x0C0E_0501]);
+        let cases: &[[u32; 4]] = &[
+            [0x0102_0304, 0x0506_0708, 10, 0],
+            [0x80FF_7F01, 0x80FF_7F01, 0, 0],
+            [0x7F7F_7F7F, 0x7F7F_7F7F, 0x7FFF_FFFF, 0],
+            [0x8080_8080, 0x7F7F_7F7F, 5, 0],
+            [0x12F3_C47A, 0xE5D6_0B91, 0xFFFF_FF00, 0],
+            [0x8080_8080, 0x8080_8080, 0, 0],
+            [0x8080_8080, 0x8080_8080, 0x7FFF_FFFF, 0],
+            [0x8000_0080, 0x80FF_8001, 0xFFFF_0000, 0],
+        ];
+        let shaders: [(&str, &HostShader, fn(u32) -> u32); 4] = [
+            ("v_dot4c_i32_i8", &dot4c, |b| b),
+            ("v_dot4_i32_i8", &dot4, |b| b),
+            ("v_dot4_i32_i8 swapped", &swapped, |b| b.rotate_left(16)),
+            ("v_dot4_i32_i8 low twice", &low_twice, |b| b & 0xFFFF | b << 16),
+        ];
+        for (label, shader, src1) in shaders {
+            run_cases(shader, cases, |backend, [a, b, acc, _], got| {
+                let want = dot4_i8_reference(a, src1(b), acc);
+                assert_eq!(
+                    got, want,
+                    "{backend}: {label}({a:#010x}, {b:#010x}, {acc:#010x}) = {got:#010x}, want {want:#010x}",
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn f16_narrowing_to_nearest_even_matches_its_model_on_the_gpu() {
+        let mut inputs = vec![
+            0x0000_0000, 0x0000_0001, 0x007F_FFFF, 0x0080_0000, 0x3300_0000, 0x3300_0001,
+            0x3380_0000, 0x387F_E000, 0x387F_F000, 0x3880_0000, 0x3F80_0000, 0x477F_E000,
+            0x477F_EFFF, 0x477F_F000, 0x4780_0000, 0x7F7F_FFFF, 0x7F80_0000, 0x7F80_0001,
+            0x7FC0_0000, 0x7FBF_E000, 0x7FFF_FFFF, 0x7FA0_2000,
+        ];
+        for h in (0u32..0x7C00).step_by(37).chain([0x3FF, 0x400, 0x7BFF]) {
+            let v = if h < 0x400 {
+                (h as f32 * 2f32.powi(-24)).to_bits()
+            } else {
+                (h & 0x3FF | 0x400) << 13 & 0x7F_FFFF | ((h >> 10) + 112) << 23
+            };
+            let tie = ((f32::from_bits(v) as f64 + 2f64.powi(((h >> 10).max(1) as i32) - 26)) as f32).to_bits();
+            for b in [v, tie] {
+                inputs.extend([b.wrapping_sub(1), b, b + 1]);
+            }
+        }
+        let inputs: Vec<u32> = inputs.iter().flat_map(|&x| [x, x | 0x8000_0000]).collect();
+        let cases: Vec<[u32; 4]> = inputs.iter().map(|&x| [x, 0, 0, 0]).collect();
+        let prev_native = lower::TEST_HOST_NATIVE_F16.replace(Some(false));
+        let prev_short = lower::TEST_F16_SHORT.replace(Some(true));
+        let shader = build_valu_cs(&[vop1(0x0A, 0, vgpr(1))]);
+        lower::TEST_F16_SHORT.set(prev_short);
+        lower::TEST_HOST_NATIVE_F16.set(prev_native);
+        let mut wrong = Vec::new();
+        run_cases(&shader, &cases, |label, [x, ..], got| {
+            let want = crate::emit::lower::f16_bits_rne_model(x, false);
+            if got & 0xFFFF != want && wrong.len() < 20 {
+                wrong.push(format!("{label}: {x:#010x} -> {:#06x}, want {want:#06x}", got & 0xFFFF));
+            }
+        });
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn global_float_atomic_batch_preserves_bits_and_shrinks_cfg() {
+        let build = |separate: bool, wave64: bool| {
+            let mut body = Vec::new();
+            for off in [4, 8, 12, 16] {
+                body.extend(buffer_store_dword(3, 8, off));
+            }
+            body.push(sopp(10, 0));
+            for (op, off, src) in [(63, 4, 4), (64, 8, 4), (63, 12, 4), (64, 16, 4), (64, 12, 3)] {
+                if separate {
+                    body.push(vop1(0x001, 4, sgpr(3)));
+                }
+                body.extend([(0x37 << 26) | (op << 18) | (2 << 14) | off, (125 << 16) | (src << 8) | 1]);
+            }
+            let mut counts = (0, 0);
+            let (shader, ops) = super::super::shader::recording(|| {
+                build_cs_full(
+                    &body,
+                    false,
+                    test_cs_io([1, 1, 1]),
+                    wave64,
+                    false,
+                    None,
+                    (|_| {}, |l| counts = l.blocks_and_phis),
+                )
+            });
+            let sites = ops.iter().filter(|op| *op == "atomicCompareExchange.i32").count();
+            assert_eq!(sites, if separate { 5 } else { 1 });
+            (shader, counts)
+        };
+        let values = [
+            0, 0x80000000, 0x40400000, 0xc0000000, 0x7f800000,
+            0xff800000, 1, 0x80000001, 0x7fc01234, 0xff801234,
+        ];
+        let cases: Vec<_> = values
+            .into_iter()
+            .flat_map(|a| values.into_iter().map(move |b| [0, 0, a, b]))
+            .collect();
+        let _one = super::super::host::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for wave64 in [false, true] {
+            let (single, before) = build(true, wave64);
+            let (batch, after) = build(false, wave64);
+            assert!(after.0 < before.0 && after.1 < before.1, "{before:?} -> {after:?}");
+            let mut ran = 0;
+            for (label, warp) in [("hardware", false), ("warp", true)] {
+                let Ok(host) = device(warp) else { continue };
+                let expected = run_and_read(&host, &single, &cases, None, 5).expect("single");
+                let actual = run_and_read(&host, &batch, &cases, None, 5).expect("batch");
+                for ((case, a), b) in cases
+                    .iter()
+                    .zip(expected.chunks_exact(5))
+                    .zip(actual.chunks_exact(5))
+                {
+                    assert_eq!(&a[1..], &b[1..], "{label} {case:x?}");
+                    if case[2..] == [0x40400000, 0xc0000000] {
+                        assert_eq!(&b[1..], &[case[3], case[2], case[2], case[2]]);
+                    }
+                }
+                ran += 1;
+            }
+            assert!(ran > 0, "no SM 6.6 device");
+        }
+    }
+
+    #[test]
+    fn p4_4_wave64_readfirstlane_cached_ballot_exec_halves() {
+        let _gpu_lock = super::super::host::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let sop1 = |op: u32, sdst: u8, src0: u8| -> u32 {
+            0xBE80_0000 | (u32::from(sdst) << 16) | (op << 8) | u32::from(src0)
+        };
+        let vopc = |op: u32, vsrc1: u8, src0: u16| -> u32 {
+            0x7C00_0000 | (op << 17) | (u32::from(vsrc1) << 9) | (u32::from(src0) & 0x1FF)
+        };
+        let body = |cmp: u32| -> Vec<u32> {
+            vec![
+                vopc(cmp, 0, 0),
+                s_and_saveexec_vcc64(20),
+                sop1(0x10, 23, 106),
+                vop1(0x002, 22, vgpr(0)),
+                sop1(0x04, 126, 20),
+                sop2(0x1E, 23, 23, 128 + 8),
+                sop2(0x10, 22, 22, 23),
+                vop1(0x001, 0, sgpr(22)),
+            ]
+        };
+        struct ResetWave32(Option<bool>);
+        impl Drop for ResetWave32 {
+            fn drop(&mut self) {
+                lower::TEST_HOST_WAVE32.set(self.0);
+            }
+        }
+        let _wave_reset = ResetWave32(lower::TEST_HOST_WAVE32.replace(Some(true)));
+        let ge = super::super::shader::recording(|| {
+            build_cs_with(&body(0xC3), false, [64, 1, 1], true, false)
+        })
+        .0;
+        let lt = super::super::shader::recording(|| {
+            build_cs_with(&body(0xC4), false, [64, 1, 1], true, false)
+        })
+        .0;
+        let ge_cases = [[10u32, 0, 0, 0], [40, 0, 0, 0], [64, 0, 0, 0]];
+        let ge_expected = [10u32 | (54 << 8), 40 | (24 << 8), 0];
+        let lt_cases = [[20u32, 0, 0, 0], [0, 0, 0, 0], [64, 0, 0, 0]];
+        let lt_expected = [20u32 << 8, 0, 64 << 8];
+        let host = match device(false) {
+            Ok(h) => h,
+            Err(_) => return,
+        };
+        let mut opts1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        let supports_wave32 = unsafe {
+            host.device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS1,
+                    std::ptr::from_mut(&mut opts1).cast(),
+                    std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>() as u32,
+                )
+                .is_ok()
+        } && opts1.WaveLaneCountMin <= 32
+            && opts1.WaveLaneCountMax >= 32;
+        if !supports_wave32 {
+            return;
+        }
+        let got = run(&host, &ge, &ge_cases, None).expect("cached readfirstlane, s0 <= v0");
+        assert_eq!(got, ge_expected, "cached-ballot readfirstlane, lanes s0..63");
+        let got = run(&host, &lt, &lt_cases, None).expect("cached readfirstlane, s0 > v0");
+        assert_eq!(got, lt_expected, "cached-ballot readfirstlane, lanes 0..s0");
+    }
+
+    #[test]
+    fn entry_barrier_then_scalar_join_is_not_a_loop() {
+        let words = [
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc64(20),
+            s_cbranch_execz(1),
+            S_BARRIER,
+            s_or_exec64(20),
+            s_mov_b32(16, 129),
+            v_cmp_eq_v0(32),
+            s_and_saveexec_vcc64(20),
+            s_cbranch_execz(1),
+            s_mov_b32(16, 130),
+            s_or_exec64(20),
+            vop1(1, 0, 16),
+        ];
+        let code = words
+            .iter()
+            .copied()
+            .chain([S_ENDPGM])
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let p = ir::build(&code, true, 8).unwrap();
+        let mut rewritten = ir::reconverge_entry_barrier(&p).unwrap();
+        let st = structure::structure(&rewritten).unwrap();
+        let wide = lower::escaping_execz_branches(&rewritten, &st);
+        assert_eq!(wide.len(), 1);
+        assert!(!lower::unsafe_scalar_widening(&rewritten, &wide));
+        let end = rewritten.blocks.iter_mut().find(|b| b.exit == ir::Exit::End).unwrap();
+        end.exit = ir::Exit::Jump(0);
+        assert!(lower::unsafe_scalar_widening(&rewritten, &wide));
+        for wave32 in [true, false] {
+            let was = lower::TEST_HOST_WAVE32.replace(Some(wave32));
+            build_cs_with(&words, false, [128, 1, 1], true, true);
+            lower::TEST_HOST_WAVE32.set(was);
+        }
+    }
+
+    #[test]
+    fn non_entry_scalar_join_cannot_widen_over_a_group_barrier() {
+        let words = [
+            s_mov_b32(16, 129),
+            0xbf06_8000,
+            0xbf84_0001,
+            vop1(1, 2, 128),
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc64(20),
+            s_cbranch_execz(2),
+            s_mov_b32(16, 130),
+            S_BARRIER,
+            s_or_exec64(20),
+            vop1(1, 5, 16),
+            S_ENDPGM,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 8,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo {
+                threads: [128, 1, 1],
+                rsrc2: 1 << 15,
+            }),
+            code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+        };
+        let p = ir::build(&native.code, true, 8).unwrap();
+        assert!(ir::reconverge_entry_barrier(&p).is_none());
+        let st = structure::structure(&p).unwrap();
+        let wide = lower::escaping_execz_branches(&p, &st);
+        assert_eq!(wide.len(), 1);
+        assert!(!wide.contains(&0));
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let c = crate::dxbc::Container {
+            digest: [0; 16],
+            version: (0, 0),
+            size: 0,
+            parts: Vec::new(),
+            raw: &[],
+        };
+        for host_wave32 in [true, false] {
+            let was = lower::TEST_HOST_WAVE32.replace(Some(host_wave32));
+            let result = super::super::emit(&c, &native, &p, &st, &io, &res);
+            lower::TEST_HOST_WAVE32.set(was);
+            assert!(
+                matches!(
+                    result,
+                    Err(crate::ShaderError::Unsupported {
+                        what: "a wave-wide EXECZ branch can bypass a group barrier",
+                        ..
+                    })
+                ),
+                "host_wave32={host_wave32}: {:?}",
+                result.err()
+            );
+        }
+    }
+
+    #[test]
+    fn single_guard_scalar_and_barrier_preserve_both_wave_decisions() {
+        let body = [
+            s_mov_b32(16, 129),
+            v_cmp_eq_v0(32),
+            s_and_saveexec_vcc64(20),
+            s_cbranch_execz(2),
+            s_mov_b32(16, 130),
+            S_BARRIER,
+            s_or_exec64(20),
+            vop1(1, 0, 16),
+        ];
+        for host_wave32 in [true, false] {
+            let (_, widened) = translated(&body, 128, true, host_wave32);
+            assert_eq!(widened, 2, "host_wave32={host_wave32}");
+        }
+    }
+
+    #[test]
+    fn execz_scalar_and_group_barrier_readback() {
+        let _lock = super::super::host::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for width in [32, 64] {
+            let hosts = wave_hosts(width);
+            if hosts.is_empty() {
+                eprintln!("EXECZ readback skipped: no D3D12 adapter supporting wave{width}");
+                continue;
+            }
+            let previous = lower::TEST_HOST_WAVE32.replace(Some(width == 32));
+            for (adapter, host) in hosts {
+                for (selected, barrier) in [0, 32, 64, 255]
+                    .into_iter()
+                    .flat_map(|lane| [(lane, false), (lane, true)])
+                {
+                    let compare = if selected == 255 {
+                        0x7d84_00c1
+                    } else {
+                        v_cmp_eq_v0(selected)
+                    };
+                    let mut words = vec![
+                        s_mov_b32(16, 129),
+                        compare,
+                        s_and_saveexec_vcc64(20),
+                        s_cbranch_execz(1 + u32::from(barrier)),
+                        s_mov_b32(16, 130),
+                    ];
+                    if barrier {
+                        words.push(S_BARRIER);
+                    }
+                    words.extend([s_or_exec64(20), vop1(1, 5, 16), 0x340c_0082]);
+                    let mut store = mubuf(0x1c, 5, 6, 8, false, 4);
+                    store[0] |= 1 << 12;
+                    words.extend(store);
+                    let shader = build_cs_with(&words, false, [128, 1, 1], true, true);
+                    let result = run_words(&host, &shader, [0; 4], 129).unwrap();
+                    for lane in 0..128 {
+                        assert_eq!(
+                            result[lane + 1],
+                            if lane as u32 / 64 == selected / 64 { 2 } else { 1 },
+                            "{adapter} {width} selected {selected} barrier {barrier} lane {lane}"
+                        );
+                    }
+                }
+                let mut body = vec![
+                    0x340c_0082, 0x3a0e_00c0, 0x340e_0e82, 0xd834_0000, 0x0000_0006, 0x360a_0081,
+                    0x7d84_0a80, s_and_saveexec_vcc64(20), s_cbranch_execz(1), S_BARRIER,
+                    s_or_exec64(20), 0xd8d8_0000, 0x0500_0007, 0xbf8c_c07f,
+                ];
+                let mut store = mubuf(0x1c, 5, 6, 8, false, 4);
+                store[0] |= 1 << 12;
+                body.extend(store);
+                let mut compute = test_cs_io([128, 1, 1]);
+                compute.rsrc2 |= 1 << 15;
+                let shader = build_cs_full(&body, false, compute, true, true, None, (|_| {}, |_| {}));
+                let result = run_words(&host, &shader, [0; 4], 129).unwrap();
+                for lane in 0..128 {
+                    assert_eq!(result[lane + 1], (lane ^ 64) as u32, "{adapter} {width} lane {lane}");
+                }
+            }
+            lower::TEST_HOST_WAVE32.set(previous);
+        }
+    }
+
+    #[test]
+    fn a_scalar_branch_inside_an_outer_per_lane_skip_stays_uniform_without_widening() {
+        let mut cs_body = Vec::new();
+        cs_body.extend_from_slice(&s_load_dwordx4(12, 4));
+        cs_body.extend([
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(6),
+            0xBF00_0000 | 0x06 << 16 | 128 << 8,
+            0xBF80_0000 | 4 << 16 | 2,
+        ]);
+        cs_body.extend_from_slice(&s_load_dwordx4(12, 4));
+        cs_body.extend_from_slice(&buffer_store_dword(0, 12, 4));
+        cs_body.push(s_or_exec(20));
+
+        for threads in [32, 128] {
+            let (handles, widened) = translated(&cs_body, threads, false, true);
+            assert_eq!(widened, 0, "{threads} threads: {handles:?}");
+            assert!(all_uniform(&handles), "{threads} threads: {handles:?}");
+        }
+
+        let mut ms_body = Vec::new();
+        ms_body.extend_from_slice(&s_load_dwordx4(16, 8));
+        ms_body.extend([
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(6),
+            0xBF00_0000 | 0x06 << 16 | 128 << 8 | 8,
+            0xBF80_0000 | 4 << 16 | 2,
+        ]);
+        ms_body.extend_from_slice(&s_load_dwordx4(16, 8));
+        ms_body.extend_from_slice(&buffer_store_dword(0, 16, 4));
+        ms_body.push(s_or_exec(20));
+        let ms_handles = mesh_handles_of(&ms_body);
+        assert!(all_uniform(&ms_handles), "{ms_handles:?}");
+    }
+
+    #[test]
+    fn a_branch_on_an_escaping_per_lane_scalar_is_not_mistaken_for_a_uniform_join() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&s_load_dwordx4(12, 4));
+        body.extend([
+            s_mov_b32(16, 128),
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(1),
+            s_mov_b32(16, 129),
+            s_or_exec(20),
+            v_cmp_eq_v0(1),
+            s_and_saveexec_vcc(21),
+            s_cbranch_execz(6),
+            0xBF00_0000 | 0x06 << 16 | 128 << 8 | 16,
+            0xBF80_0000 | 4 << 16 | 2,
+        ]);
+        body.extend_from_slice(&s_load_dwordx4(12, 4));
+        body.extend_from_slice(&buffer_store_dword(0, 12, 4));
+        body.push(s_or_exec(21));
+
+        let (handles_1w, widened_1w) = translated(&body, 32, false, true);
+        assert!(widened_1w >= 1, "expected widening on 1-wave CS: {handles_1w:?}");
+        assert!(all_uniform(&handles_1w), "{handles_1w:?}");
+
+        let (handles_4w, widened_4w) = translated(&body, 128, false, true);
+        assert_eq!(widened_4w, 0, "{handles_4w:?}");
+        assert!(
+            handles_4w.iter().any(|&(_, nonuniform)| nonuniform),
+            "expected non-uniform handle on multi-wave CS: {handles_4w:?}"
+        );
+    }
+
+    #[test]
+    fn multiple_sequential_per_lane_descriptor_joins_widen_in_a_single_pass() {
+        let mut body = Vec::new();
+        for k in 0..4u32 {
+            body.extend([v_cmp_eq_v0(k), s_and_saveexec_vcc(20), s_cbranch_execz(2)]);
+            body.extend_from_slice(&s_load_dwordx4(8, 4));
+            body.push(s_or_exec(20));
+            body.extend_from_slice(&buffer_store_dword(0, 8, (4 * (k + 1)) as u16));
+        }
+        super::super::WIDEN_PASSES.set(0);
+        let (handles, widened) = handles_of(&body);
+        assert_eq!(widened, 4, "{handles:?}");
+        assert_eq!(super::super::WIDEN_PASSES.get(), 1, "expected 1 widened pass");
+        assert!(all_uniform(&handles), "{handles:?}");
+    }
+
+    #[test]
+    fn composite_slot_word_select_and_phi_cache_and_resolve_max_joins() {
+        let scalar_select_body = |elem: u32, access: &[u32], out: &[u32]| {
+            let mut body = vec![s_mov_b32(7, 0x80), vop1(0x001, 5, 128 + elem as u16)];
+            body.extend(s_load_dwordx4_at(12, 6, 3));
+            body.extend(s_load_dwordx4_at(16, 6, 2));
+            body.push(sopc(0x07, 3, 0x80));
+            for k in 0..4u8 {
+                body.push(sop2(0x0A, 20 + k, 12 + k, 16 + k));
+            }
+            body.extend_from_slice(access);
+            body.extend_from_slice(out);
+            body
+        };
+        let scalar_phi_body = |elem: u32, access: &[u32], out: &[u32]| {
+            let then_load = s_load_dwordx4_at(20, 6, 3);
+            let else_load = s_load_dwordx4_at(20, 6, 2);
+            let then_words = (then_load.len() + 1) as i16;
+            let else_words = else_load.len() as i16;
+            let mut body = vec![s_mov_b32(7, 0x80), vop1(0x001, 5, 128 + elem as u16)];
+            body.push(sopc(0x07, 3, 0x80));
+            body.push(sopp(0x04, then_words));
+            body.extend(then_load);
+            body.push(sopp(0x02, else_words));
+            body.extend(else_load);
+            body.extend_from_slice(access);
+            body.extend_from_slice(out);
+            body
+        };
+        let single_d16 = mubuf(0x83, 6, 5, 20, true, 0);
+        let out = [vop1(0x001, 0, vgpr(6))];
+        for (label, use_phi) in [("Select", false), ("Phi", true)] {
+            let body = if use_phi {
+                scalar_phi_body(0, &single_d16, &out)
+            } else {
+                scalar_select_body(0, &single_d16, &out)
+            };
+            build_cs_checked(
+                &body,
+                true,
+                |res| {
+                    assert!(
+                        res.descriptors.iter().any(|d| if use_phi {
+                            matches!(d.source, resource::Source::Phi { .. })
+                        } else {
+                            matches!(d.source, resource::Source::Select { .. })
+                        }),
+                        "{label}: unexpected descriptors {:?}",
+                        res.descriptors
+                    );
+                },
+                |lowered| {
+                    assert_eq!(lowered.slot_word_composites_emitted, 1, "{label}");
+                    assert_eq!(lowered.slot_word_loads_emitted, 2, "{label}");
+                },
+            );
+        }
+        let make_phi_chain = |levels: u8| {
+            let mut body = vec![s_mov_b32(7, 0x80), vop1(0x001, 5, 128 + 1)];
+            body.extend(s_load_dwordx4_at(20, 6, 2));
+            for step in 0..levels {
+                let then_load = s_load_dwordx4_at(20, 6, 3);
+                body.push(sopc(0x07, 3, 0x80 + step));
+                body.push(sopp(0x04, then_load.len() as i16));
+                body.extend(then_load);
+            }
+            body.extend_from_slice(&mubuf(0x83, 6, 5, 20, true, 0));
+            body.extend_from_slice(&[vop1(0x001, 0, vgpr(6)), vop1(0x001, 0, vgpr(6))]);
+            body
+        };
+        build_cs_checked(
+            &make_phi_chain(8),
+            true,
+            |res| {
+                assert!(res.descriptors.iter().any(|d| matches!(d.source, resource::Source::Phi { .. })));
+            },
+            |lowered| {
+                assert_eq!(lowered.slot_word_composites_emitted, 8);
+            },
+        );
     }
 
     mod div_chain_tests {

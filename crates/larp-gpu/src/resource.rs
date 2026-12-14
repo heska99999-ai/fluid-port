@@ -1365,6 +1365,8 @@ pub(crate) struct HostTexture {
     /// in, which holds the views' reads and the copies out of it). None
     /// for a title texture's host copy.
     rest: Option<u32>,
+    /// It lies in the alias pool's heap (`crate::poolheap::pooled`).
+    pooled: bool,
 }
 
 /// Sentinel stored in [`HostTexture::fast_layout`] when per-subresource layouts
@@ -1780,6 +1782,28 @@ pub(crate) fn cast_at(
     }
 }
 
+/// Whether `texture` is the host copy of the title texture the host writes
+/// at `address`. Makes none, and waits for none being made, which is then
+/// taken for `texture`.
+pub(crate) fn written_is(address: u64, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
+    // Under the table's lock to the end: a texture leaves it before it is
+    // freed.
+    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(&at) = targets.get(&address) else { return false };
+    let host = &resource(at as This).host;
+    if let Some((copy, _)) = host.made.get() {
+        return copy.texture == *texture;
+    }
+    // (Not waited for: `made_init` is held over a copy's making, which takes
+    // the table's lock.)
+    let _init = match host.made_init.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return true,
+    };
+    host.made.get().is_some_and(|(copy, _)| copy.texture == *texture)
+}
+
 /// Whether `this` is a texture [`texture_at`] made for views placed in
 /// memory (not a title object).
 pub(crate) fn made_for_views(this: This) -> bool {
@@ -1890,7 +1914,7 @@ fn hosted_ref<'a>(this: This, make: bool) -> Option<&'a Made> {
         Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
         _ => 0,
     };
-    let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
+    let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, None) else {
         r.host.refused.store(true, Relaxed);
         return None;
     };
@@ -2216,6 +2240,7 @@ impl HostTexture {
             fast_layout: std::sync::atomic::AtomicU32::new(layout),
             layouts: std::sync::Mutex::new(Layouts::new(layout)),
             shape: shape_of(&texture, &desc),
+            pooled: crate::poolheap::pooled(&texture),
             texture,
             bytes,
             flags: desc.Flags.0 as u32,
@@ -2253,6 +2278,12 @@ impl HostTexture {
     /// ([`HostTexture::rest`]).
     pub(crate) fn rest(&self) -> Option<u32> {
         self.rest
+    }
+
+    /// Whether it lies in the alias pool's heap, where its memory may be
+    /// other members' too.
+    pub(crate) fn pooled(&self) -> bool {
+        self.pooled
     }
 
     /// Returns the texture's layouts as barrier ranges in an allocated Vec.
@@ -2520,27 +2551,47 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
     d
 }
 
-fn parse_committed_rt_placed_test(raw: Option<&str>) -> bool {
-    raw.map(str::trim).is_some_and(|v| {
-        v == "1"
-            || v.eq_ignore_ascii_case("on")
-            || v.eq_ignore_ascii_case("true")
-            || v.eq_ignore_ascii_case("yes")
-    })
+/// Dedicated VRAM ceiling at or below which `#4573` (`LARP_COMMITTED_RT_PLACED_TEST`)
+/// defaults ON on native Windows non-AMD GPUs (`12 GiB`, recovering ~1-2 GiB of
+/// WDDM committed RT/DS overhead on 8/10/12 GB cards).
+const COMMITTED_RT_PLACED_DEFAULT_MAX_VRAM: u64 = 12 << 30;
+
+/// Resolves `#4573` (`LARP_COMMITTED_RT_PLACED_TEST`):
+/// - Explicit env override (`larp_core::switch::get`) always wins.
+/// - When unset, defaults ON on native Windows non-AMD adapters with dedicated
+///   VRAM `<= 12 GiB`, and OFF on `> 12 GiB` adapters, AMD, or Wine.
+fn resolve_committed_rt_placed(
+    override_val: Option<bool>,
+    adapter_vram: u64,
+    is_amd: bool,
+    on_wine: bool,
+) -> bool {
+    if let Some(explicit) = override_val {
+        return explicit;
+    }
+    !on_wine && !is_amd && adapter_vram > 0 && adapter_vram <= COMMITTED_RT_PLACED_DEFAULT_MAX_VRAM
 }
 
-/// Opt-in `#4573`: allocate standalone committed render/depth targets as placed
+/// `#4573`: allocate standalone committed render/depth targets as placed
 /// resources inside dedicated `ALLOW_ONLY_RT_DS_TEXTURES` heaps instead of
-/// `CreateCommittedResource3` (`LARP_COMMITTED_RT_PLACED_TEST`, default OFF).
-fn committed_rt_placed_test() -> bool {
+/// `CreateCommittedResource3` (`LARP_COMMITTED_RT_PLACED_TEST`; default ON on
+/// native Windows non-AMD GPUs `<= 12 GiB`, overrideable via `=0`/`=1`).
+fn committed_rt_placed_test(host: &crate::host::Host) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_committed_rt_placed_test(
-            std::env::var("LARP_COMMITTED_RT_PLACED_TEST").ok().as_deref(),
+        let override_val = larp_core::switch::get("LARP_COMMITTED_RT_PLACED_TEST");
+        let vram = host.adapter_memory();
+        let on = resolve_committed_rt_placed(
+            override_val,
+            vram,
+            host.is_amd(),
+            crate::host::on_wine(),
         );
         if on {
             tracing::info!(
-                "resource: LARP_COMMITTED_RT_PLACED_TEST=1 — allocating standalone RT/DS textures as placed resources in dedicated RT/DS heaps"
+                vram_mb = vram >> 20,
+                explicit = override_val.is_some(),
+                "resource: LARP_COMMITTED_RT_PLACED_TEST active — allocating standalone RT/DS textures as placed resources in dedicated RT/DS heaps"
             );
         }
         on
@@ -2573,6 +2624,7 @@ fn host_texture(
     clear: *const c_void,
     title: Option<&[u32]>,
     at: usize,
+    placed_bytes: Option<&mut u64>,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
@@ -2624,7 +2676,10 @@ fn host_texture(
     let Some(title) = title else {
         let _zone = larp_tracy::zone!("host texture: placed in a heap");
         let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
-        let texture = crate::texheap::texture(host, (&raw const d).cast(), state)?;
+        let (texture, bytes) = crate::texheap::texture_with_bytes(host, (&raw const d).cast(), state)?;
+        if let Some(out) = placed_bytes {
+            *out = bytes;
+        }
         name(&texture, false);
         crate::host::note_texture(what, &texture);
         return Some((texture, Box::default()));
@@ -2654,7 +2709,7 @@ fn host_texture(
     let pooled = std::cell::Cell::new(false);
     let placed_rt_heap: std::cell::RefCell<Option<ID3D12Heap>> = std::cell::RefCell::new(None);
     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
-    let try_placed_rt = in_pool.is_none() && committed_rt_placed_test() && is_committed_rt_candidate(&d);
+    let try_placed_rt = in_pool.is_none() && committed_rt_placed_test(host) && is_committed_rt_candidate(&d);
     let make = |casts: &[u32]| {
         *placed_rt_heap.borrow_mut() = None;
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
@@ -3552,11 +3607,16 @@ pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graph
 }
 
 /// A host texture for a texture the title placed in memory, with the
-/// resource description `desc` (words), made in the copy destination state.
-pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+/// resource description `desc` (words), made in the copy destination state,
+/// together with the placed allocation size reported by `crate::texheap`.
+pub(crate) fn placed_host_texture(
+    desc: &[u32; 14],
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
     const COPY_DEST: u32 = 0x400;
     let d = placed_resource_desc(desc);
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _)| t)
+    let mut bytes = 0u64;
+    let (texture, _) = host_texture(&d, COPY_DEST, std::ptr::null(), None, 0, Some(&mut bytes))?;
+    Some((texture, bytes))
 }
 
 /// Textures the title placed in its own memory and views without a
@@ -4771,13 +4831,36 @@ mod resource_desc1_tests {
     }
 
     #[test]
-    fn committed_rt_placed_test_defaults_off_and_filters_rt_ds_textures() {
-        assert!(!parse_committed_rt_placed_test(None));
-        assert!(!parse_committed_rt_placed_test(Some("")));
-        assert!(!parse_committed_rt_placed_test(Some("0")));
-        assert!(!parse_committed_rt_placed_test(Some("false")));
+    fn committed_rt_placed_test_defaults_on_for_12gb_native_nvidia_and_respects_overrides() {
+        const GIB: u64 = 1 << 30;
+        // Unset env: default ON for <= 12 GiB native Windows non-AMD GPUs (e.g. RTX 5070 12 GB).
+        assert!(resolve_committed_rt_placed(None, 8 * GIB, false, false));
+        assert!(resolve_committed_rt_placed(None, 11_943 << 20, false, false));
+        assert!(resolve_committed_rt_placed(None, 12 * GIB, false, false));
+        // Unset env: default OFF for > 12 GiB, unknown VRAM, AMD, or Wine.
+        assert!(!resolve_committed_rt_placed(None, 16 * GIB, false, false));
+        assert!(!resolve_committed_rt_placed(None, 0, false, false));
+        assert!(!resolve_committed_rt_placed(None, 12 * GIB, true, false));
+        assert!(!resolve_committed_rt_placed(None, 12 * GIB, false, true));
+        // Explicit overrides always win over platform/VRAM defaults.
+        assert!(!resolve_committed_rt_placed(Some(false), 12 * GIB, false, false));
+        assert!(resolve_committed_rt_placed(Some(true), 24 * GIB, true, true));
+
+        // Verify switch::get_in trims and parses off-words cleanly.
+        assert_eq!(larp_core::switch::get_in("LARP_COMMITTED_RT_PLACED_TEST", None), None);
+        for off in ["", "0", " 0 ", "off", "OFF", "false", "FALSE", "no"] {
+            assert_eq!(
+                larp_core::switch::get_in("LARP_COMMITTED_RT_PLACED_TEST", Some(std::ffi::OsStr::new(off))),
+                Some(false),
+                "{off:?} should disable"
+            );
+        }
         for on in ["1", "on", "ON", "true", "TRUE", "yes", " 1 "] {
-            assert!(parse_committed_rt_placed_test(Some(on)), "{on:?} should enable");
+            assert_eq!(
+                larp_core::switch::get_in("LARP_COMMITTED_RT_PLACED_TEST", Some(std::ffi::OsStr::new(on))),
+                Some(true),
+                "{on:?} should enable"
+            );
         }
 
         let mut d = ResourceDesc {

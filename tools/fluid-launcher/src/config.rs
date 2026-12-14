@@ -52,11 +52,17 @@ pub struct LauncherConfig {
     pub upscaler: String,
     pub upscaler_scale: String,
     pub dlss_preset: String,
+    pub ray_reconstruction: String,
+    pub rr_preset: String,
+    pub anisotropy: String,
+    pub mip_bias: String,
     pub frame_generation: String,
     pub frame_generator: String,
     pub fg_backend: String,
     pub reflex: String,
     pub reflex_sleep: bool,
+    #[serde(default = "default_frame_warp")]
+    pub frame_warp: String,
     pub sharpening: String,
     pub plane_filter: bool,
     pub turn_limit: bool,
@@ -64,7 +70,7 @@ pub struct LauncherConfig {
     pub skip_intro: bool,
     pub perf_overlay: String,
 
-    // VRAM 12 GB & GPU (Pack 8-12)
+    // VRAM 8–24 GB & GPU (Pack 8–21.1)
     pub texheap_pack: bool,
     pub kept_by_heap: bool,
     pub card_reserve: String,
@@ -77,13 +83,15 @@ pub struct LauncherConfig {
     pub driver_cache_trim: bool,
     pub rt_fast_trace: bool,
     pub residency_priority: bool,
-    // Pack 12–14
+    // Pack 12–21.1
     pub committed_rt_placed_test: bool,
     pub alias_direct: bool,
     pub arena_keep: bool,
     pub share_pool: bool,
     pub card_heap_mb: String,
     pub stream_small_reserve: bool,
+    pub heap_direct: String,
+    pub object_direct: String,
 
     // CPU, Audio & Gameplay
     pub record_priority: bool,
@@ -95,6 +103,7 @@ pub struct LauncherConfig {
     pub weather_fix: bool,
     pub cull_first: bool,
     pub async_pipelines: bool,
+    pub submit_ahead: bool,
     pub stage_profile: bool,
     pub card_times: bool,
     pub lds_meet_all: bool,
@@ -121,7 +130,7 @@ impl Default for LauncherConfig {
             cache_dir: String::new(),
             data_dir: String::new(),
             console: "series-x".to_owned(),
-            stream_budget_mb: "4800".to_owned(),
+            stream_budget_mb: "4200".to_owned(),
             card_budget_mb: String::new(),
             resolution: "default".to_owned(),
             display_mode: "borderless".to_owned(),
@@ -129,11 +138,16 @@ impl Default for LauncherConfig {
             upscaler: "default".to_owned(),
             upscaler_scale: "default".to_owned(),
             dlss_preset: "K".to_owned(),
+            ray_reconstruction: "default".to_owned(),
+            rr_preset: "default".to_owned(),
+            anisotropy: "16".to_owned(),
+            mip_bias: "auto-soft".to_owned(),
             frame_generation: "default".to_owned(),
             frame_generator: "dlss".to_owned(),
             fg_backend: "default".to_owned(),
             reflex: "boost".to_owned(),
             reflex_sleep: true,
+            frame_warp: default_frame_warp(),
             sharpening: "default".to_owned(),
             plane_filter: true,
             turn_limit: false,
@@ -158,23 +172,26 @@ impl Default for LauncherConfig {
             share_pool: true,
             card_heap_mb: "auto".to_owned(),
             stream_small_reserve: true,
+            heap_direct: "auto".to_owned(),
+            object_direct: "auto".to_owned(),
             record_priority: true,
             audio_async: true,
             audio_lock: true,
             audio_priority: true,
             denormals: true,
-            short_spin: true,
+            short_spin: false,
             weather_fix: true,
             cull_first: true,
             async_pipelines: false,
+            submit_ahead: true,
             stage_profile: false,
             card_times: false,
             lds_meet_all: false,
             pipeline_wait_ms: "8".to_owned(),
             preload_threads: "12".to_owned(),
-            dstorage_workers: "8".to_owned(),
+            dstorage_workers: "4".to_owned(),
             dstorage_staging_mb: "128".to_owned(),
-            defer_lists: "0".to_owned(),
+            defer_lists: "1".to_owned(),
             controls_mode: "auto".to_owned(),
             game_lang: "default".to_owned(),
             extra_env: Vec::new(),
@@ -212,7 +229,7 @@ impl LauncherConfig {
             "nvidia_12gb_lossless" => {
                 self.preset = "nvidia_12gb_lossless".to_owned();
                 self.console = "series-x".to_owned();
-                self.stream_budget_mb = "4800".to_owned();
+                self.stream_budget_mb = "4200".to_owned();
                 self.card_budget_mb.clear();
 
                 self.resolution = "default".to_owned();
@@ -221,11 +238,16 @@ impl LauncherConfig {
                 self.upscaler = "default".to_owned();
                 self.upscaler_scale = "default".to_owned();
                 self.dlss_preset = "K".to_owned();
+                self.ray_reconstruction = "default".to_owned();
+                self.rr_preset = "default".to_owned();
+                self.anisotropy = "16".to_owned();
+                self.mip_bias = "auto-soft".to_owned();
                 self.frame_generation = "default".to_owned();
                 self.frame_generator = "default".to_owned();
                 self.fg_backend = "default".to_owned();
                 self.reflex = "default".to_owned();
                 self.reflex_sleep = true;
+                self.frame_warp = "off".to_owned();
                 self.sharpening = "default".to_owned();
                 self.plane_filter = true;
                 self.turn_limit = false;
@@ -249,24 +271,27 @@ impl LauncherConfig {
                 self.share_pool = true;
                 self.card_heap_mb = "auto".to_owned();
                 self.stream_small_reserve = true;
+                self.heap_direct = "auto".to_owned();
+                self.object_direct = "auto".to_owned();
 
                 self.record_priority = true;
                 self.audio_async = true;
                 self.audio_lock = true;
                 self.audio_priority = true;
                 self.denormals = true;
-                self.short_spin = true;
+                self.short_spin = false;
                 self.weather_fix = true;
                 self.cull_first = true;
                 self.async_pipelines = false;
+                self.submit_ahead = true;
                 self.stage_profile = false;
                 self.card_times = false;
                 self.lds_meet_all = false;
                 self.pipeline_wait_ms = "8".to_owned();
                 self.preload_threads = "12".to_owned();
-                self.dstorage_workers = "8".to_owned();
+                self.dstorage_workers = "4".to_owned();
                 self.dstorage_staging_mb = "128".to_owned();
-                self.defer_lists = "0".to_owned();
+                self.defer_lists = "1".to_owned();
                 self.game_lang = "default".to_owned();
             }
             "nvidia_8gb" => {
@@ -281,11 +306,16 @@ impl LauncherConfig {
                 self.upscaler = "dlss".to_owned();
                 self.upscaler_scale = "quality".to_owned();
                 self.dlss_preset = "K".to_owned();
+                self.ray_reconstruction = "default".to_owned();
+                self.rr_preset = "default".to_owned();
+                self.anisotropy = "8".to_owned();
+                self.mip_bias = "auto-soft".to_owned();
                 self.frame_generation = "default".to_owned();
                 self.frame_generator = "default".to_owned();
                 self.fg_backend = "default".to_owned();
                 self.reflex = "default".to_owned();
                 self.reflex_sleep = true;
+                self.frame_warp = "off".to_owned();
                 self.sharpening = "default".to_owned();
                 self.plane_filter = true;
                 self.turn_limit = false;
@@ -309,16 +339,19 @@ impl LauncherConfig {
                 self.share_pool = true;
                 self.card_heap_mb = "auto".to_owned();
                 self.stream_small_reserve = true;
+                self.heap_direct = "auto".to_owned();
+                self.object_direct = "auto".to_owned();
 
                 self.record_priority = true;
                 self.audio_async = true;
                 self.audio_lock = true;
                 self.audio_priority = true;
                 self.denormals = true;
-                self.short_spin = true;
+                self.short_spin = false;
                 self.weather_fix = true;
                 self.cull_first = true;
                 self.async_pipelines = false;
+                self.submit_ahead = false;
                 self.stage_profile = false;
                 self.card_times = false;
                 self.lds_meet_all = false;
@@ -341,11 +374,16 @@ impl LauncherConfig {
                 self.upscaler = "default".to_owned();
                 self.upscaler_scale = "native".to_owned();
                 self.dlss_preset = "K".to_owned();
+                self.ray_reconstruction = "default".to_owned();
+                self.rr_preset = "default".to_owned();
+                self.anisotropy = "16".to_owned();
+                self.mip_bias = "auto-soft".to_owned();
                 self.frame_generation = "default".to_owned();
                 self.frame_generator = "default".to_owned();
                 self.fg_backend = "default".to_owned();
                 self.reflex = "default".to_owned();
                 self.reflex_sleep = true;
+                self.frame_warp = "off".to_owned();
                 self.sharpening = "default".to_owned();
                 self.plane_filter = true;
                 self.turn_limit = false;
@@ -369,16 +407,19 @@ impl LauncherConfig {
                 self.share_pool = true;
                 self.card_heap_mb = "auto".to_owned();
                 self.stream_small_reserve = true;
+                self.heap_direct = "auto".to_owned();
+                self.object_direct = "auto".to_owned();
 
                 self.record_priority = true;
                 self.audio_async = true;
                 self.audio_lock = true;
                 self.audio_priority = true;
                 self.denormals = true;
-                self.short_spin = true;
+                self.short_spin = false;
                 self.weather_fix = true;
                 self.cull_first = true;
                 self.async_pipelines = false;
+                self.submit_ahead = true;
                 self.stage_profile = false;
                 self.card_times = false;
                 self.lds_meet_all = false;
@@ -386,7 +427,7 @@ impl LauncherConfig {
                 self.preload_threads = "default".to_owned();
                 self.dstorage_workers = "8".to_owned();
                 self.dstorage_staging_mb = "128".to_owned();
-                self.defer_lists = "0".to_owned();
+                self.defer_lists = "1".to_owned();
                 self.game_lang = "default".to_owned();
             }
             "safe_diagnostic" => {
@@ -401,11 +442,16 @@ impl LauncherConfig {
                 self.upscaler = "default".to_owned();
                 self.upscaler_scale = "default".to_owned();
                 self.dlss_preset = "default".to_owned();
+                self.ray_reconstruction = "default".to_owned();
+                self.rr_preset = "default".to_owned();
+                self.anisotropy = "default".to_owned();
+                self.mip_bias = "off".to_owned();
                 self.frame_generation = "off".to_owned();
                 self.frame_generator = "default".to_owned();
                 self.fg_backend = "default".to_owned();
                 self.reflex = "on".to_owned();
                 self.reflex_sleep = true;
+                self.frame_warp = "off".to_owned();
                 self.sharpening = "off".to_owned();
                 self.plane_filter = true;
                 self.turn_limit = false;
@@ -429,16 +475,19 @@ impl LauncherConfig {
                 self.share_pool = false;
                 self.card_heap_mb = "auto".to_owned();
                 self.stream_small_reserve = true;
+                self.heap_direct = "0".to_owned();
+                self.object_direct = "0".to_owned();
 
                 self.record_priority = true;
                 self.audio_async = true;
                 self.audio_lock = true;
                 self.audio_priority = true;
                 self.denormals = true;
-                self.short_spin = true;
+                self.short_spin = false;
                 self.weather_fix = false;
                 self.cull_first = true;
                 self.async_pipelines = false;
+                self.submit_ahead = false;
                 self.stage_profile = true;
                 self.card_times = true;
                 self.lds_meet_all = false;
@@ -668,6 +717,10 @@ impl LauncherConfig {
         insert_non_default(&mut env, "LARP_UPSCALER", &self.upscaler);
         insert_non_default(&mut env, "LARP_UPSCALER_SCALE", &self.upscaler_scale);
         insert_non_default(&mut env, "LARP_DLSS_PRESET", &self.dlss_preset);
+        insert_non_default(&mut env, "LARP_RR", &self.ray_reconstruction);
+        insert_non_default(&mut env, "LARP_RR_PRESET", &self.rr_preset);
+        insert_non_default(&mut env, "LARP_ANISOTROPY", &self.anisotropy);
+        insert_non_default(&mut env, "LARP_MIP_BIAS", &self.mip_bias);
         let fg = self.frame_generation.trim();
         if !fg.is_empty() && !fg.eq_ignore_ascii_case("default") {
             if !fg.eq_ignore_ascii_case("off") {
@@ -683,6 +736,16 @@ impl LauncherConfig {
             "LARP_REFLEX_SLEEP".to_owned(),
             bool_bit(self.reflex_sleep).to_owned(),
         );
+        match self.frame_warp.trim().to_ascii_lowercase().as_str() {
+            "on" | "1" | "true" => {
+                env.insert("LARP_FRAME_WARP".to_owned(), "1".to_owned());
+            }
+            "with_fg" => {
+                env.insert("LARP_FRAME_WARP".to_owned(), "1".to_owned());
+                env.insert("LARP_FRAME_WARP_WITH_FG".to_owned(), "1".to_owned());
+            }
+            _ => {}
+        }
         insert_non_default(&mut env, "LARP_SHARPENING", &self.sharpening);
         env.insert(
             "LARP_PLANE_FILTER".to_owned(),
@@ -751,10 +814,11 @@ impl LauncherConfig {
             bool_bit(self.residency_priority).to_owned(),
         );
 
-        // Pack 12–14 variables
-        if self.committed_rt_placed_test {
-            env.insert("LARP_COMMITTED_RT_PLACED_TEST".to_owned(), "1".to_owned());
-        }
+        // Pack 12–21.1 variables (always emit explicit "0" for default-ON / auto-ON switches)
+        env.insert(
+            "LARP_COMMITTED_RT_PLACED_TEST".to_owned(),
+            bool_bit(self.committed_rt_placed_test).to_owned(),
+        );
         env.insert(
             "LARP_ALIAS_DIRECT".to_owned(),
             bool_bit(self.alias_direct).to_owned(),
@@ -775,6 +839,8 @@ impl LauncherConfig {
             "LARP_STREAM_SMALL_RESERVE".to_owned(),
             bool_bit(self.stream_small_reserve).to_owned(),
         );
+        insert_auto_switch(&mut env, "LARP_HEAP_DIRECT", &self.heap_direct);
+        insert_auto_switch(&mut env, "LARP_OBJECT_DIRECT", &self.object_direct);
 
         // CPU, Audio & Gameplay
         env.insert(
@@ -811,6 +877,9 @@ impl LauncherConfig {
         );
         if self.async_pipelines {
             env.insert("LARP_ASYNC_PIPELINES".to_owned(), "1".to_owned());
+        }
+        if self.submit_ahead {
+            env.insert("LARP_SUBMIT_AHEAD".to_owned(), "1".to_owned());
         }
         if self.stage_profile {
             env.insert("LARP_STAGE_PROFILE".to_owned(), "1".to_owned());
@@ -889,6 +958,10 @@ pub struct AutoDetectReport {
     pub game_exe_found: bool,
 }
 
+fn default_frame_warp() -> String {
+    "off".to_owned()
+}
+
 fn bool_bit(b: bool) -> &'static str {
     if b { "1" } else { "0" }
 }
@@ -903,6 +976,31 @@ fn insert_non_empty(map: &mut BTreeMap<String, String>, key: &str, val: &str) {
 fn insert_non_default(map: &mut BTreeMap<String, String>, key: &str, val: &str) {
     let trimmed = val.trim();
     if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("default") {
+        map.insert(key.to_owned(), trimmed.to_owned());
+    }
+}
+
+fn insert_auto_switch(map: &mut BTreeMap<String, String>, key: &str, val: &str) {
+    let trimmed = val.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("auto")
+        || trimmed.eq_ignore_ascii_case("default")
+    {
+        return;
+    }
+    if trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no")
+    {
+        map.insert(key.to_owned(), "0".to_owned());
+    } else if trimmed == "1"
+        || trimmed.eq_ignore_ascii_case("on")
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("yes")
+    {
+        map.insert(key.to_owned(), "1".to_owned());
+    } else {
         map.insert(key.to_owned(), trimmed.to_owned());
     }
 }
@@ -1086,15 +1184,26 @@ mod tests {
     fn nvidia_vram_tier_presets_and_legacy_compat_work_cleanly() {
         let cfg = LauncherConfig::default();
         assert_eq!(cfg.preset, "nvidia_12gb_lossless");
-        assert_eq!(cfg.stream_budget_mb, "4800");
+        assert_eq!(cfg.stream_budget_mb, "4200");
         assert_eq!(cfg.recommended_nv_profile_mb(), 2048);
+        assert!(cfg.submit_ahead);
+        assert_eq!(cfg.dstorage_workers, "4");
+        assert_eq!(cfg.defer_lists, "1");
+        assert_eq!(cfg.anisotropy, "16");
+        assert_eq!(cfg.mip_bias, "auto-soft");
+        assert_eq!(cfg.frame_warp, "off");
+        assert!(!cfg.lds_meet_all);
 
         // Legacy `rtx5070_lossless` maps seamlessly to `nvidia_12gb_lossless`.
         let mut legacy = LauncherConfig::default();
         legacy.apply_preset("rtx5070_lossless");
         assert_eq!(legacy.preset, "nvidia_12gb_lossless");
-        assert_eq!(legacy.stream_budget_mb, "4800");
+        assert_eq!(legacy.stream_budget_mb, "4200");
         assert!(legacy.committed_rt_placed_test);
+        assert!(legacy.submit_ahead);
+        assert_eq!(legacy.dstorage_workers, "4");
+        assert_eq!(legacy.defer_lists, "1");
+        assert!(!legacy.lds_meet_all);
 
         // NVIDIA 8 GB tier
         let mut p8 = LauncherConfig::default();
@@ -1102,12 +1211,18 @@ mod tests {
         assert_eq!(p8.preset, "nvidia_8gb");
         assert_eq!(p8.stream_budget_mb, "2800");
         assert_eq!(p8.recommended_nv_profile_mb(), 1024);
+        assert_eq!(p8.defer_lists, "0");
+        assert_eq!(p8.anisotropy, "8");
+        assert_eq!(p8.mip_bias, "auto-soft");
         let env8 = p8.build_env_map(false);
+        assert_eq!(env8.get("LARP_ANISOTROPY").map(String::as_str), Some("8"));
+        assert_eq!(env8.get("LARP_MIP_BIAS").map(String::as_str), Some("auto-soft"));
         assert_eq!(env8.get("LARP_RESOLUTION").map(String::as_str), Some("1920x1080"));
         assert_eq!(env8.get("LARP_UPSCALER").map(String::as_str), Some("dlss"));
         assert_eq!(env8.get("LARP_UPSCALER_SCALE").map(String::as_str), Some("quality"));
         assert_eq!(env8.get("LARP_COMMITTED_RT_PLACED_TEST").map(String::as_str), Some("1"));
         assert_eq!(env8.get("LARP_SHARE_POOL").map(String::as_str), Some("1"));
+        assert_eq!(env8.get("LARP_DEFER_LISTS").map(String::as_str), Some("0"));
         assert!(!env8.contains_key("LARP_CARD_HEAP_MB"));
 
         // NVIDIA 16–24 GB Ultra tier
@@ -1116,10 +1231,22 @@ mod tests {
         assert_eq!(p16.preset, "nvidia_16_24gb_ultra");
         assert_eq!(p16.stream_budget_mb, "6000");
         assert_eq!(p16.recommended_nv_profile_mb(), 2048);
+        assert!(p16.submit_ahead);
+        assert_eq!(p16.dstorage_workers, "8");
+        assert_eq!(p16.defer_lists, "1");
+        assert_eq!(p16.anisotropy, "16");
+        assert_eq!(p16.mip_bias, "auto-soft");
+        assert!(!p16.lds_meet_all);
         let env16 = p16.build_env_map(false);
+        assert_eq!(env16.get("LARP_ANISOTROPY").map(String::as_str), Some("16"));
+        assert_eq!(env16.get("LARP_MIP_BIAS").map(String::as_str), Some("auto-soft"));
         assert_eq!(env16.get("LARP_RESOLUTION").map(String::as_str), Some("2560x1440"));
         assert_eq!(env16.get("LARP_UPSCALER_SCALE").map(String::as_str), Some("native"));
         assert_eq!(env16.get("LARP_SHARE_POOL").map(String::as_str), Some("1"));
+        assert_eq!(env16.get("LARP_SUBMIT_AHEAD").map(String::as_str), Some("1"));
+        assert_eq!(env16.get("LARP_DSTORAGE_WORKERS").map(String::as_str), Some("8"));
+        assert_eq!(env16.get("LARP_DEFER_LISTS").map(String::as_str), Some("1"));
+        assert!(!env16.contains_key("LARP_LDS_MEET_ALL"));
         assert!(!env16.contains_key("LARP_CARD_HEAP_MB"));
     }
 
@@ -1143,7 +1270,7 @@ mod tests {
         assert_eq!(env.get("LARP_KEPT_BY_HEAP").map(String::as_str), Some("1"));
         assert_eq!(env.get("LARP_SNAPSHOT_POOL_CAP").map(String::as_str), Some("64"));
         assert!(!env.contains_key("LARP_KEPT_MIPS_MB"));
-        assert_eq!(env.get("LARP_DSTORAGE_WORKERS").map(String::as_str), Some("8"));
+        assert_eq!(env.get("LARP_DSTORAGE_WORKERS").map(String::as_str), Some("4"));
         assert_eq!(env.get("LARP_SEND_AS_PREPARED").map(String::as_str), Some("1"));
         assert_eq!(env.get("LARP_ALIAS_DIRECT").map(String::as_str), Some("1"));
         assert_eq!(env.get("LARP_ARENA_KEEP").map(String::as_str), Some("256"));
@@ -1152,7 +1279,16 @@ mod tests {
         assert!(!env.contains_key("LARP_CARD_HEAP_MB"));
         assert_eq!(env.get("LARP_STREAM_SMALL_RESERVE").map(String::as_str), Some("1"));
         assert_eq!(env.get("LARP_OPT_RECORD_PRIORITY").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_SHORT_SPIN").map(String::as_str), Some("0"));
+        assert!(!env.contains_key("LARP_RR"));
+        assert!(!env.contains_key("LARP_RR_PRESET"));
+        assert_eq!(env.get("LARP_ANISOTROPY").map(String::as_str), Some("16"));
+        assert_eq!(env.get("LARP_MIP_BIAS").map(String::as_str), Some("auto-soft"));
+        assert!(!env.contains_key("LARP_HEAP_DIRECT"));
+        assert!(!env.contains_key("LARP_OBJECT_DIRECT"));
         assert!(!env.contains_key("LARP_ASYNC_PIPELINES"));
+        assert_eq!(env.get("LARP_SUBMIT_AHEAD").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_DEFER_LISTS").map(String::as_str), Some("1"));
         assert!(!env.contains_key("LARP_STAGE_PROFILE"));
         assert!(!env.contains_key("LARP_CARD_TIMES"));
         assert!(!env.contains_key("LARP_LDS_MEET_ALL"));
@@ -1205,6 +1341,178 @@ mod tests {
         assert_eq!(env.get("LARP_SHARPENING").map(String::as_str), Some("0.65"));
         assert_eq!(env.get("LARP_CUSTOM_TEST").map(String::as_str), Some("42"));
         assert!(!env.contains_key("LARP_DISABLED"));
+    }
+
+    #[test]
+    fn committed_rt_placed_test_emits_explicit_zero_when_disabled() {
+        let mut cfg = LauncherConfig::default();
+        assert!(cfg.committed_rt_placed_test);
+        assert_eq!(
+            cfg.build_env_map(false)
+                .get("LARP_COMMITTED_RT_PLACED_TEST")
+                .map(String::as_str),
+            Some("1")
+        );
+
+        // Unchecking must emit explicit "0" to override Pack 21A's default ON on <= 12 GiB GPUs.
+        cfg.committed_rt_placed_test = false;
+        assert_eq!(
+            cfg.build_env_map(false)
+                .get("LARP_COMMITTED_RT_PLACED_TEST")
+                .map(String::as_str),
+            Some("0")
+        );
+    }
+
+    #[test]
+    fn short_spin_defaults_off_across_all_presets_and_respects_explicit_opt_in() {
+        for preset in [
+            "nvidia_12gb_lossless",
+            "nvidia_8gb",
+            "nvidia_16_24gb_ultra",
+            "safe_diagnostic",
+        ] {
+            let mut cfg = LauncherConfig::default();
+            cfg.short_spin = true;
+            cfg.apply_preset(preset);
+            assert!(
+                !cfg.short_spin,
+                "preset {preset} must default short_spin to false (1500 us spin tail)"
+            );
+            let env = cfg.build_env_map(false);
+            assert_eq!(
+                env.get("LARP_SHORT_SPIN").map(String::as_str),
+                Some("0"),
+                "preset {preset} must emit LARP_SHORT_SPIN=0"
+            );
+        }
+
+        // Explicit user opt-in emits "1".
+        let mut opt_in = LauncherConfig::default();
+        opt_in.short_spin = true;
+        assert_eq!(
+            opt_in.build_env_map(false).get("LARP_SHORT_SPIN").map(String::as_str),
+            Some("1")
+        );
+    }
+
+    #[test]
+    fn safe_diagnostic_explicitly_disables_default_on_optimizations() {
+        let mut cfg = LauncherConfig::default();
+        cfg.apply_preset("safe_diagnostic");
+        let env = cfg.build_env_map(false);
+
+        assert_eq!(env.get("LARP_COMMITTED_RT_PLACED_TEST").map(String::as_str), Some("0"));
+        assert_eq!(env.get("LARP_SHORT_SPIN").map(String::as_str), Some("0"));
+        assert_eq!(env.get("LARP_HEAP_DIRECT").map(String::as_str), Some("0"));
+        assert_eq!(env.get("LARP_OBJECT_DIRECT").map(String::as_str), Some("0"));
+        assert_eq!(env.get("LARP_SEND_AS_PREPARED").map(String::as_str), Some("0"));
+        assert_eq!(env.get("LARP_ALIAS_DIRECT").map(String::as_str), Some("0"));
+        assert_eq!(env.get("LARP_ARENA_KEEP").map(String::as_str), Some("0"));
+        assert_eq!(env.get("LARP_SHARE_POOL").map(String::as_str), Some("0"));
+        assert_eq!(env.get("LARP_WEATHER_FIX").map(String::as_str), Some("0"));
+        assert_eq!(env.get("LARP_STAGE_PROFILE").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_CARD_TIMES").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_FRAME_GENERATION").map(String::as_str), Some("off"));
+        assert_eq!(env.get("LARP_DEFER_LISTS").map(String::as_str), Some("0"));
+        assert!(!env.contains_key("LARP_ANISOTROPY"));
+        assert_eq!(env.get("LARP_MIP_BIAS").map(String::as_str), Some("off"));
+        assert!(!env.contains_key("LARP_SUBMIT_AHEAD"));
+    }
+
+    #[test]
+    fn pack21_1_toggles_and_legacy_json_deserialization_work_cleanly() {
+        // Legacy Pack 15 saved config missing Pack 17–21.1 fields must deserialize cleanly via serde(default).
+        let legacy_json = r#"{
+            "ui_lang": "en",
+            "preset": "rtx5070_lossless",
+            "committed_rt_placed_test": false
+        }"#;
+        let parsed: LauncherConfig = serde_json::from_str(legacy_json).expect("legacy json parses");
+        assert_eq!(parsed.ui_lang, "en");
+        assert!(!parsed.committed_rt_placed_test);
+        assert!(!parsed.short_spin);
+        assert_eq!(parsed.ray_reconstruction, "default");
+        assert_eq!(parsed.rr_preset, "default");
+        assert_eq!(parsed.anisotropy, "16");
+        assert_eq!(parsed.mip_bias, "auto-soft");
+        assert_eq!(parsed.heap_direct, "auto");
+        assert_eq!(parsed.object_direct, "auto");
+        assert!(parsed.submit_ahead);
+        assert_eq!(parsed.dstorage_workers, "4");
+        assert_eq!(parsed.defer_lists, "1");
+        assert!(!parsed.lds_meet_all);
+        let env_legacy = parsed.build_env_map(false);
+        assert_eq!(env_legacy.get("LARP_COMMITTED_RT_PLACED_TEST").map(String::as_str), Some("0"));
+        assert_eq!(env_legacy.get("LARP_SHORT_SPIN").map(String::as_str), Some("0"));
+        assert!(!env_legacy.contains_key("LARP_RR"));
+        assert!(!env_legacy.contains_key("LARP_HEAP_DIRECT"));
+        assert!(!env_legacy.contains_key("LARP_OBJECT_DIRECT"));
+        assert_eq!(env_legacy.get("LARP_SUBMIT_AHEAD").map(String::as_str), Some("1"));
+        assert_eq!(env_legacy.get("LARP_DSTORAGE_WORKERS").map(String::as_str), Some("4"));
+        assert_eq!(env_legacy.get("LARP_DEFER_LISTS").map(String::as_str), Some("1"));
+        assert_eq!(env_legacy.get("LARP_ANISOTROPY").map(String::as_str), Some("16"));
+        assert_eq!(env_legacy.get("LARP_MIP_BIAS").map(String::as_str), Some("auto-soft"));
+        assert!(!env_legacy.contains_key("LARP_LDS_MEET_ALL"));
+
+        // Explicit Pack 17–21.1 overrides emit exact expected values.
+        let mut cfg = LauncherConfig::default();
+        cfg.ray_reconstruction = "on".to_owned();
+        cfg.rr_preset = "K".to_owned();
+        cfg.anisotropy = "default".to_owned();
+        cfg.mip_bias = "-0.5".to_owned();
+        cfg.heap_direct = "1".to_owned();
+        cfg.object_direct = "off".to_owned();
+        cfg.submit_ahead = false;
+        let env = cfg.build_env_map(false);
+        assert_eq!(env.get("LARP_RR").map(String::as_str), Some("on"));
+        assert_eq!(env.get("LARP_RR_PRESET").map(String::as_str), Some("K"));
+        assert!(!env.contains_key("LARP_ANISOTROPY"));
+        assert_eq!(env.get("LARP_MIP_BIAS").map(String::as_str), Some("-0.5"));
+        assert_eq!(env.get("LARP_HEAP_DIRECT").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_OBJECT_DIRECT").map(String::as_str), Some("0"));
+        assert!(!env.contains_key("LARP_SUBMIT_AHEAD"));
+    }
+
+    #[test]
+    fn frame_warp_modes_presets_and_legacy_json_work_cleanly() {
+        // Legacy JSON missing `frame_warp` defaults conservatively to `"off"`.
+        let legacy: LauncherConfig =
+            serde_json::from_str(r#"{"preset":"nvidia_12gb_lossless"}"#).expect("legacy json parses");
+        assert_eq!(legacy.frame_warp, "off");
+        let env_off = legacy.build_env_map(false);
+        assert!(!env_off.contains_key("LARP_FRAME_WARP"));
+        assert!(!env_off.contains_key("LARP_FRAME_WARP_WITH_FG"));
+
+        // `"on"` emits only `LARP_FRAME_WARP=1`.
+        let mut cfg_on = LauncherConfig::default();
+        cfg_on.frame_warp = "on".to_owned();
+        let env_on = cfg_on.build_env_map(false);
+        assert_eq!(env_on.get("LARP_FRAME_WARP").map(String::as_str), Some("1"));
+        assert!(!env_on.contains_key("LARP_FRAME_WARP_WITH_FG"));
+
+        // `"with_fg"` emits both `LARP_FRAME_WARP=1` and `LARP_FRAME_WARP_WITH_FG=1`.
+        let mut cfg_fg = LauncherConfig::default();
+        cfg_fg.frame_warp = "with_fg".to_owned();
+        let env_fg = cfg_fg.build_env_map(false);
+        assert_eq!(env_fg.get("LARP_FRAME_WARP").map(String::as_str), Some("1"));
+        assert_eq!(
+            env_fg.get("LARP_FRAME_WARP_WITH_FG").map(String::as_str),
+            Some("1")
+        );
+
+        // Every built-in preset resets `frame_warp` back to conservative `"off"`.
+        for preset in [
+            "nvidia_12gb_lossless",
+            "nvidia_8gb",
+            "nvidia_16_24gb_ultra",
+            "safe_diagnostic",
+        ] {
+            let mut c = LauncherConfig::default();
+            c.frame_warp = "with_fg".to_owned();
+            c.apply_preset(preset);
+            assert_eq!(c.frame_warp, "off", "preset {preset} must reset frame_warp to off");
+        }
     }
 
     #[test]

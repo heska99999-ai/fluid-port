@@ -28,7 +28,7 @@
 //! Enabled by default; set `LARP_RESIDENCY_PRIORITY=0` (or `off`/`false`/`no`)
 //! to disable for A/B testing.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -116,8 +116,10 @@ pub(crate) fn enabled() -> bool {
     })
 }
 
-/// Whether alias-pool heaps receive elevated/critical WDDM residency priority
-/// (`LARP_RESIDENCY_ALIAS_POOL`, default on when `LARP_RESIDENCY_PRIORITY` is on; `#4650`).
+/// Whether the shared alias pool's heaps (`crate::poolheap`, on the cards
+/// `crate::cardmem::share_pool` names) receive elevated/critical WDDM residency
+/// priority (`LARP_RESIDENCY_ALIAS_POOL`, default on when `LARP_RESIDENCY_PRIORITY`
+/// is on; `#4650`).
 #[inline]
 pub(crate) fn alias_pool_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -309,10 +311,47 @@ impl RepromoteGate {
 
 static REPROMOTE_GATE: Mutex<RepromoteGate> = Mutex::new(RepromoteGate { pressured: false, last: None });
 
+/// Pending wake flag for the background repromotion worker (`Pack 21A #7a`).
+static REPROMOTE_PENDING: Mutex<bool> = Mutex::new(false);
+static REPROMOTE_WAKE: Condvar = Condvar::new();
+
+/// Schedules a non-blocking background repromotion pass covering D3D12MA RT/DS
+/// heaps, alias-pool heaps, and card-local buffer heaps (`#4684`, `Pack 21A #7a`),
+/// eliminating synchronous `20-100 ms` `MakeResident` hitches on the submit
+/// thread. Repeated triggers coalesce into a single pending flag.
+pub(crate) fn schedule_repromote() -> bool {
+    static WORKER: OnceLock<bool> = OnceLock::new();
+    let running = crate::workers::running(&WORKER, "larp-residency-repromote", || {
+        loop {
+            {
+                let mut pending = REPROMOTE_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+                while !*pending {
+                    pending = REPROMOTE_WAKE.wait(pending).unwrap_or_else(|e| e.into_inner());
+                }
+                *pending = false;
+            }
+            let Some(host) = crate::host::host() else {
+                continue;
+            };
+            if crate::texheap::repromote_rt_heaps(&host.device) > 0 {
+                REPROMOTED.fetch_add(1, Ordering::Relaxed);
+            }
+            crate::poolheap::repromote_heaps(&host.device);
+            crate::heaps::repromote_card_heaps(&host.device);
+        }
+    });
+    if !running {
+        return false;
+    }
+    *REPROMOTE_PENDING.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    REPROMOTE_WAKE.notify_one();
+    true
+}
+
 /// Returns `true` when VRAM usage has recovered with at least
 /// [`REPROMOTE_HEADROOM`] below `budget` after a prior pressure event and the
-/// cooldown has elapsed (`#4684`). Also triggers D3D12MA RT/DS heap
-/// repromotion when the host device and texture heap allocator are active.
+/// cooldown has elapsed (`#4684`), scheduling asynchronous background
+/// repromotion off the submit thread (`Pack 21A #7a`).
 pub(crate) fn repromote_due(used: u64, budget: u64) -> bool {
     if !repromote_enabled() {
         return false;
@@ -321,11 +360,8 @@ pub(crate) fn repromote_due(used: u64, budget: u64) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .check(used, budget, Instant::now());
-    if due
-        && let Some(host) = crate::host::host()
-        && crate::texheap::repromote_rt_heaps(&host.device) > 0
-    {
-        REPROMOTED.fetch_add(1, Ordering::Relaxed);
+    if due {
+        let _ = schedule_repromote();
     }
     due
 }

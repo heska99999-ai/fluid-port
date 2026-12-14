@@ -182,7 +182,7 @@ pub fn run(
     if let Some(n) = std::env::var("LARP_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
         larp_shader::emit::set_host_max_wave(n);
     }
-    if std::env::var("LARP_HOST_NATIVE_F16").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on" | "yes")) {
+    if larp_core::switch::on("LARP_HOST_NATIVE_F16") {
         larp_shader::emit::set_host_uses_native_f16(true);
     }
     let dll = validate.then(Validator::default_path).flatten();
@@ -216,29 +216,32 @@ pub fn run(
             let next = AtomicUsize::new(0);
             let named = AtomicUsize::new(0);
             std::thread::scope(|s| {
-                for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
-                        if larp_tracy::ON {
-                            let n = named.fetch_add(1, Ordering::Relaxed);
-                            larp_tracy::thread_name(&format!("larp-translate-{n}"));
-                        }
-                        let mut t = Tally {
-                            list,
-                            ..Tally::default()
-                        };
-                        let mut checks = Checks {
-                            validator: validate
-                                .then(|| Validator::load(dll.as_deref()).ok())
-                                .flatten(),
-                            host: pipelines
-                                .then(|| Host::new().ok().map(|h| (h, host::stub_ps())))
-                                .flatten(),
-                        };
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            translate(job, entry.path(), &seen, &mut t, &mut checks);
-                        }
-                        lock(&total).merge(t);
-                    });
+                for i in 0..threads.min(jobs.len()) {
+                    larp_gpu::worker_builder()
+                        .name(format!("larp-translate-{i}"))
+                        .spawn_scoped(s, || {
+                            if larp_tracy::ON {
+                                let n = named.fetch_add(1, Ordering::Relaxed);
+                                larp_tracy::thread_name(&format!("larp-translate-{n}"));
+                            }
+                            let mut t = Tally {
+                                list,
+                                ..Tally::default()
+                            };
+                            let mut checks = Checks {
+                                validator: validate
+                                    .then(|| Validator::load(dll.as_deref()).ok())
+                                    .flatten(),
+                                host: pipelines
+                                    .then(|| Host::new().ok().map(|h| (h, host::stub_ps())))
+                                    .flatten(),
+                            };
+                            while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                                translate(job, entry.path(), &seen, &mut t, &mut checks);
+                            }
+                            lock(&total).merge(t);
+                        })
+                        .expect("failed to spawn translate worker");
                 }
             });
         }

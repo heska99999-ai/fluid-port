@@ -1,32 +1,51 @@
-# AGENTS.md — Contributor & AI Agent Rules for `larpcity/larp`
+# AGENTS.md — Coordinamento Multi-Agente (`Fluid Port` / `larp`)
 
-Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex, Cursor, Copilot, custom harnesses) and contributors must follow these rules before creating issues, opening PRs, or posting reviews.
+Regole essenziali per coordinare la pianificazione in `docs/plans/` e l'esecuzione atomica in `agy`, preservando igiene del contesto e invarianti del repository.
 
-## 1. Hard Invariants (Never Violate)
-- **PR #376 PSO blob scoping (`crates/larp-gpu/src/pipeline/blobs.rs`):** Never weaken native Windows per-adapter / per-driver / per-PIX scoping. `legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory` must pass.
-- **Platform gating (`CONTRIBUTING.md` Rule 2):** AMD-only and Linux/Wine-only workarounds must be gated behind `is_amd()` / `on_wine()` or target `amd-test` / `linux-test` — never break Windows NVIDIA `main`.
-- **No binaries or copyrighted assets:** Never commit `.exe`, `.dll`, `.pdb`, `.zip`, game dumps, proprietary SDKs, or trademarked game titles.
-- **Pure LF on `linux/*`:** Every `linux/*.sh` and `linux/*.env` file must be pure LF (`0` CR bytes) and pass `bash -n`.
-- **Valid `locales/*.json`:** Every locale file must parse as valid UTF-8 JSON (checked in Hygiene CI).
-- **Shader cache & milestones:**
-  - `Cache: NONE` (does not touch `crates/larp-shader/`, `shaders/`, `crates/larp-gpu/src/shader_cache.rs`, or blob keys) -> target the active `Cache: NONE` milestone.
-  - `Cache: PARTIAL` / `Cache: FULL` (touches `crates/larp-shader/`, `shaders/`, or `crates/larp-gpu/src/shader_cache.rs`) -> batch into the active `Cache: FULL` milestone. Any new `crates/larp-shader/src/` module outside `emit/by_hash/*.rs` and `emit/sites/table.rs` must be registered in `larp_shader::sources()` (`crates/larp-shader/src/lib.rs`) so stale translations are never silently reused.
+## 1. Flusso Multi-Agente (`docs/plans/` → `agy`)
 
-## 2. Issues & Bug Reports (NEVER Create Duplicates)
-- **Mandatory search before filing:** Before running `gh issue create` (or opening a new issue), **always search** open and recently closed issues (`gh issue list -R larpcity/larp --state all --search "<keywords>"`).
-- **Append to existing issues instead of opening a new one:** If a matching open issue already exists (same crash code, same GPU/driver symptom, or same feature), **post your hardware, build commit, and logs as a comment (`gh issue comment`) on that existing issue** — do NOT open a duplicate.
-- **Required fields for bug reports:** Exact LARP version/commit, GPU + driver, OS/Proton, profile (`series-s` / `series-x`), env vars/mods, and `bin\larp.exe zip-logs` (plus `LARP_D3D12_DRED=1` for `0x887A0005` / `0x887A0006` GPU hangs).
-- **Stay strictly on-topic:** No speculative threads, off-topic chat, or logless one-liners.
+### Pianificazione (`docs/plans/<task>.md`)
+- Ogni modifica multi-file, architetturale o critica parte da un piano Markdown in `docs/plans/`.
+- Il piano deve essere suddiviso in **step atomici e sequenziali**; ogni step dichiara obbligatoriamente:
+  - **Obiettivo**: modifica puntuale e criterio di completamento.
+  - **Impatto Cache**: `Cache: NONE` oppure `Cache: FULL` (se tocca `crates/larp-shader/`, `shaders/` o `crates/larp-gpu/src/shader_cache.rs`).
+  - **File target**: elenco esatto dei file autorizzati in lettura/modifica.
+  - **NON TOCCARE**: file, moduli o invarianti fuori perimetro.
+  - **Verifica**: comando esatto di test/check da eseguire a fine step.
 
-## 3. Opening Pull Requests
-- **Check existing PRs first:** Search open PRs (`gh pr list -R larpcity/larp --search "<keywords>"`) before opening a competing PR; contribute to or reference existing work where possible.
-- **One focused change per PR:** No unrelated refactors, formatting sweeps, or mega-PR bundles.
-- **Before / After evidence required for `perf`, `shader`, and `gpu` PRs:** Include measured numbers (`larp translate --jobs 8 <path>` wall time — note `translate` requires an explicit `<path>`, with no `LARP_GAME_DIR` fallback — DXIL byte delta, FPS / frame-time p99, or VRAM/RAM delta). For `larp-shader/`, confirm both **wave32 (NVIDIA)** and **wave64 (AMD)** impact. For `larp-gpu/` / RT, check D3D12/Vulkan spec validity (Debug Layer / validation / DRED).
-- **Regression test required (code/bugfix PRs):** Add a unit test covering the fixed edge case or invariant (not required for pure `docs/`, `locales/*.json`, or `linux/*.sh` PRs).
-- **Honest verification:** Only check build/test/hardware boxes you actually ran.
+### Esecuzione (`agy`)
+- Implementa **un solo step del piano alla volta**, seguendo l'ordine definito.
+- Lavora esclusivamente sui file elencati in `File target` e rispetta tassativamente `NON TOCCARE` (zero refactoring collaterali o formattazioni fuori scope).
+- **Stop fuori perimetro**: se emerge una dipendenza su file non dichiarati nello step attivo, fermati e segnalala prima di editarli.
+- **Verifica reale e filtro output**: chiudi lo step solo dopo aver eseguito il comando in `Verifica` e riportato l'esito reale, filtrando log e output di compilazione lunghi per non saturare il contesto.
 
-## 4. Reviewing Pull Requests (Humans & Review Agents)
-- **Always read all existing reviews and comments first** so you never repeat already-raised points or miss fixes pushed in later commits.
-- **Verify against the exact PR head SHA** and real source lines — never guess line numbers or spec rules.
-- **Be concrete and concise:** Cite `file:line`, explain the exact bug/spec rule, and use `COMMENT` (not `APPROVE`) if runtime/hardware checks are still needed.
-- **Fork CI safety:** Never click "Approve and run" on a first-time fork PR modifying `.github/workflows/`, `**/build.rs`, or `**/Cargo.toml` without inspecting those changes first.
+## 2. Esclusioni Obbligatorie per `grep` e `read`
+
+Non eseguire **mai** `grep`, `read` o scansioni non filtrate su directory di build, asset binari o video/media. Limita sempre le ricerche ai soli percorsi sorgente testuali (`crates/`, `apps/`, `tools/fluid-launcher/src/`, `xtask/`, `shaders/`, `docs/`, `locales/`).
+
+- **Cartelle di build e output (ESCLUDERE)**:
+  `target/`, `tools/fluid-launcher/target/`, `xsemu-runner/target/`, `bin/`, `build/`, `dist/`, `out/`, `**/*.rs.bk`.
+- **Asset binari, cache, dump e runtime (ESCLUDERE)**:
+  `assets/`, `tools/fluid-launcher/assets/` (salvo editing esplicito di `.svg` testuali), `data/`, `cache/`, `nv-dxcache/`, `dxcache/`, `backups/`, `tools/fluid-launcher/backups/`, `logs/`, `dumps/`, `dlss/`, `fsr/`, `D3D12/`, `crates/larp-formats/src/bcpack-tables.bin`, `xsemu-runner/crates/victory-formats/src/bcpack-tables.bin` e qualsiasi file `.bin`, `.exe`, `.dll`, `.pdb`, `.lib`, `.obj`, `.dxil`, `.cso`, `.nvph`, `.dds`, `.png`, `.jpg`, `.webp`, `.ico`, `.zip`, `.7z`, `.rar`, `.xvd`, `.iso`, `.dmp`.
+- **Cartelle e formati video/media (ESCLUDERE)**:
+  `video/`, `videos/`, `media/`, `captures/`, `recordings/` e file `.mp4`, `.mkv`, `.webm`, `.avi`, `.mov`, `.bk2`, `.bik`, `.wav`, `.opus`, `.xma`.
+- **File testuali voluminosi**:
+  evita `read`/`grep` integrali su `Cargo.lock` o interi `locales/*.json`; usa sempre ricerche mirate o `offset`/`limit`.
+
+## 3. Invarianti Hard (Mai Violare)
+
+- **100% Lossless & Windows NVIDIA `main`**: nessun `FAST_FP` né tagli lossy su HLSL/LOD/RT. Workaround specifici AMD o Linux/Wine vanno sempre isolati dietro `is_amd()` / `on_wine()`.
+- **PSO Blob Scoping (PR #376, `crates/larp-gpu/src/pipeline/blobs.rs`)**: mai indebolire lo scoping nativo Windows per adapter/driver/PIX; `legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory` deve passare.
+- **Asset Policy (`cargo xtask policy`)**: vietato committare binari, archivi, asset proprietari, titoli registrati, file fuori allowlist (es. niente `.gitkeep`) o sequenze hex/base64 > 512 caratteri. `locales/*.json` deve restare JSON UTF-8 valido; LF puro (`0` byte CR) obbligatorio su `crates/larp-shader/src/**/*.rs`, `crates/larp-gpu/src/shader_cache.rs` ed eventuali `linux/*.sh` / `linux/*.env`.
+- **Disciplina Cache & Warm Manifest**:
+  - Nuovi moduli in `crates/larp-shader/src/` (fuori da `emit/by_hash/*.rs` e `emit/sites/table.rs`) vanno registrati in `larp_shader::sources()` (`crates/larp-shader/src/lib.rs`).
+  - Nuovi switch `LARP_*` puramente runtime vanno aggiunti a `RUNTIME_ONLY` (`crates/larp-gpu/src/pipeline/manifest.rs`).
+
+## 4. Comandi di Verifica Essenziali
+
+- Policy asset: `cargo xtask policy`
+- Check workspace + diagnostica: `cargo check --workspace --features diagnostics`
+- Test crate singolo: `cargo test -p <crate> --locked`
+- Invariante PSO blobs: `cargo test -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory --locked`
+- Suite `larp-gpu`: `cargo test -p larp-gpu --locked -- --test-threads=1`
+- Suite launcher: `cargo test --manifest-path tools/fluid-launcher/Cargo.toml --locked`

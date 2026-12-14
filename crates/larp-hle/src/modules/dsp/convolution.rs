@@ -58,15 +58,7 @@ fn c_dsp_enabled() -> bool {
         if cached != u8::MAX {
             return cached != 0;
         }
-        let env_on = !matches!(
-            std::env::var("LARP_C_DSP")
-                .ok()
-                .as_deref()
-                .map(str::trim)
-                .map(str::to_ascii_lowercase)
-                .as_deref(),
-            Some("0" | "false" | "off" | "no")
-        );
+        let env_on = larp_core::switch::default_on("LARP_C_DSP");
         let on = env_on
             && std::arch::is_x86_feature_detected!("avx2")
             && std::arch::is_x86_feature_detected!("fma");

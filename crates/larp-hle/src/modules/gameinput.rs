@@ -207,7 +207,111 @@ const DEVICES: usize = PADS + 2;
 
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 32;
-const POLL: Duration = Duration::from_millis(8);
+/// High-frequency controller/keyboard poll interval (500 Hz, 2 ms).
+const POLL_INPUT: Duration = Duration::from_millis(2);
+/// Rumble motor output poll interval (125 Hz, 8 ms).
+const POLL_RUMBLE: Duration = Duration::from_millis(8);
+
+/// Raises the current input-polling thread to `THREAD_PRIORITY_HIGHEST` and
+/// opts it out of Windows 11 EcoQoS execution-speed throttling so heavy render
+/// or thin-list worker loads cannot starve controller reads.
+#[cfg(windows)]
+pub(crate) fn boost_input_thread() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadInformation, SetThreadPriority,
+        THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY_HIGHEST, ThreadPowerThrottling,
+    };
+    // SAFETY: plain priority/QoS calls on the current thread; `state` outlives the call.
+    unsafe {
+        let thread = GetCurrentThread();
+        let state = THREAD_POWER_THROTTLING_STATE {
+            Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        let _ = SetThreadInformation(
+            thread,
+            ThreadPowerThrottling,
+            (&raw const state).cast(),
+            std::mem::size_of_val(&state) as u32,
+        );
+        let _ = SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST);
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn boost_input_thread() {}
+
+/// Converts a positive wait duration into a relative Windows waitable-timer
+/// interval (negative 100-nanosecond ticks; e.g. `2 ms` -> `-20_000`).
+fn relative_100ns(d: Duration) -> i64 {
+    let ticks = (d.as_nanos() / 100).min(i64::MAX as u128) as i64;
+    -ticks.max(1)
+}
+
+#[cfg(windows)]
+struct HighResTimer(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl HighResTimer {
+    fn new() -> Option<Self> {
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, TIMER_ALL_ACCESS,
+        };
+        // SAFETY: unnamed high-resolution waitable timer with default security attributes.
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        (!handle.is_null()).then_some(Self(handle))
+    }
+
+    fn wait(&self, d: Duration) -> bool {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{INFINITE, SetWaitableTimer, WaitForSingleObject};
+        let due = relative_100ns(d);
+        // SAFETY: valid waitable timer handle owned by `self`; `due` outlives the call.
+        unsafe {
+            SetWaitableTimer(self.0, &due, 0, None, std::ptr::null(), 0) != 0
+                && WaitForSingleObject(self.0, INFINITE) == WAIT_OBJECT_0
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a valid non-null handle created by `CreateWaitableTimerExW`.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct HighResTimer;
+
+#[cfg(not(windows))]
+impl HighResTimer {
+    fn new() -> Option<Self> {
+        None
+    }
+
+    fn wait(&self, _d: Duration) -> bool {
+        false
+    }
+}
+
+fn wait_poll(timer: Option<&HighResTimer>, d: Duration) {
+    if !timer.is_some_and(|t| t.wait(d)) {
+        std::thread::sleep(d);
+    }
+}
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
@@ -637,6 +741,21 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
     (held, pad_buttons, raw_vks)
 }
 
+/// Right-stick axes (`rx`, `ry` in `-1.0..=1.0`, up positive) from whichever
+/// connected host pad currently has the largest right-stick deflection.
+fn active_right_stick(pads: &[Option<PadState>; PADS]) -> (f32, f32) {
+    let mut best = (0.0f32, 0.0f32);
+    let mut best_sq = 0.0f32;
+    for pad in pads.iter().flatten() {
+        let sq = pad.right_x * pad.right_x + pad.right_y * pad.right_y;
+        if sq > best_sq {
+            best_sq = sq;
+            best = (pad.right_x, pad.right_y);
+        }
+    }
+    best
+}
+
 /// The settings menu's share of a poll (`crate::settings`): the actions
 /// held on the host's pads and keyboard. While the menu takes the input
 /// the title gets pads at rest and no keys.
@@ -1002,15 +1121,17 @@ impl Hub {
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: poll");
             super::placement::title_thread();
+            boost_input_thread();
+            let timer = HighResTimer::new();
             loop {
-                std::thread::sleep(POLL);
+                wait_poll(timer.as_ref(), POLL_INPUT);
                 hub.poll();
             }
         });
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: rumble");
             loop {
-                std::thread::sleep(POLL);
+                std::thread::sleep(POLL_RUMBLE);
                 hub.rumble();
             }
         });
@@ -1059,6 +1180,15 @@ impl Hub {
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        larp_gpu::framewarp::set_menu_locked(blocked);
+        if !blocked && larp_gpu::framewarp::active() {
+            larp_gpu::framewarp::set_vehicle(!matches!(
+                crate::vehicle::seat(),
+                crate::vehicle::Seat::None
+            ));
+            let (rx, ry) = active_right_stick(&pads);
+            larp_gpu::framewarp::record_stick(rx, ry);
+        }
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);
@@ -2095,5 +2225,53 @@ mod menu_share {
             return 0;
         }
         MENU_BUTTONS
+    }
+}
+
+#[cfg(test)]
+mod poll_tests {
+    use super::*;
+
+    #[test]
+    fn poll_intervals_and_relative_100ns_match_500hz_input_and_125hz_rumble() {
+        assert_eq!(POLL_INPUT, Duration::from_millis(2));
+        assert_eq!(POLL_RUMBLE, Duration::from_millis(8));
+        assert_eq!(relative_100ns(POLL_INPUT), -20_000);
+        assert_eq!(relative_100ns(POLL_RUMBLE), -80_000);
+        assert_eq!(relative_100ns(Duration::ZERO), -1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn high_res_waitable_timer_creates_and_waits_cleanly() {
+        let timer = HighResTimer::new();
+        assert!(timer.is_some(), "Windows 10 1803+ must support high-res waitable timers");
+        assert!(timer.as_ref().unwrap().wait(Duration::from_micros(200)));
+        wait_poll(timer.as_ref(), Duration::from_micros(200));
+        wait_poll(None, Duration::from_micros(100));
+    }
+
+    #[test]
+    fn active_right_stick_selects_dominant_pad_or_zero() {
+        let none = [None, None, None, None];
+        assert_eq!(active_right_stick(&none), (0.0, 0.0));
+
+        let idle = [Some(PadState::default()), None, None, None];
+        assert_eq!(active_right_stick(&idle), (0.0, 0.0));
+
+        let p0 = PadState {
+            right_x: 0.2,
+            right_y: -0.1,
+            ..Default::default()
+        };
+        let p1 = PadState {
+            right_x: -0.75,
+            right_y: 0.4,
+            ..Default::default()
+        };
+        assert_eq!(
+            active_right_stick(&[Some(p0), Some(p1), None, None]),
+            (-0.75, 0.4)
+        );
     }
 }

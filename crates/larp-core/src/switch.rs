@@ -14,20 +14,48 @@ use std::ffi::OsStr;
 /// call reads the variable again and warns again, so a caller that needs a
 /// fixed answer caches it.
 pub fn on(name: &str) -> bool {
-    value_on(name, std::env::var_os(name).as_deref())
+    get(name).unwrap_or(false)
+}
+
+/// Read the switch `name` from the environment: `None` when unset,
+/// `Some(false)` for an off word (`""`, `0`, `off`, `false`, `no`,
+/// case-insensitive and trimmed), `Some(true)` for an on word, and `Some(true)`
+/// with a warning for any other value.
+pub fn get(name: &str) -> Option<bool> {
+    get_in(name, std::env::var_os(name).as_deref())
+}
+
+/// Read a switch from a value already read, as [`get`] does; `name` is only
+/// for the warning.
+pub fn get_in(name: &str, value: Option<&OsStr>) -> Option<bool> {
+    match said(value) {
+        Said::Unset => None,
+        Said::Off => Some(false),
+        Said::On => Some(true),
+        Said::Unknown(value) => {
+            tracing::warn!("{name}: {value:?} is not a switch word, read as on; use 1 or 0");
+            Some(true)
+        }
+    }
+}
+
+/// Read a default-on switch `name` from the environment: `true` when unset,
+/// `false` only for an explicit off word (`""`, `0`, `off`, `false`, `no`).
+pub fn default_on(name: &str) -> bool {
+    get(name).unwrap_or(true)
+}
+
+/// Whether `name` is explicitly set to an off word (`""`, `0`, `off`, `false`,
+/// `no`); `false` when unset or set to an on/unknown value.
+pub fn off(name: &str) -> bool {
+    matches!(get(name), Some(false))
 }
 
 /// Read a switch from a value already read, as [`on`] does; `name` is only
 /// for the warning.
+#[cfg(test)]
 fn value_on(name: &str, value: Option<&OsStr>) -> bool {
-    match said(value) {
-        Said::Unset | Said::Off => false,
-        Said::On => true,
-        Said::Unknown(value) => {
-            tracing::warn!("{name}: {value:?} is not a switch word, read as on; use 1 or 0");
-            true
-        }
-    }
+    get_in(name, value).unwrap_or(false)
 }
 
 /// Read the word variable `name` from the environment: the one of `words`
@@ -78,7 +106,7 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Said, said, value_on, word_in};
+    use super::{Said, get_in, said, value_on, word_in};
     use std::ffi::OsStr;
 
     fn said_str(value: &str) -> Said<'_> {
@@ -129,6 +157,28 @@ mod tests {
         assert!(!on(Some("")), "empty");
         assert!(on(Some("1")), "\"1\"");
         assert!(on(Some("garbage")), "an unknown word reads as on");
+    }
+
+    #[test]
+    fn get_default_on_and_off_semantics() {
+        let get = |value: Option<&str>| get_in("LARP_TEST", value.map(OsStr::new));
+        let default_on = |value: Option<&str>| get(value).unwrap_or(true);
+        let off = |value: Option<&str>| matches!(get(value), Some(false));
+
+        assert_eq!(get(None), None);
+        assert!(default_on(None));
+        assert!(!off(None));
+
+        for value in ["0 ", " FALSE ", "off", "OFF", "no", "NO", "", "   ", "\t0\r\n"] {
+            assert_eq!(get(Some(value)), Some(false), "{value:?} -> Some(false)");
+            assert!(!default_on(Some(value)), "{value:?} -> default_on false");
+            assert!(off(Some(value)), "{value:?} -> off true");
+        }
+        for value in ["1 ", "on", "ON", "true", "TRUE", "yes", " 1\r", "custom"] {
+            assert_eq!(get(Some(value)), Some(true), "{value:?} -> Some(true)");
+            assert!(default_on(Some(value)), "{value:?} -> default_on true");
+            assert!(!off(Some(value)), "{value:?} -> off false");
+        }
     }
 
     const WORDS: &[&str] = &["fast", "title", "free"];

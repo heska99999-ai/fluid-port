@@ -168,41 +168,107 @@ fn arena_keep_bytes() -> u64 {
     })
 }
 
-/// `Condvar`-based refusal backoff (`#3746`): replaces busy-spinning when
-/// `alloc_map` repeatedly hits the stream budget, waking immediately on
-/// `free_map`.
+/// Classifies a pager refusal so budget vs slot wake signals stay separate
+/// (`#5963`) and `#4097` small-reserve successes (`<= SMALL_RESERVE_MAX_ALLOC`)
+/// do not reset the refusal backoff streak for larger (`> 256 KiB`) allocations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefusalKind {
+    BudgetLarge,
+    BudgetSmall,
+    Slot,
+}
+
+impl RefusalKind {
+    #[inline]
+    const fn budget_for(alloc_bytes: u64) -> Self {
+        if alloc_bytes <= SMALL_RESERVE_MAX_ALLOC {
+            Self::BudgetSmall
+        } else {
+            Self::BudgetLarge
+        }
+    }
+
+    #[inline]
+    const fn is_budget(self) -> bool {
+        matches!(self, Self::BudgetLarge | Self::BudgetSmall)
+    }
+}
+
+struct BackoffEpochs {
+    budget: u64,
+    slot: u64,
+}
+
+/// `Condvar`-based refusal backoff (`#3746`, `#5963`): replaces busy-spinning
+/// when `alloc_map` repeatedly hits the stream budget or arena room limits,
+/// separating budget vs slot wake signals and isolating `#4097` small-reserve
+/// successes from resetting large-allocation backoff streaks.
 ///
-/// Lock order: `epoch` is a strict leaf lock (never holds or acquires `Locked`
-/// or `STATE`). Callers snapshot `epoch` while holding `Locked`, drop `Locked`
-/// and `STATE`, and only then call [`Self::wait_after_refusal`].
+/// Lock order: `epochs` is a strict leaf lock (never holds or acquires `Locked`
+/// or `STATE`). Callers snapshot the relevant epoch while holding `Locked`,
+/// drop `Locked` and `STATE`, and only then call [`Self::wait_after_refusal`].
 struct RefusalBackoff {
-    epoch: Mutex<u64>,
-    cv: Condvar,
-    streak: AtomicU32,
+    epochs: Mutex<BackoffEpochs>,
+    budget_cv: Condvar,
+    slot_cv: Condvar,
+    large_budget_streak: AtomicU32,
+    small_budget_streak: AtomicU32,
+    slot_streak: AtomicU32,
 }
 
 impl RefusalBackoff {
     const fn new() -> Self {
         Self {
-            epoch: Mutex::new(0),
-            cv: Condvar::new(),
-            streak: AtomicU32::new(0),
+            epochs: Mutex::new(BackoffEpochs { budget: 0, slot: 0 }),
+            budget_cv: Condvar::new(),
+            slot_cv: Condvar::new(),
+            large_budget_streak: AtomicU32::new(0),
+            small_budget_streak: AtomicU32::new(0),
+            slot_streak: AtomicU32::new(0),
         }
     }
 
-    fn snapshot_epoch(&self) -> u64 {
-        *self.epoch.lock().unwrap_or_else(|e| e.into_inner())
+    #[inline]
+    fn streak_for(&self, kind: RefusalKind) -> &AtomicU32 {
+        match kind {
+            RefusalKind::BudgetLarge => &self.large_budget_streak,
+            RefusalKind::BudgetSmall => &self.small_budget_streak,
+            RefusalKind::Slot => &self.slot_streak,
+        }
     }
 
-    fn on_success(&self) {
-        self.streak.store(0, Relaxed);
+    fn snapshot_epoch(&self, kind: RefusalKind) -> u64 {
+        let e = self.epochs.lock().unwrap_or_else(|err| err.into_inner());
+        if kind.is_budget() { e.budget } else { e.slot }
     }
 
-    fn notify_free(&self) {
-        self.streak.store(0, Relaxed);
-        let mut e = self.epoch.lock().unwrap_or_else(|err| err.into_inner());
-        *e = e.wrapping_add(1);
-        self.cv.notify_all();
+    fn on_success(&self, alloc_bytes: u64) {
+        self.slot_streak.store(0, Relaxed);
+        self.small_budget_streak.store(0, Relaxed);
+        // Only a >256 KiB allocation success proves global headroom above the
+        // `#4097` small-reserve band; small-reserve hits must not reset large
+        // budget refusal streaks.
+        if alloc_bytes > SMALL_RESERVE_MAX_ALLOC {
+            self.large_budget_streak.store(0, Relaxed);
+        }
+    }
+
+    fn notify_free(&self, freed_budget: bool, freed_slots: bool) {
+        if !freed_budget && !freed_slots {
+            return;
+        }
+        if freed_budget {
+            self.large_budget_streak.store(0, Relaxed);
+            self.small_budget_streak.store(0, Relaxed);
+        }
+        self.slot_streak.store(0, Relaxed);
+        let mut e = self.epochs.lock().unwrap_or_else(|err| err.into_inner());
+        if freed_budget {
+            e.budget = e.budget.wrapping_add(1);
+            self.budget_cv.notify_all();
+        }
+        e.slot = e.slot.wrapping_add(1);
+        self.slot_cv.notify_all();
     }
 
     /// Progressive backoff delay for consecutive refusal `streak` (1-indexed):
@@ -218,18 +284,22 @@ impl RefusalBackoff {
     }
 
     /// Waits briefly after a refusal (MUST be called with `Locked` and `STATE`
-    /// already dropped) until `free_map` advances `epoch` or the progressive
-    /// timeout expires.
-    fn wait_after_refusal(&self, seen_epoch: u64, enabled: bool) {
-        let streak = self.streak.fetch_add(1, Relaxed).saturating_add(1);
+    /// already dropped) until `free_map` advances the matching epoch or the
+    /// progressive timeout expires.
+    fn wait_after_refusal(&self, kind: RefusalKind, seen_epoch: u64, enabled: bool) {
+        let streak = self.streak_for(kind).fetch_add(1, Relaxed).saturating_add(1);
         if !enabled {
             return;
         }
         let Some(timeout) = Self::delay_for_streak(streak) else {
             return;
         };
-        let e = self.epoch.lock().unwrap_or_else(|err| err.into_inner());
-        let _ = self.cv.wait_timeout_while(e, timeout, |cur| *cur == seen_epoch);
+        let e = self.epochs.lock().unwrap_or_else(|err| err.into_inner());
+        if kind.is_budget() {
+            let _ = self.budget_cv.wait_timeout_while(e, timeout, |cur| cur.budget == seen_epoch);
+        } else {
+            let _ = self.slot_cv.wait_timeout_while(e, timeout, |cur| cur.slot == seen_epoch);
+        }
     }
 }
 
@@ -508,12 +578,7 @@ static NATIVE_BUDGET: AtomicU64 = AtomicU64::new(0);
 
 fn small_reserve_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_STREAM_SMALL_RESERVE")
-            .ok()
-            .map(|v| v.trim().to_ascii_lowercase())
-            .is_none_or(|v| v != "0" && v != "off" && v != "false" && v != "no")
-    })
+    *ON.get_or_init(|| larp_core::switch::default_on("LARP_STREAM_SMALL_RESERVE"))
 }
 
 #[inline]
@@ -1193,12 +1258,12 @@ impl State {
             ));
             return None;
         }
+        // Lock order: pager then pieces. Finish any deferred vertex copy
+        // and invalidate its identity before decommitting or reusing the block.
+        crate::pieces::released(address, PAGE << b.order);
         self.blocks.remove(&page);
         self.give(page, b.order as usize, b.committed);
         self.counted = self.counted.saturating_sub(round64k(bytes));
-        // The buffers whose memory lies in it have their pieces released, and the
-        // ray-tracing structures named in it end.
-        crate::pieces::released(address, PAGE << b.order);
         crate::rt::released(address, PAGE << b.order);
         Some(b)
     }
@@ -1304,11 +1369,11 @@ impl State {
             ));
             return;
         }
+        // As in unblock, wait for the copy before publishing free slots.
+        // A page with live siblings is immediately reusable via set_small.
+        crate::pieces::released(address, n as usize * SLOT);
+        crate::rt::released(address, n as usize * SLOT);
         s.used &= !mask;
-        // The buffers whose memory lies in the slots have their pieces
-        // released, and the ray-tracing structures named in them end.
-        crate::pieces::released(address, (n as usize) << 12);
-        crate::rt::released(address, (n as usize) << 12);
         if s.used != 0 {
             self.set_small(page, s);
             return;
@@ -1371,11 +1436,12 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     if BUDGET_SNAPSHOT.try_fast_refuse(total, frame) {
         refuse(REFUSED_BUDGET, total);
         if pager_backoff_enabled() {
-            let seen_epoch = REFUSAL_BACKOFF.snapshot_epoch();
+            let kind = RefusalKind::budget_for(total);
+            let seen_epoch = REFUSAL_BACKOFF.snapshot_epoch(kind);
             // Re-check snapshot after capturing epoch so a concurrent free
             // cannot be missed before sleeping on the condvar.
             if BUDGET_SNAPSHOT.try_fast_refuse(total, frame) {
-                REFUSAL_BACKOFF.wait_after_refusal(seen_epoch, true);
+                REFUSAL_BACKOFF.wait_after_refusal(kind, seen_epoch, true);
             }
         }
         return false;
@@ -1383,12 +1449,13 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     let t = Locked::take();
     let (used, budget) = (t.used(), t.budget());
     if !allows_handout(used, total, total, budget, NATIVE_BUDGET.load(Relaxed)) {
-        let seen_epoch = REFUSAL_BACKOFF.snapshot_epoch();
+        let kind = RefusalKind::budget_for(total);
+        let seen_epoch = REFUSAL_BACKOFF.snapshot_epoch(kind);
         t.starve();
         BUDGET_SNAPSHOT.publish_starved_locked(used, budget, frame);
         refuse(REFUSED_BUDGET, total);
         drop(t);
-        REFUSAL_BACKOFF.wait_after_refusal(seen_epoch, pager_backoff_enabled());
+        REFUSAL_BACKOFF.wait_after_refusal(kind, seen_epoch, pager_backoff_enabled());
         return false;
     }
     BUDGET_SNAPSHOT.publish_locked(used, budget);
@@ -1412,6 +1479,15 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         done += 1;
     }
     if done < count {
+        let failed_size = size(done);
+        let failed_asked = u64::from(slots_for(failed_size)) * SLOT as u64;
+        let kind = if failed_size < BIG
+            && !allows_handout(t.used(), failed_asked, PAGE as u64, t.budget(), NATIVE_BUDGET.load(Relaxed))
+        {
+            RefusalKind::budget_for(failed_asked)
+        } else {
+            RefusalKind::Slot
+        };
         // What was handed out goes back, the last first; the title's count
         // keeps only what its small pages did.
         for i in (0..done).rev() {
@@ -1426,10 +1502,10 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
             }
         }
         add(REFUSED_MAPS, 1);
-        let seen_epoch = REFUSAL_BACKOFF.snapshot_epoch();
+        let seen_epoch = REFUSAL_BACKOFF.snapshot_epoch(kind);
         drop(g);
         drop(t);
-        REFUSAL_BACKOFF.wait_after_refusal(seen_epoch, pager_backoff_enabled());
+        REFUSAL_BACKOFF.wait_after_refusal(kind, seen_epoch, pager_backoff_enabled());
         return false;
     }
     for i in 0..count {
@@ -1443,7 +1519,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         }
     }
     t.peak();
-    REFUSAL_BACKOFF.on_success();
+    REFUSAL_BACKOFF.on_success(total);
     // SAFETY: as above; the title's map takes its first chunk's address as
     // its base (whatever +24 holds when the map is empty).
     unsafe { map.add(8).cast::<u64>().write_unaligned(map.add(24).cast::<u64>().read_unaligned()) };
@@ -1465,6 +1541,8 @@ fn slots_for(size: u64) -> u32 {
 /// As [`alloc_map`].
 pub unsafe fn free_map(map: *mut u8) {
     let t = Locked::take();
+    let used_before = t.used();
+    let mut freed_slots = false;
     // SAFETY: the map's header, by the contract.
     let (mut virtuals, physicals, kept) =
         unsafe { (usize::from(map.read()), usize::from(map.add(1).read()), map.add(2).cast::<u16>().read_unaligned()) };
@@ -1481,6 +1559,7 @@ pub unsafe fn free_map(map: *mut u8) {
         let i = virtuals - 1;
         let (at, size) = (field(i, 1) as usize, field(i, 2));
         trim(st, &t, at, size, kept);
+        freed_slots = true;
         virtuals -= 1;
     } else if kept != 0 {
         breach(format_args!("a map with a page count and no virtual chunk; the count is not read"));
@@ -1497,6 +1576,7 @@ pub unsafe fn free_map(map: *mut u8) {
         if size < BIG {
             st.unslot(&t, at, slots_for(size), "a map's small chunk");
             add(if gpu { FREED_SLOTS_GPU } else { FREED_SLOTS_CPU }, 1);
+            freed_slots = true;
             continue;
         }
         let bytes = round64k(size);
@@ -1509,9 +1589,10 @@ pub unsafe fn free_map(map: *mut u8) {
             crate::texevents::unmapped(at, bytes as usize);
         }
     }
-    // Wake any thread backed off on a stream-budget refusal (`#3746`) before
-    // releasing `Locked` so no wake can be lost.
-    REFUSAL_BACKOFF.notify_free();
+    let freed_budget = t.used() < used_before;
+    // Wake backed-off waiters whose condition actually changed (`#3746`, `#5963`)
+    // before releasing `Locked` so no wake can be lost.
+    REFUSAL_BACKOFF.notify_free(freed_budget, freed_slots);
 }
 
 /// The trim of the chunk at `at`, `size` bytes, to its first `kept` slots
@@ -1847,6 +1928,55 @@ mod tests {
     }
 
     #[test]
+    fn deferred_rect_read_loses_its_slot_on_partial_free_or_trim() {
+        use crate::pieces::test_support::{ADDRESS, PieceRange};
+        use crate::pieces::{Reader, readable_piece};
+
+        // Only existing slots may be handed out. A full budget rules out
+        // allocating another page even if the free-run index is broken.
+        static FULL: AtomicU64 = AtomicU64::new(PAGE as u64);
+        static COUNTERS: OnceLock<Title> = OnceLock::new();
+        extern "system" fn unlock(_: usize) {}
+        let t = Locked(COUNTERS.get_or_init(|| Title {
+            lock: 0,
+            lock_fn: 0,
+            unlock_fn: unlock as *const () as usize,
+            used: FULL.as_ptr() as usize,
+            budget: FULL.as_ptr() as usize,
+            starved: 0,
+            peak: 0,
+            categories: 0,
+        }));
+        let bytes = vec![0x11u8; 2 * PAGE];
+        let base = bytes.as_ptr() as usize;
+        let aligned = base.next_multiple_of(PAGE);
+        let range = PieceRange::new();
+        for trim_block in [false, true] {
+            let mut st = State::new(aligned, 1);
+            assert_eq!(st.buddy.take(0), Some(0));
+            st.counted = PAGE as u64;
+            let at = aligned + if trim_block { 15 * SLOT } else { SLOT };
+            range.place(&bytes[at - base..at - base + 48]);
+            let (from, piece) = readable_piece(ADDRESS, 48, Reader::Rects);
+            let piece = piece.expect("the slot has a piece");
+            assert_eq!(from as usize, at);
+            assert_eq!(piece.with_source(at, 48, || Some(())), Some(()));
+
+            if trim_block {
+                st.blocks.insert(0, Block { order: 0, kind: Kind::Cpu, committed: 1 });
+                trim(&mut st, &t, aligned, PAGE as u64, 15);
+            } else {
+                st.set_small(0, Small { gpu: false, used: 0b11 });
+                st.unslot(&t, at, 1, "test");
+            }
+            assert_eq!(st.small[&0].used & 1, 1, "the sibling slot stays live");
+            assert_eq!(st.slots(&t, 1, false), Some(at));
+            assert_eq!(piece.with_source(at, 48, || Some(())), None);
+            assert_eq!(st.counted, PAGE as u64);
+        }
+    }
+
+    #[test]
     fn settling_resting_entries_reuses_capacity_while_reads_remain_in_flight() {
         let mut resting = Vec::with_capacity(8);
         resting.extend([(1u32, 0usize, 1u32), (2, 0, 1), (3, 0, 1), (4, 0, 1)]);
@@ -2078,7 +2208,7 @@ mod tests {
     }
 
     #[test]
-    fn refusal_backoff_progressive_delays_and_immediate_wake_on_free() {
+    fn refusal_backoff_separates_budget_vs_slot_wakes_and_isolates_small_reserve_streaks() {
         assert_eq!(RefusalBackoff::delay_for_streak(1), None);
         assert_eq!(RefusalBackoff::delay_for_streak(2), Some(Duration::from_millis(1)));
         assert_eq!(RefusalBackoff::delay_for_streak(3), Some(Duration::from_millis(2)));
@@ -2087,13 +2217,49 @@ mod tests {
         assert_eq!(RefusalBackoff::delay_for_streak(99), Some(Duration::from_millis(8)));
 
         let backoff = RefusalBackoff::new();
-        let e0 = backoff.snapshot_epoch();
-        // First refusal returns immediately without sleeping.
-        backoff.wait_after_refusal(e0, true);
-        // Simulate a concurrent free advancing `epoch` before wait begins -> returns immediately.
-        backoff.notify_free();
-        assert_ne!(backoff.snapshot_epoch(), e0);
-        backoff.wait_after_refusal(e0, true);
+        let b0 = backoff.snapshot_epoch(RefusalKind::BudgetLarge);
+        let s0 = backoff.snapshot_epoch(RefusalKind::Slot);
+
+        // First refusal returns immediately without sleeping (streak 0 -> 1).
+        backoff.wait_after_refusal(RefusalKind::BudgetLarge, b0, true);
+        assert_eq!(backoff.streak_for(RefusalKind::BudgetLarge).load(Relaxed), 1);
+
+        // A `#4097` small-reserve success (<= 256 KiB) must NOT reset the large-budget streak.
+        backoff.on_success(64 << 10);
+        backoff.on_success(SMALL_RESERVE_MAX_ALLOC);
+        assert_eq!(backoff.streak_for(RefusalKind::BudgetLarge).load(Relaxed), 1);
+
+        // A slot-only free (no 64 KiB page/block freed) advances slot_epoch ONLY,
+        // leaving budget_epoch and large_budget_streak untouched (`#5963`).
+        backoff.notify_free(false, true);
+        assert_eq!(backoff.snapshot_epoch(RefusalKind::BudgetLarge), b0);
+        assert_ne!(backoff.snapshot_epoch(RefusalKind::Slot), s0);
+        assert_eq!(backoff.streak_for(RefusalKind::BudgetLarge).load(Relaxed), 1);
+
+        // Slot waiter with stale `s0` returns immediately without sleeping.
+        backoff.wait_after_refusal(RefusalKind::Slot, s0, true);
+        backoff.wait_after_refusal(RefusalKind::Slot, s0, true);
+
+        // A budget free advances BOTH epochs and resets all streaks.
+        backoff.notify_free(true, false);
+        assert_ne!(backoff.snapshot_epoch(RefusalKind::BudgetLarge), b0);
+        assert_eq!(backoff.streak_for(RefusalKind::BudgetLarge).load(Relaxed), 0);
+        assert_eq!(backoff.streak_for(RefusalKind::Slot).load(Relaxed), 0);
+        // Budget waiter with stale `b0` returns immediately without sleeping.
+        backoff.wait_after_refusal(RefusalKind::BudgetLarge, b0, true);
+        backoff.wait_after_refusal(RefusalKind::BudgetLarge, b0, true);
+
+        // A large allocation success (> 256 KiB) resets the large-budget streak.
+        assert!(backoff.streak_for(RefusalKind::BudgetLarge).load(Relaxed) > 0);
+        backoff.on_success(SMALL_RESERVE_MAX_ALLOC + (64 << 10));
+        assert_eq!(backoff.streak_for(RefusalKind::BudgetLarge).load(Relaxed), 0);
+
+        // No-op free (neither budget nor slots) advances nothing.
+        let b1 = backoff.snapshot_epoch(RefusalKind::BudgetLarge);
+        let s1 = backoff.snapshot_epoch(RefusalKind::Slot);
+        backoff.notify_free(false, false);
+        assert_eq!(backoff.snapshot_epoch(RefusalKind::BudgetLarge), b1);
+        assert_eq!(backoff.snapshot_epoch(RefusalKind::Slot), s1);
     }
 
     #[test]

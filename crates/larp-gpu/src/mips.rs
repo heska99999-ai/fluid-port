@@ -636,11 +636,38 @@ fn worth_making(strong: usize) -> bool {
     strong > 1
 }
 
+/// Whether `open_change` should eagerly pre-allocate the change's host texture
+/// via [`make_soon`] (Pack 21A #4). When VRAM usage exceeds `figures.target()`,
+/// skipping eager pre-allocation defers texture creation until uploads/copies
+/// actually run (`made_ahead` / `mips_send`) after DirectStorage reads & detile
+/// complete, trimming transient in-flight VRAM without altering upload/copy
+/// ordering invariants.
+#[inline]
+fn should_make_soon(figures: Option<crate::cardmem::Figures>) -> bool {
+    figures.is_none_or(|f| f.budget == 0 || f.used <= f.target())
+}
+
 #[cfg(test)]
 #[test]
 fn the_maker_makes_only_textures_something_else_holds() {
     assert!(!worth_making(1));
     assert!(worth_making(2));
+}
+
+#[cfg(test)]
+#[test]
+fn make_soon_is_pressure_gated_above_vram_target() {
+    let budget = 10u64 << 30;
+    let under = crate::cardmem::Figures { budget, system: budget, used: budget - (1 << 30) };
+    let at_target = crate::cardmem::Figures { budget, system: budget, used: under.target() };
+    let over_target = crate::cardmem::Figures { budget, system: budget, used: under.target() + 1 };
+    let unknown = crate::cardmem::Figures { budget: 0, system: 0, used: 1 << 30 };
+
+    assert!(should_make_soon(None));
+    assert!(should_make_soon(Some(unknown)));
+    assert!(should_make_soon(Some(under)));
+    assert!(should_make_soon(Some(at_target)));
+    assert!(!should_make_soon(Some(over_target)));
 }
 
 /// Opens a change of `r` to the levels from `first` on, bringing `new`:
@@ -657,7 +684,9 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         Some((hosted, hashes)) => (Some(hosted), true, hashes),
         None => (shape.as_deref().and_then(Hosted::for_handle), false, None),
     };
-    if let (Some(hosted), false) = (&hosted, found) {
+    if let (Some(hosted), false) = (&hosted, found)
+        && should_make_soon(crate::cardmem::figures())
+    {
         make_soon(hosted.clone());
     }
     if shape.is_none() {
@@ -811,7 +840,10 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     }
     add(READS, 1);
     add(READ_BYTES, len);
-    with_mips(|m| {
+    // Made (and zeroed) before the lock: every way through below keeps it,
+    // and zeroing megabytes under `MIPS` held up the other threads.
+    let memory = Memory::zeroed(len as usize);
+    with_mips(move |m| {
         let mut check = None;
         let change = match mip_record(m, handle) {
             Err(kind) => {
@@ -862,7 +894,6 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 }
             }
         };
-        let memory = Memory::zeroed(len as usize);
         let at = memory.at;
         m.buffers.insert(
             at as usize,
@@ -1789,8 +1820,8 @@ pub fn cpu_image(handle: u64) -> Option<CpuImage> {
 const GOING_FRAMES: u64 = 3;
 
 /// A texture of the store.
-struct Stored {
-    hosted: Arc<Hosted>,
+struct Stored<T = Hosted> {
+    hosted: Arc<T>,
     /// The description it is of: a name found with another is not taken.
     key: [u32; 14],
     /// The handles that show it and the open changes that took it; none:
@@ -1807,9 +1838,8 @@ struct Stored {
 
 /// Every complete mip texture on the card by its name (module comment,
 /// "Kept textures"). Under the handles' lock.
-#[derive(Default)]
-struct Store {
-    by_name: HashMap<Name, Stored>,
+struct Store<T = Hosted> {
+    by_name: HashMap<Name, Stored<T>>,
     /// The kept side, least recently kept first: by when, the name.
     kept: BTreeMap<u64, Name>,
     tick: u64,
@@ -1821,6 +1851,20 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+}
+
+impl<T> Default for Store<T> {
+    fn default() -> Self {
+        Self {
+            by_name: HashMap::new(),
+            kept: BTreeMap::new(),
+            tick: 0,
+            kept_bytes: 0,
+            going: VecDeque::new(),
+            looked: None,
+            limit: 0,
+        }
+    }
 }
 
 impl Store {
@@ -1960,9 +2004,30 @@ impl Store {
             }
         }
     }
+}
+
+impl<T> Store<T> {
+    /// Drops every unshown kept texture immediately ahead of a live upscaler or
+    /// render-scale reset, and holds the kept ceiling at `0` for `frame` so
+    /// textures released during the same reset frame are not retained either.
+    /// Active (`users > 0`) entries remain untouched; the next frame restores the
+    /// normal budget-derived ceiling.
+    fn trim_for_reset(&mut self, frame: u64) -> (usize, u64) {
+        self.looked = Some(frame);
+        self.limit = 0;
+        let (mut dropped, mut bytes) = (0usize, 0u64);
+        while let Some(b) = self.drop_oldest(frame) {
+            dropped += 1;
+            bytes += b;
+        }
+        (dropped, bytes)
+    }
 
     fn trim_to_limit(&mut self, frame: u64) {
         if self.limit == 0 {
+            if self.kept_bytes > 0 && kept_by_heap() {
+                self.drop_by_heap(frame, self.kept_bytes);
+            }
             while self.drop_oldest(frame).is_some() {}
             return;
         }
@@ -2162,7 +2227,14 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{KEPT_COUNT, KeptEntry, Name, Store, heap_plan, kept_bytes, kept_limit, parse_kept_by_heap, parse_kept_cap, submission};
+    use std::sync::{Arc, Mutex};
+
+    use super::{
+        KEPT_COUNT, KeptEntry, Name, Store, Stored, heap_plan, kept_bytes, kept_limit, parse_kept_by_heap,
+        parse_kept_cap, submission,
+    };
+
+    static ATOMICS_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn tex(id: u32) -> Name {
         Name { path: 1, index: id, first: 0 }
@@ -2267,7 +2339,8 @@ mod kept_cap_tests {
     #[test]
     fn kept_atomics_mirror_store_state_lock_free() {
         use std::sync::atomic::Ordering::Acquire;
-        let mut store = Store::default();
+        let _guard = ATOMICS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut store: Store<()> = Store::default();
         store.kept_bytes = 4 << 20;
         store.kept.insert(1, tex(1));
         store.sync_kept_atomics();
@@ -2282,6 +2355,52 @@ mod kept_cap_tests {
         // With KEPT_COUNT == 0, submission() returns lock-free without touching MIPS.
         submission();
     }
+
+    #[test]
+    fn trim_kept_for_reset_drops_unshown_entries_and_preserves_active_ones() {
+        use std::sync::atomic::Ordering::Acquire;
+        let _guard = ATOMICS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut store: Store<()> = Store::default();
+
+        let active_tex = Arc::new(());
+        let kept_a = Arc::new(());
+        let kept_b = Arc::new(());
+        let weak_a = Arc::downgrade(&kept_a);
+        let weak_b = Arc::downgrade(&kept_b);
+
+        store.by_name.insert(
+            tex(1),
+            Stored { hosted: active_tex.clone(), key: [0; 14], users: 1, since: 0, bytes: 0, heap: 0, hashes: None },
+        );
+        store.by_name.insert(
+            tex(2),
+            Stored { hosted: kept_a, key: [0; 14], users: 0, since: 1, bytes: 128 << 20, heap: 1, hashes: None },
+        );
+        store.by_name.insert(
+            tex(3),
+            Stored { hosted: kept_b, key: [0; 14], users: 0, since: 2, bytes: 256 << 20, heap: 2, hashes: None },
+        );
+        store.kept.insert(1, tex(2));
+        store.kept.insert(2, tex(3));
+        store.kept_bytes = 384 << 20;
+        store.sync_kept_atomics();
+
+        let (dropped, bytes) = store.trim_for_reset(42);
+        assert_eq!((dropped, bytes), (2, 384 << 20));
+        assert!(store.kept.is_empty());
+        assert_eq!(store.kept_bytes, 0);
+        assert_eq!(kept_bytes(), 0);
+        assert_eq!(KEPT_COUNT.load(Acquire), 0);
+        assert_eq!(store.looked, Some(42));
+        assert_eq!(store.limit, 0);
+        assert_eq!(store.going.len(), 2);
+        assert!(weak_a.upgrade().is_none(), "kept texture A must be dropped");
+        assert!(weak_b.upgrade().is_none(), "kept texture B must be dropped");
+        assert!(store.by_name.contains_key(&tex(1)), "active texture must stay in the store");
+        assert_eq!(Arc::strong_count(&active_tex), 2);
+        // Repeated trim on the same reset frame is a clean no-op.
+        assert_eq!(store.trim_for_reset(42), (0, 0));
+    }
 }
 /// Lock-free mirror of [`Store::kept_bytes`] and kept entry count so
 /// [`kept_bytes`] and [`submission`] avoid locking `MIPS` when nothing is kept.
@@ -2291,6 +2410,21 @@ static KEPT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 /// The bytes of the kept textures (`crate::hostmem`'s line), lock-free.
 pub(crate) fn kept_bytes() -> u64 {
     KEPT_BYTES.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Immediately releases all unshown kept mip textures ahead of a live upscaler
+/// or render-scale reset (`crate::dlss::resetting`) so their heaps can return
+/// to WDDM before new render targets and NGX/FSR features are allocated.
+pub(crate) fn trim_kept_for_reset() {
+    let frame = crate::frame::current();
+    let (dropped, bytes) = with_mips(|m| m.store.trim_for_reset(frame));
+    if dropped > 0 {
+        tracing::info!(
+            dropped,
+            mb = bytes >> 20,
+            "kept mip textures: trimmed unshown cache ahead of live upscaler reset"
+        );
+    }
 }
 
 /// The latest title frame checked by a submission, plus one. Zero means
@@ -2410,7 +2544,7 @@ fn kept_check() -> bool {
     #[cfg(feature = "diagnostics")]
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("LARP_KEPT_CHECK").is_some_and(|v| v == "1"))
+        *ON.get_or_init(|| larp_core::switch::on("LARP_KEPT_CHECK"))
     }
     #[cfg(not(feature = "diagnostics"))]
     false

@@ -64,9 +64,7 @@ pub(crate) fn of_container(stage: &str, container: &[u8]) -> bool {
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_CULL_FIRST").ok().is_some_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false")
-        });
+        let on = larp_core::switch::default_on("LARP_CULL_FIRST");
         tracing::info!(on, "culling: the title's culling chain waits for its pipelines and is never skipped (LARP_CULL_FIRST)");
         on
     })

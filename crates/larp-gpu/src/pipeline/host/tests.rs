@@ -195,3 +195,29 @@ fn static_sampler_root_differs_with_sentinel() {
         assert_ne!(named(with), named(before), "compute {compute}: blob name");
     }
 }
+
+#[test]
+fn role_flags_precompute_rr_hud_and_frontend_stage_hashes() {
+    use super::{
+        PIPE_HUD_MINIMAP, PIPE_HUD_RADAR_STENCIL, PIPE_NATIVE_FRONTEND, PIPE_RR_CAMERA,
+        PIPE_RR_HIT_DISTANCE, role_flags_for_hashes,
+    };
+
+    assert_eq!(role_flags_for_hashes(["0000000000000000"]), 0);
+    assert_eq!(role_flags_for_hashes(["71883e40620a567a"]), PIPE_RR_CAMERA);
+    assert_eq!(role_flags_for_hashes(["63381c3250b287fa"]), PIPE_RR_HIT_DISTANCE);
+    assert_eq!(role_flags_for_hashes(["2372f66e8b65736f"]), PIPE_HUD_RADAR_STENCIL);
+    // Two-stage conjunctions require both hashes present.
+    assert_eq!(role_flags_for_hashes(["67e814f3c3be6dac"]), 0);
+    assert_eq!(role_flags_for_hashes(["46447d58f4954cd1"]), 0);
+    assert_eq!(
+        role_flags_for_hashes(["67e814f3c3be6dac", "46447d58f4954cd1"]),
+        PIPE_HUD_MINIMAP
+    );
+    assert_eq!(role_flags_for_hashes(["0602c2384acbb3b2"]), 0);
+    assert_eq!(role_flags_for_hashes(["a78d088fa55aa495"]), 0);
+    assert_eq!(
+        role_flags_for_hashes(["0602c2384acbb3b2", "a78d088fa55aa495"]),
+        PIPE_NATIVE_FRONTEND
+    );
+}

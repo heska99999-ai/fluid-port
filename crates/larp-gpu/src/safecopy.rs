@@ -209,15 +209,7 @@ pub(crate) fn c_simd_enabled() -> bool {
         if cached != u8::MAX {
             return cached != 0;
         }
-        let env_on = !matches!(
-            std::env::var("LARP_C_SIMD")
-                .ok()
-                .as_deref()
-                .map(str::trim)
-                .map(str::to_ascii_lowercase)
-                .as_deref(),
-            Some("0" | "false" | "off" | "no")
-        );
+        let env_on = larp_core::switch::default_on("LARP_C_SIMD");
         let on = env_on && avx2_flag() != 0;
         ENABLED.store(u8::from(on), std::sync::atomic::Ordering::Relaxed);
         if on {
